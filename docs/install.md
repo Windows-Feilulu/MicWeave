@@ -1,4 +1,4 @@
-# 安装指南
+﻿# 安装指南
 
 ## 1. 系统要求
 
@@ -96,7 +96,7 @@ micweave virtual list
 | Windows | `MicWeave-<版本>-x64-setup.exe` | Inno Setup 安装器，含 `micweave-gui.exe` 与 `micweave.exe`；仅应用与快捷方式；安装结束时提示安装 VB-CABLE |
 | macOS | `MicWeave-<版本>.pkg` | 承载 `micweave` 与 `micweave-gui`；不含 BlackHole |
 | Linux | `micweave_<版本>_amd64.deb`、`MicWeave-<版本>-x86_64.AppImage` | 含 GUI 与 CLI；deb 声明 `pipewire` 依赖 |
-| Android | `app-debug.apk`、`app-release-unsigned.apk`、`app-release.aab` | CI 产物；签名需自备 keystore |
+| Android | `app-debug.apk`、`app-release.apk`、`app-release.aab` | 均可安装；未提供自备 keystore 时 release 用 AGP 调试证书签名（上架前需换正式证书） |
 
 打包脚本位于 `packaging/`：`windows/MicWeave.iss`（Inno Setup）、
 `linux/build-deb.sh`、`linux/build-appimage.sh`、`macos/build-pkg.sh`，

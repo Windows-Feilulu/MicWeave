@@ -95,5 +95,5 @@ jobs:
 
   package-android:
     name: package (android)
-    # 产出 debug APK、release APK（无证书时为 *-unsigned.apk）与 AAB。
+    # 产出 debug APK、release APK（无自备证书时用 AGP 调试证书签名）与 AAB。
     uses: ./.github/workflows/android.yml

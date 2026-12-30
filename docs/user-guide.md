@@ -1,4 +1,4 @@
-# 用户手册
+﻿# 用户手册
 
 MicWeave 把本机麦克风 / 系统声音，或网络另一端的声音，路由到扬声器或虚拟麦克风。
 本手册覆盖 CLI 全部命令、配置格式与六种路由预设。
@@ -225,7 +225,7 @@ Android 只作为采集/播放端点（网络远端音频 → 扬声器，或麦
 ```powershell
 cd mobile/android
 .\gradlew.bat assembleDebug       # 调试包，AGP 用调试证书签名
-.\gradlew.bat assembleRelease     # 发布包；未配置签名时输出 *-unsigned.apk
+.\gradlew.bat assembleRelease     # 发布包；未配置签名时用 AGP 调试证书签名（可直接 adb install）
 ```
 
 安装与运行：

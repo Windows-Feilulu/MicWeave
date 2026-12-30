@@ -7,7 +7,7 @@
 #   1. JDK 17（AGP 8.5 不支持 JDK 21+）+ Android SDK 34 + build-tools 34 + cmake 3.22.1 + NDK r27；
 #   2. 用 NDK 交叉编译静态 libopus.a（audiopus_sys 交叉编译找不到目标平台 opus）；
 #   3. `cargo-ndk` 逐 ABI 产出 libmicweave_ffi.so（Gradle 任务里设置 LIBOPUS_LIB_DIR）；
-#   4. Gradle 打包 debug APK、release APK（无签名证书时为 *-unsigned.apk）与 AAB。
+#   4. Gradle 打包 debug APK、release APK（无自备证书时用 AGP 调试证书签名）与 AAB。
 #
 # 签名：仓库不存放任何密钥。要出签名 release 包，请把 keystore 放进 CI secret 并以
 # `MICWEAVE_KEYSTORE` 等四个环境变量注入（见 docs/platform-matrix.md 5.4）。

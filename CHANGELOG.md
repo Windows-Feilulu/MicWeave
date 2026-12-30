@@ -55,8 +55,13 @@
   Kotlin 壳在 `onCreate` 调用 `MicWeaveBridge.initAudio(applicationContext)`，
   并新增音频焦点请求/丢失处理与“切后台即停会话”。
 - **Android 构建链**：新增 Gradle wrapper、`cargo-ndk` 逐 ABI 构建任务（`LIBOPUS_LIB_DIR`  指向 NDK 编译的 `libopus.a`）、发布签名配置（从 `local.properties`/环境变量读取，
-  不落库）；已产出 `micweave-0.1.0-debug.apk`、`micweave-0.1.0-release-unsigned.apk`
-  与 `.aab`（`dist/android/`），APK 内含 `arm64-v8a` / `armeabi-v7a` 两套原生库。
+  不落库）；已产出 `micweave-0.1.0-debug.apk` 与 `micweave-0.1.0-release.apk`
+  （`dist/android/`），APK 内含 `arm64-v8a` / `armeabi-v7a` 两套原生库。
+- **修复：release APK 无证书导致 `adb install` 报「未包含任何证书」**：`buildTypes.release`
+  在未提供自备 keystore 时**退回 AGP 调试证书**（`~/.android/debug.keystore`），
+  release 产物从 `app-release-unsigned.apk` 变为可直接安装的 `app-release.apk`；
+  `apksigner verify --print-certs` 退出码 0、`Signer #1 certificate DN: CN=Android Debug`、
+  v2 签名方案 `true`。上架前仍需换成正式证书。
 - **传输角色显式化**：新增 `transport.role = connect | listen | auto`（默认 `auto`）。
   五个平台都能任选客户端或服务端；`listen` 角色下对端地址在握手时学习，
   `sink = network` 的路由不再强制要求 `transport.peer`。CLI `start --role`、

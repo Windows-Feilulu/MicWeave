@@ -1,4 +1,4 @@
-import java.util.Properties
+﻿import java.util.Properties
 
 // MicWeave Android 壳：应用模块。
 //
@@ -15,7 +15,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// local.properties 优先，其次读同名环境变量；两者都没有就跳过签名（产出 unsigned APK）。
+// local.properties 优先，其次读同名环境变量；两者都没有时 release 变体退回调试证书签名。
 val localProperties = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) {
@@ -80,8 +80,17 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            if (hasReleaseSigning) {
-                signingConfig = signingConfigs.getByName("release")
+            // release 变体必须带证书，否则 `adb install` 会报「未包含任何证书」。
+            // 有自备 keystore 就用它；没有则退回 AGP 自动生成的调试证书
+            // （~/.android/debug.keystore），保证本地/CI 产物可直接安装。
+            // 上架前必须提供自己的 keystore，见 docs/platform-matrix.md 5.4。
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                logger.lifecycle(
+                    "MicWeave: 未提供发布签名（MICWEAVE_KEYSTORE 等四项），release APK 将使用调试证书签名",
+                )
+                signingConfigs.getByName("debug")
             }
         }
     }

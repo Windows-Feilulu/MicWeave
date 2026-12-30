@@ -1,4 +1,4 @@
-# 平台支持矩阵
+﻿# 平台支持矩阵
 
 本文件是 CLI 错误信息中引用的路径，用于说明各平台“能做什么、不能做什么、验证到什么程度”。
 
@@ -84,7 +84,7 @@ Android 在界面上选择角色。会话状态文件的 `network` 段新增 `ro
 | Windows | `dist/MicWeave-<ver>-x64-setup.exe`（GUI 快捷方式 + CLI 快捷方式） | 未做代码签名 |
 | Linux | `dist/micweave_<ver>_amd64.deb`、`MicWeave-<ver>-x86_64.AppImage` | — |
 | macOS | `dist/MicWeave-<ver>.pkg`（`micweave` + `micweave-gui`） | 需 `PRODUCTSIGN_IDENTITY`/`NOTARY_PROFILE`，未配置则未签名 |
-| Android | debug APK、release APK（无证书时 unsigned）、AAB | 需自备 keystore（四要素环境变量） |
+| Android | debug APK、release APK、AAB | 未提供自备 keystore 时 release 用 AGP 调试证书签名；上架需正式证书（四要素环境变量） |
 
 iOS 故意不在矩阵里：没有 Apple 开发者证书与 provisioning profile，`cargo check`
 也不能证明 IPA 可用，因此不构建、不发布。
@@ -136,7 +136,7 @@ foreach ($abi in @("arm64-v8a", "armeabi-v7a")) {
 ```powershell
 cd mobile/android
 .\gradlew.bat assembleDebug            # 调试 APK（AGP 自动用调试证书签名）
-.\gradlew.bat assembleRelease          # 发布 APK；未提供签名参数时为 *-unsigned.apk
+.\gradlew.bat assembleRelease          # 发布 APK；未提供签名参数时用调试证书签名
 .\gradlew.bat bundleRelease            # AAB
 ```
 
@@ -148,8 +148,9 @@ Gradle 里的 `cargoNdk-<abi>` 任务会先执行 `cargo ndk`（逐 ABI 设置 `
 | 文件 | 大小 | 签名状态 |
 |---|---|---|
 | `micweave-0.1.0-debug.apk` | 9.98 MB | AGP 调试证书（`CN=Android Debug`） |
-| `micweave-0.1.0-release-unsigned.apk` | 8.01 MB | 未签名 |
-| `micweave-0.1.0-release-unsigned.aab` | 7.79 MB | 未签名 |
+| `micweave-0.1.0-release.apk` | 8.02 MB | 无自备证书 → AGP 调试证书（`CN=Android Debug`，`apksigner verify` 退出码 0，v2 方案） |
+
+AAB 由 CI 产出（本地不再保留 `dist/android/*.aab`），未提供自备证书时同样以调试证书签名。
 
 APK 内含 `arm64-v8a` / `armeabi-v7a` 两套 `libmicweave_ffi.so`、`libmicweavejni.so`、
 `libc++_shared.so`；`aapt2 dump badging` 已确认 `sdkVersion 26`、`targetSdkVersion 34` 与
@@ -159,8 +160,10 @@ APK 内含 `arm64-v8a` / `armeabi-v7a` 两套 `libmicweave_ffi.so`、`libmicweav
 
 `app/build.gradle.kts` 从 `local.properties`（不入库）或同名环境变量读取四项：
 `MICWEAVE_KEYSTORE`、`MICWEAVE_KEYSTORE_PASSWORD`、`MICWEAVE_KEY_ALIAS`、`MICWEAVE_KEY_PASSWORD`。
-四项齐全时 `buildTypes.release` 自动套用 `signingConfigs.release`，否则产出未签名包。
-**本仓库不包含任何密钥**（`.jks`/`.keystore` 已加入 `.gitignore`），发布前请自行用
+四项齐全时 `buildTypes.release` 套用 `signingConfigs.release`；**缺任意一项时退回 AGP 自动生成的
+调试证书（`~/.android/debug.keystore`）**，因此 release APK 一定带证书、可直接 `adb install`
+（这正是「未包含任何证书」报错的修复点；调试证书仅用于本地/CI 自测，上架前必须换成正式证书）。
+**本仓库不包含任何密钥**（`.jks`/`.keystore` 已加入 `.gitignore`），需要正式签名时请自行用
 `keytool -genkeypair` 生成证书并通过上述变量注入。
 
 ### 5.5 Android 音频后端（AAudio）与平台边界
