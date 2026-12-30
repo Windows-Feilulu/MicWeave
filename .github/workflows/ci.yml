@@ -1,3 +1,10 @@
+﻿# 运行器标签一律使用 GitHub 官方镜像的 `-latest`：ubuntu-latest / windows-latest /
+# macos-latest，无自定义 label、无 self-hosted runner、矩阵只展开 os 列表。
+# 2026-12-31 核对：三者均为当前受支持的镜像，仓库内没有 windows-2019 / ubuntu-20.04 /
+# macos-12 之类已下线的标签；Actions 权限为 enabled + allowed_actions=all，自建 runner 数为 0。
+# 若 job 长时间停在 "Waiting for a runner to pick up this job..."，那不是这里标签的问题
+# （所有标签会同时排队），请检查账户侧：Billing/spending limit、账号 Actions 限制、
+# 或为该仓库配置 self-hosted runner。
 name: CI
 
 on:
@@ -18,6 +25,7 @@ jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,6 +36,7 @@ jobs:
   clippy:
     name: clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -48,6 +57,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # 上限防止某个平台 runner 异常时把 workflow 挂满一小时。
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -77,6 +88,7 @@ jobs:
   docs:
     name: docs
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

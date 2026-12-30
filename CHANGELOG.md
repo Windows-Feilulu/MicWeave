@@ -79,6 +79,9 @@
     `ci.yml` 与 `release.yml` 都调用它。
   - `ci.yml` 删除只做 `cargo check` 的 `cross-check` 矩阵（Android 不再假装被覆盖，
     iOS 因无证书整体不处理），测试任务仍构建完整 workspace（跑测试需要）。
+- **CI 运行器核查**：所有 `runs-on` 均为官方 `-latest` 镜像（ubuntu/windows/macos），
+  无自定义 label、无 self-hosted runner、矩阵只展开 `os` 列表；同时给各 job 加
+  `timeout-minutes`，避免 runner 异常时挂满一小时。
 - **中文字体回退**：新增 `crates/micweave-gui/src/fonts.rs`，从系统字体目录加载一款
   中文字体（Windows 微软雅黑 → 等线 → 黑体 → 宋体；macOS 苹方；Linux Noto CJK /
   文泉驿 / 文鼎），追加到 `Proportional` 与 `Monospace` 回退链**末尾**——
