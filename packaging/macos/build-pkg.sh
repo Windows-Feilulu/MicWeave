@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 构建 macOS .pkg（仅应用，不含 BlackHole）。
+# 构建 macOS .pkg（同时包含 GUI 与 CLI，不含 BlackHole）。
 #
 # 用法：
-#   cargo build --release -p micweave-cli
+#   cargo build --release -p micweave-cli -p micweave-gui
 #   PRODUCTSIGN_IDENTITY="Developer ID Installer: Foo (TEAMID)" packaging/macos/build-pkg.sh [version]
 #
 # 产物： dist/MicWeave-<version>.pkg
@@ -17,16 +17,18 @@ cd "$ROOT"
 
 VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)}"
 BIN="target/release/micweave"
+GUI_BIN="target/release/micweave-gui"
 IDENTITY="${PRODUCTSIGN_IDENTITY:-}"
 STAGE="dist/pkgroot"
 
-if [[ ! -x "$BIN" ]]; then
-    echo "error: $BIN not found; run: cargo build --release -p micweave-cli" >&2
+if [[ ! -x "$BIN" || ! -x "$GUI_BIN" ]]; then
+    echo "error: $BIN / $GUI_BIN not found; run: cargo build --release -p micweave-cli -p micweave-gui" >&2
     exit 1
 fi
 
 rm -rf "$STAGE"
 install -Dm755 "$BIN" "$STAGE/usr/local/bin/micweave"
+install -Dm755 "$GUI_BIN" "$STAGE/usr/local/bin/micweave-gui"
 mkdir -p "$STAGE/usr/local/share/doc/micweave"
 cp docs/user-guide.md docs/install.md docs/virtual-audio.md docs/privacy.md \
    docs/troubleshooting.md docs/third-party-licenses.md CHANGELOG.md \
@@ -36,8 +38,9 @@ mkdir -p dist
 if [[ -n "$IDENTITY" ]]; then
     # Hardened runtime + timestamp 是公证的前置条件。
     codesign --force --options runtime --timestamp --sign "$IDENTITY" "$STAGE/usr/local/bin/micweave"
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$STAGE/usr/local/bin/micweave-gui"
     pkgbuild --root "$STAGE" \
-             --identifier dev.micweave.cli \
+             --identifier dev.micweave \
              --version "$VERSION" \
              --install-location / \
              --sign "$IDENTITY" \
@@ -50,7 +53,7 @@ if [[ -n "$IDENTITY" ]]; then
 else
     echo "warning: PRODUCTSIGN_IDENTITY not set, building unsigned pkg" >&2
     pkgbuild --root "$STAGE" \
-             --identifier dev.micweave.cli \
+             --identifier dev.micweave \
              --version "$VERSION" \
              --install-location / \
              "dist/MicWeave-${VERSION}.pkg"

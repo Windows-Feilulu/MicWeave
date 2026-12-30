@@ -69,16 +69,29 @@ Android 在界面上选择角色。会话状态文件的 `network` 段新增 `ro
 `.github/workflows/ci.yml`：
 
 - `fmt` / `clippy`：Linux，`-D warnings`。
-- `test`：ubuntu / windows / macos 三平台 `cargo test --workspace --all-targets`，
-  外加合成链路延迟报告与会话冒烟测试（无需声卡）。
-- `cross-check`：`aarch64-linux-android`、`armv7-linux-androideabi`、
-  `aarch64-apple-ios`、`aarch64-apple-darwin`、`x86_64-apple-darwin` 上
-  `cargo check -p micweave-core -p micweave-transport -p micweave-ffi`。
+- `test`：ubuntu / windows / macos 三平台 `cargo build --workspace --all-targets` +
+  `cargo test --workspace --all-targets`，外加合成链路延迟报告与会话冒烟测试（无需声卡）。
+  这是唯一保留的“编译”用途——测试需要完整 workspace（含 GUI）才能跑。
+- `android`：调用可复用工作流 `.github/workflows/android.yml`，真实产出 APK/AAB
+  （SDK 34 + build-tools 34 + cmake 3.22.1 + NDK r27 + JDK 17 + 自编译 libopus + Gradle 8.7）。
 - `docs`：`cargo doc --workspace --no-deps`，`RUSTDOCFLAGS=-D warnings`。
+
+`.github/workflows/release.yml`（tag `v*` 或手动）：桌面三平台都会
+`cargo build --release -p micweave-cli -p micweave-gui`，安装包**同时包含 CLI 与 GUI**：
+
+| 平台 | 产物 | 签名 |
+|---|---|---|
+| Windows | `dist/MicWeave-<ver>-x64-setup.exe`（GUI 快捷方式 + CLI 快捷方式） | 未做代码签名 |
+| Linux | `dist/micweave_<ver>_amd64.deb`、`MicWeave-<ver>-x86_64.AppImage` | — |
+| macOS | `dist/MicWeave-<ver>.pkg`（`micweave` + `micweave-gui`） | 需 `PRODUCTSIGN_IDENTITY`/`NOTARY_PROFILE`，未配置则未签名 |
+| Android | debug APK、release APK（无证书时 unsigned）、AAB | 需自备 keystore（四要素环境变量） |
+
+iOS 故意不在矩阵里：没有 Apple 开发者证书与 provisioning profile，`cargo check`
+也不能证明 IPA 可用，因此不构建、不发布。
 
 未纳入 CI（环境阻塞）：
 
-- 真实声卡设备测试、24 小时稳定性、跨平台真机矩阵、CI 内的 Android APK / iOS IPA 打包、
+- 真实声卡设备测试、24 小时稳定性、跨平台真机矩阵、Android 真机安装验证、iOS IPA 打包、
   macOS 公证。这些需要专用硬件、签名证书与长时运行环境。
   （Android APK/AAB 已在本机手工验证，见第 5 节。）
 

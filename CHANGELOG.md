@@ -69,6 +69,16 @@
   （`Strings.kt`）默认跟随系统语言（`sys-locale` / `Locale`），并各提供手动切换按钮。
 - **GUI 不显示控制台窗口**：`micweave-gui` 以 `windows_subsystem = "windows"` 链接
   （PE 子系统 = GUI），双击不再弹出命令行窗口；`micweave.exe`（CLI）仍为控制台程序。
+- **CI 与发布流程改造**：不再允许“只编 CLI”的构建或安装包。
+  - `release.yml`：桌面三平台都改为 `cargo build --release -p micweave-cli -p micweave-gui`，
+    Windows 安装器（`MicWeave.iss`）、Linux deb/AppImage（新增 `micweave-gui.desktop`）、
+    macOS pkg（`micweave` + `micweave-gui`）全部同时包含 GUI 与 CLI。
+  - 新增可复用工作流 `.github/workflows/android.yml`：安装 JDK 17 / SDK 34 / build-tools 34 /
+    cmake 3.22.1 / NDK r27，交叉编译静态 `libopus.a`，`cargo-ndk` 产 `.so`，
+    Gradle 8.7 打出 debug APK、release APK 与 AAB 并上传 artifact；
+    `ci.yml` 与 `release.yml` 都调用它。
+  - `ci.yml` 删除只做 `cargo check` 的 `cross-check` 矩阵（Android 不再假装被覆盖，
+    iOS 因无证书整体不处理），测试任务仍构建完整 workspace（跑测试需要）。
 - **中文字体回退**：新增 `crates/micweave-gui/src/fonts.rs`，从系统字体目录加载一款
   中文字体（Windows 微软雅黑 → 等线 → 黑体 → 宋体；macOS 苹方；Linux Noto CJK /
   文泉驿 / 文鼎），追加到 `Proportional` 与 `Monospace` 回退链**末尾**——

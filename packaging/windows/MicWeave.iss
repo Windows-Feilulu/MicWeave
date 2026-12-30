@@ -1,9 +1,10 @@
 ; MicWeave Windows installer (Inno Setup 6+).
 ;
-; 构建：先 `cargo build --release -p micweave-cli`，再用 Inno Setup 编译本脚本：
+; 构建：先 `cargo build --release -p micweave-cli -p micweave-gui`，再用 Inno Setup 编译本脚本：
 ;   iscc packaging\windows\MicWeave.iss
 ; 产物：dist\MicWeave-<version>-x64-setup.exe
 ;
+; 安装包同时包含 GUI（micweave-gui.exe，无控制台窗口）与 CLI（micweave.exe）。
 ; 重要：安装包**只包含应用与快捷方式**。虚拟麦克风依赖用户自行安装的第三方虚拟声卡
 ; （推荐 VB-Audio Virtual Cable），本安装器不包含任何内核驱动，也不需要驱动签名。
 
@@ -11,6 +12,7 @@
 #define AppVersion "0.1.0"
 #define AppPublisher "MicWeave Contributors"
 #define AppExe "micweave.exe"
+#define AppGuiExe "micweave-gui.exe"
 #define ProjectRoot "..\.."
 #define VendorUrl "https://vb-audio.com/Cable/"
 
@@ -38,18 +40,21 @@ PrivilegesRequired=lowest
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
+Source: "{#ProjectRoot}\target\release\{#AppGuiExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectRoot}\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectRoot}\docs\*.md"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs
 Source: "{#ProjectRoot}\CHANGELOG.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
+Name: "{group}\MicWeave"; Filename: "{app}\{#AppGuiExe}"; WorkingDir: "{app}"
 Name: "{group}\MicWeave 命令行"; Filename: "{cmd}"; Parameters: "/k ""{app}\{#AppExe}"" devices"; WorkingDir: "{app}"
 Name: "{group}\虚拟麦克风帮助"; Filename: "{app}\docs\virtual-audio.md"
 Name: "{group}\卸载 MicWeave"; Filename: "{uninstallexe}"
 
 [Run]
+Filename: "{app}\{#AppGuiExe}"; Description: "启动 MicWeave 图形界面"; Flags: postinstall nowait skipifsilent
 Filename: "{#VendorUrl}"; Description: "打开 VB-Audio Virtual Cable 下载页（安装后可获得系统虚拟麦克风）"; Flags: postinstall shellexec nowait skipifsilent
-Filename: "{cmd}"; Parameters: "/k ""{app}\{#AppExe}"" devices"; Description: "查看音频设备与平台能力"; Flags: postinstall nowait skipifsilent unchecked
+Filename: "{cmd}"; Parameters: "/k ""{app}\{#AppExe}"" devices"; Description: "查看音频设备与平台能力（命令行）"; Flags: postinstall nowait skipifsilent unchecked
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\docs"

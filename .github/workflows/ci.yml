@@ -68,33 +68,11 @@ jobs:
       - name: Session smoke test (synthetic, no hardware)
         run: cargo run -p micweave-cli -- start --preset local-loopback --synthetic --duration-secs 2 --no-ctrlc --status-file ci-status.json
 
-  cross-check:
-    name: cross-check (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-linux-android
-            os: ubuntu-latest
-          - target: armv7-linux-androideabi
-            os: ubuntu-latest
-          - target: aarch64-apple-ios
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      # Audio backends are platform specific; the transport/core/ffi crates are checked on
-      # every mobile target so the mobile shells can link them.
-      - name: cargo check
-        run: cargo check -p micweave-core -p micweave-transport -p micweave-ffi --target ${{ matrix.target }}
+  android:
+    name: android-apk
+    # Android 必须有真实产物（APK/AAB），不再用 cargo check 假装覆盖。
+    # 复用 release.yml 的同一份工作流，配方见 .github/workflows/android.yml。
+    uses: ./.github/workflows/android.yml
 
   docs:
     name: docs

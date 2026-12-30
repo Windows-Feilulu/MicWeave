@@ -93,13 +93,15 @@ micweave virtual list
 
 | 平台 | 产物 | 说明 |
 |---|---|---|
-| Windows | `MicWeave-<版本>-x64-setup.exe` | Inno Setup 安装器，仅应用与快捷方式；安装结束时提示安装 VB-CABLE |
-| macOS | `MicWeave-<版本>.pkg` | 承载 `micweave` 二进制；不含 BlackHole |
-| Linux | `micweave_<版本>_amd64.deb`、`MicWeave-<版本>-x86_64.AppImage` | deb 声明 `pipewire` 依赖 |
+| Windows | `MicWeave-<版本>-x64-setup.exe` | Inno Setup 安装器，含 `micweave-gui.exe` 与 `micweave.exe`；仅应用与快捷方式；安装结束时提示安装 VB-CABLE |
+| macOS | `MicWeave-<版本>.pkg` | 承载 `micweave` 与 `micweave-gui`；不含 BlackHole |
+| Linux | `micweave_<版本>_amd64.deb`、`MicWeave-<版本>-x86_64.AppImage` | 含 GUI 与 CLI；deb 声明 `pipewire` 依赖 |
+| Android | `app-debug.apk`、`app-release-unsigned.apk`、`app-release.aab` | CI 产物；签名需自备 keystore |
 
 打包脚本位于 `packaging/`：`windows/MicWeave.iss`（Inno Setup）、
 `linux/build-deb.sh`、`linux/build-appimage.sh`、`macos/build-pkg.sh`，
-可在本地或 CI 执行。
+可在本地或 CI 执行；四个脚本都要求先
+`cargo build --release -p micweave-cli -p micweave-gui`（GUI 必须一起打进去）。
 
 ## 5. 可选的 AEC 组件（LocalVQE）
 

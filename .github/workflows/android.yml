@@ -1,0 +1,113 @@
+name: android-apk
+
+# 可复用工作流：交叉编译 Rust 引擎并用 Gradle 打出 Android APK / AAB。
+#
+# 复用自 `ci.yml`（每次推送验证）与 `release.yml`（标签发布产物）。
+# 配方与仓库里跑通的本机构建一致（见 docs/platform-matrix.md 第 5 节）：
+#   1. JDK 17（AGP 8.5 不支持 JDK 21+）+ Android SDK 34 + build-tools 34 + cmake 3.22.1 + NDK r27；
+#   2. 用 NDK 交叉编译静态 libopus.a（audiopus_sys 交叉编译找不到目标平台 opus）；
+#   3. `cargo-ndk` 逐 ABI 产出 libmicweave_ffi.so（Gradle 任务里设置 LIBOPUS_LIB_DIR）；
+#   4. Gradle 打包 debug APK、release APK（无签名证书时为 *-unsigned.apk）与 AAB。
+#
+# 签名：仓库不存放任何密钥。要出签名 release 包，请把 keystore 放进 CI secret 并以
+# `MICWEAVE_KEYSTORE` 等四个环境变量注入（见 docs/platform-matrix.md 5.4）。
+
+on:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_API: "34"
+  NDK_VERSION: "27.0.12077973"
+  CMAKE_VERSION: "3.22.1"
+  BUILD_TOOLS: "34.0.0"
+
+jobs:
+  apk:
+    name: build apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          # `yes` 会被 SIGPIPE 中断，pipefail 下必须兜底，否则整个步骤会假失败。
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;${BUILD_TOOLS}" \
+            "cmake;${CMAKE_VERSION}" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      # audiopus_sys 的 build.rs 只按构建机判断分支，交叉编译到 Android 时会去找 crate
+      # 内置的 msvc 预编译库，所以必须自带 libopus.a。
+      - name: Build static libopus for both ABIs
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/opus.tar.gz https://downloads.xiph.org/releases/opus/opus-1.4.tar.gz
+          tar -xzf /tmp/opus.tar.gz -C /tmp
+          export PATH="${ANDROID_SDK_ROOT}/cmake/${CMAKE_VERSION}/bin:$PATH"
+          for abi in arm64-v8a armeabi-v7a; do
+            cmake -S /tmp/opus-1.4 -B "/tmp/opus-${abi}" \
+              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="${abi}" \
+              -DANDROID_PLATFORM="android-26" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DOPUS_BUILD_PROGRAMS=OFF \
+              -DOPUS_BUILD_TESTING=OFF \
+              -DCMAKE_POLICY_DEFAULT_CMP0057=NEW
+            cmake --build "/tmp/opus-${abi}" --target opus --parallel
+            mkdir -p "mobile/android/prebuilt/opus/${abi}"
+            cp "/tmp/opus-${abi}/libopus.a" "mobile/android/prebuilt/opus/${abi}/"
+          done
+          ls -l mobile/android/prebuilt/opus/*/libopus.a
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build debug/release APK and AAB
+        working-directory: mobile/android
+        run: gradle --no-daemon --stacktrace assembleDebug assembleRelease bundleRelease
+
+      - name: Report artifacts
+        working-directory: mobile/android
+        run: |
+          set -euo pipefail
+          aapt2="${ANDROID_SDK_ROOT}/build-tools/${BUILD_TOOLS}/aapt2"
+          ls -l app/build/outputs/apk/debug/*.apk \
+                app/build/outputs/apk/release/*.apk \
+                app/build/outputs/bundle/release/*.aab
+          "$aapt2" dump badging app/build/outputs/apk/debug/*.apk | head -n 3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: micweave-android
+          path: |
+            mobile/android/app/build/outputs/apk/debug/*.apk
+            mobile/android/app/build/outputs/apk/release/*.apk
+            mobile/android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error

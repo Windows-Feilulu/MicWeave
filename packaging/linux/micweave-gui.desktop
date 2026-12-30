@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MicWeave
+GenericName=Shared audio microphone
+Comment=Cross-platform shared audio microphone (Opus/UDP + AEC)
+Exec=micweave-gui
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;Network;
+Keywords=audio;microphone;virtual;opus;aec;loopback;
+StartupNotify=true
