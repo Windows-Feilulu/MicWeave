@@ -106,7 +106,36 @@
 - `micweave latency` 改为逐帧合成测试音（不再预渲染整段音频），内存占用不再随
   `--seconds` 线性增长；`--seconds` 限制在 1–600。
 
+### 新增
+
+- **通话式交互模型（桌面 GUI + Android）**：「客户端 / 服务端」只决定网络角色，与采集方向无关。
+  会话固定包含两条路由（`麦克风 → [AEC] → network` 与 `network → 扬声器 / 虚拟麦克风`），
+  连接后默认不采集；任一端点「开始采集」才开始发送，对端自动进入输出。
+  引擎新增 `SessionHandle::set_capture()`（运行中开关，不重建会话、不打断握手）与
+  FFI `micweave_session_set_capture()`，GUI/Android 都改用它。
+- **对端采集状态**：`NetworkStatus` 新增 `rx_frames`、`last_packet_ms`、`peer_active`，
+  对端开始采集时本机禁用「开始采集」并提示正在输出。
+- **一眼可见的连接状态**：GUI 顶部彩色横幅（未连接/监听中/连接中/已连接/失败），
+  Android 使用大号状态行；会话线程里的致命错误（如握手超时）通过
+  `SessionHandle::last_error()` → `micweave_session_last_error` 暴露到界面，
+  不再出现「一直连接中」。
+- **回声延迟测量改为真实链路**：新增 `InboundTap`（会话内记录对端回传的音频）与
+  `SessionHandle::calibrate_via_peer()` / `run_remote_calibration()`：
+  本机外放校准音 → 对端麦克风采集 → 网络回传 → 本机互相关检测延迟。
+  没有回传数据或检测不到校准音时返回明确错误（不再是 0 ms）。
+- Android 界面不再显示原始 JSON：状态改为「会话 / 网络 / 采集 / 播放 / 回声消除」可读文本，
+  并显示监听端口与对端地址。
+
 ### 修复
+
+- **CI（ubuntu clippy）**：`micweave-gui` 的 `eframe` 关闭了默认 feature，Linux 下 winit
+  报 `compile_error!("The platform ... is not supported by winit")`；
+  显式打开 `x11`/`wayland`。
+- **CI（Android job）**：`android-actions/setup-android@v3` 默认尝试安装已下线的 `tools` 包，
+  `sdkmanager` 报 `Warning: Failed to find package 'tools'` 后 exit 1；
+  改为 `packages: "platform-tools"`，其余包在下一步按版本安装。
+- Android 客户端改用临时本地端口（`bind = "0.0.0.0:0"`），避免与服务端端口相同导致的
+  NAT / 端口映射自环；服务端仍固定监听 47777。
 
 - **真机启动闪退（`UnsatisfiedLinkError`）**：JNI 桥的 `CMakeLists.txt` 把 Rust 的
   `libmicweave_ffi.so` 以 `IMPORTED_LOCATION` 绝对路径交给链接器，而 rustc 产出的 cdylib

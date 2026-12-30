@@ -44,7 +44,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # setup-android 默认会尝试安装已下线的 "tools" 包，sdkmanager 会报
+      # `Warning: Failed to find package 'tools'` 并以退出码 1 结束整个 job。
+      # 显式只装 platform-tools，其余包在下一步按版本安装。
       - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
 
       - name: Install Android SDK packages
         run: |

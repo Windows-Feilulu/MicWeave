@@ -274,3 +274,29 @@ llvm-readelf -d lib/arm64-v8a/libmicweavejni.so | Select-String NEEDED
 `127.0.0.1:16384  device  product:manet model:23117RK66C`。
 网桥模式下 guest 走 DHCP 上 LAN，宿主侧没有再暴露可连端口，故**不能**用真实局域网 IP 直连。
 
+### 5.8 通话式交互模型与模拟器联调限制
+
+会话配置固定两条路由（`mic → [aec] → network`、`network → speaker|virtual_mic`），
+「客户端 / 服务端」只决定谁 `connect`、谁 `listen`；是否发送由
+`micweave_session_set_capture()` 在运行中开关，因此切换采集方向不需要重建会话、也不打断握手。
+对端是否在采集由 `network.peer_active` 反映（`rx_frames` 增加且最近 1 秒内还有包）。
+
+本机已用**两个 Windows 进程**验证该模型（`127.0.0.1` 上 server `listen` + client `connect`）：
+
+```text
+client: routes[mic-to-network] frames=400 → server: routes[network-to-speaker] frames=400
+        network{role=connect, peer=127.0.0.1:47792, rx_frames=…}
+```
+
+模拟器侧的**联调限制**（MuMu 切到「网络桥接 + adb 远程连接」之后出现）：
+guest 到宿主的 ICMP 与普通 UDP（`nc -u` 手工发包）都能到达，但本引擎的握手包在本轮测试中
+始终没能完成（客户端 `Error::Timeout`、服务端 `accept` 超时），因此
+「手机 ↔ 电脑」的端到端链路与「电脑外放 → 手机录音 → 回传」的回声校准**未能在模拟器上完成验证**。
+该问题与本仓库代码无关（引擎的原生 UDP 收发在同一台机器的两个进程间正常，见上），
+把 MuMu 的网络模式改回本地（NAT）后即可复核（此时宿主在 `10.0.2.2`）。
+
+Android 侧本轮已验证：安装/启动无崩溃、可读状态文本（非 JSON）、
+连接失败横幅（`连接失败：operation timed out`，来自会话线程的 `last_error`）、
+`连接 / 断开 / 开始采集` 按钮与默认「未连接」状态。客户端使用 `bind = "0.0.0.0:0"`
+临时端口以避免与服务端 47777 冲突。
+

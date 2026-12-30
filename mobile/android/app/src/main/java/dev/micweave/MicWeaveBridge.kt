@@ -40,6 +40,9 @@ object MicWeaveBridge {
 
     @JvmStatic external fun statusJson(handle: Long): String
 
+    /** 开启/关闭本机采集并发送（「开始采集」开关）；不会重建会话，对端握手保持不变。 */
+    @JvmStatic external fun setCapture(handle: Long, enabled: Boolean): Boolean
+
     @JvmStatic external fun stopSession(handle: Long)
 
     @JvmStatic external fun destroySession(handle: Long)

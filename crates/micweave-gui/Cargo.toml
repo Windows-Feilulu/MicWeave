@@ -22,4 +22,8 @@ sys-locale.workspace = true
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "default_fonts",
+    # Linux（CI 的 ubuntu runner）必须显式打开 winit 的后端 feature，
+    # 否则 winit 会直接 compile_error!("The platform ... is not supported by winit")。
+    "x11",
+    "wayland",
 ] }

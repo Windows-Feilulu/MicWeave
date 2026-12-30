@@ -458,6 +458,9 @@ fn cmd_start(args: StartArgs) -> anyhow::Result<()> {
         status_path: status_path.clone(),
         stop,
         status_sink: None,
+        inbound_tap: None,
+        // CLI 保持“启动即采集”的旧行为；SIGINT/--duration 结束后进程退出。
+        capture: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
     })?;
     for route in &report.routes {
         println!(

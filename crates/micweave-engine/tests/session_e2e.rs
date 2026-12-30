@@ -133,6 +133,8 @@ fn aec_bypass_keeps_audio_flowing() {
         status_path: status_path("aec"),
         stop: Arc::new(AtomicBool::new(false)),
         status_sink: None,
+        inbound_tap: None,
+        capture: Arc::new(AtomicBool::new(true)),
     })
     .unwrap();
     assert!(report.aec.enabled);
@@ -165,6 +167,8 @@ fn every_local_preset_runs_with_synthetic_endpoints() {
             status_path: status_path(preset.as_str()),
             stop: Arc::new(AtomicBool::new(false)),
             status_sink: None,
+            inbound_tap: None,
+            capture: Arc::new(AtomicBool::new(true)),
         })
         .unwrap_or_else(|e| panic!("preset {} failed: {e}", preset.as_str()));
         assert!(

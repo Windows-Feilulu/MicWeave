@@ -21,6 +21,8 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONException
+import org.json.JSONObject
 
 /**
  * 最小移动端 UI：权限申请、AAudio 后端初始化、客户端/服务端角色选择、启动/停止会话、
@@ -37,6 +39,12 @@ class MainActivity : AppCompatActivity() {
     private var handle: Long = 0
     private var statusTicks = 0
     private var playbackOnly = false
+    /// 本机是否正在采集并发送（对应「开始采集」按钮）。
+    private var capturing = false
+    /// 最近一次状态里对端是否在采集（决定是否禁用本机的「开始采集」）。
+    private var peerCapturing = false
+    /// 最近一次网络状态（连接状态、对端地址、对端是否在采集）。
+    private var lastNetwork: JSONObject? = null
     private var lang: String = Strings.detectLang()
     private var audioBackendReady = false
     private var audioManager: AudioManager? = null
@@ -45,6 +53,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var titleView: TextView
     private lateinit var statusView: TextView
+    private lateinit var stateView: TextView
     private lateinit var roleLabel: TextView
     private lateinit var roleGroup: RadioGroup
     private lateinit var serverRadio: RadioButton
@@ -53,11 +62,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var peerInput: EditText
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
+    private lateinit var captureButton: Button
     private lateinit var devicesButton: Button
     private lateinit var langButton: Button
 
     companion object {
         private const val TAG = "MicWeave"
+        /// 与 `buildConfig()` 里的 `transport.bind` 保持一致，用于在界面上显示监听端口。
+        private const val LISTEN_PORT = "47777"
         private const val EXTRA_AUTOSTART = "micweave.autostart"
         private const val EXTRA_ROLE = "micweave.role"
         private const val EXTRA_PEER = "micweave.peer"
@@ -67,10 +79,27 @@ class MainActivity : AppCompatActivity() {
     private val pollStatus = object : Runnable {
         override fun run() {
             if (handle != 0L) {
-                statusView.text = MicWeaveBridge.statusJson(handle)
+                // 会话线程里的致命错误（握手超时等）必须一眼看到，否则界面会永远停在“连接中”。
+                val failure = MicWeaveBridge.lastError(handle)
+                if (failure.isNotBlank()) {
+                    failAndReset(failure.trim())
+                    poller.postDelayed(this, 500)
+                    return@run
+                }
+                val json = MicWeaveBridge.statusJson(handle)
+                val status = try {
+                    JSONObject(json)
+                } catch (e: JSONException) {
+                    null
+                }
+                if (status != null) {
+                    applyStatus(status)
+                } else {
+                    statusView.text = json
+                }
                 // debug 构建每 5 秒把状态打到 logcat，便于无 UI 自动化时核对链路指标。
                 if (isDebuggable && ++statusTicks % 10 == 0) {
-                    Log.i(TAG, "status: ${statusView.text}")
+                    Log.i(TAG, "status: $json")
                 }
             }
             poller.postDelayed(this, 500)
@@ -114,12 +143,17 @@ class MainActivity : AppCompatActivity() {
             setSingleLine(true)
         }
 
-        startButton = Button(this).apply { setOnClickListener { startSession() } }
-        stopButton = Button(this).apply { setOnClickListener { stopSession() } }
+        startButton = Button(this).apply { setOnClickListener { connect() } }
+        stopButton = Button(this).apply { setOnClickListener { disconnect() } }
+        captureButton = Button(this).apply { setOnClickListener { toggleCapture() } }
         devicesButton = Button(this).apply {
             setOnClickListener { statusView.text = MicWeaveBridge.devicesJson() }
         }
 
+        stateView = TextView(this).apply {
+            textSize = 16f
+            setPadding(0, 24, 0, 24)
+        }
         statusView = TextView(this).apply { textSize = 12f }
 
         root.addView(titleView)
@@ -130,7 +164,9 @@ class MainActivity : AppCompatActivity() {
         root.addView(peerInput)
         root.addView(startButton)
         root.addView(stopButton)
+        root.addView(captureButton)
         root.addView(devicesButton)
+        root.addView(stateView)
         root.addView(statusView)
         setContentView(root)
 
@@ -146,6 +182,7 @@ class MainActivity : AppCompatActivity() {
         Log.i(TAG, "native audio init ok=$audioBackendReady version=$nativeVersion")
 
         applyLanguage()
+        stopButton.isEnabled = false
         if (!audioBackendReady) {
             statusView.text = Strings.t(lang, "audio_init_failed")
         }
@@ -184,8 +221,14 @@ class MainActivity : AppCompatActivity() {
         } else {
             roleGroup.check(serverRadio.id)
         }
-        Log.i(TAG, "autostart: role=${role ?: "listen"} peer=${peerInput.text}")
-        startButton.post { startSession() }
+        Log.i(TAG, "autostart: role=${role ?: "listen"} peer=${peerInput.text} playbackOnly=$playbackOnly")
+        startButton.post {
+            connect()
+            if (!playbackOnly) {
+                // 自动化：连接后直接开始采集，省掉一次点击。
+                captureButton.post { toggleCapture(true) }
+            }
+        }
     }
 
     /** 原生库版本号；原生库不可用时返回 `unavailable`，避免取版本号本身导致闪退。 */
@@ -207,9 +250,14 @@ class MainActivity : AppCompatActivity() {
         clientRadio.text = Strings.t(lang, "role_client")
         peerLabel.text = Strings.t(lang, "peer")
         peerInput.hint = Strings.t(lang, "peer_hint")
-        startButton.text = Strings.t(lang, "start")
-        stopButton.text = Strings.t(lang, "stop")
+        startButton.text = Strings.t(lang, "connect")
+        stopButton.text = Strings.t(lang, "disconnect")
+        captureButton.text = Strings.t(
+            lang,
+            if (capturing) "capture_stop" else "capture_start",
+        )
         devicesButton.text = Strings.t(lang, "devices")
+        renderState()
     }
 
     private fun requestMicPermission() {
@@ -224,42 +272,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 生成当前角色对应的 TOML 配置（与桌面端共用同一份 schema）。 */
+    /**
+     * 生成会话配置（与桌面端共用同一份 schema）。
+     *
+     * 「客户端 / 服务端」只决定**网络角色**（谁发起连接），与采集方向无关：
+     * 每个会话同时带 `mic → network` 与 `network → speaker` 两条路由，
+     * 是否真的发送由 `micweave_session_set_capture` 这个开关控制（对应「开始采集」）。
+     */
     private fun buildConfig(): String {
+        // 客户端用临时端口（0）：和「对端端口」相同会导致模拟器 NAT / 端口映射产生自环，
+        // 服务端仍然固定监听 LISTEN_PORT。
+        val bind = if (clientRadio.isChecked) "0.0.0.0:0" else "0.0.0.0:$LISTEN_PORT"
         val transport = StringBuilder(
             """
             [transport]
-            bind = "0.0.0.0:47777"
+            bind = "$bind"
             """.trimIndent(),
         )
-        val route = if (clientRadio.isChecked) {
+        if (clientRadio.isChecked) {
             transport.append("\nrole = \"connect\"\npeer = \"${peerInput.text.toString().trim()}\"")
-            if (playbackOnly) {
-                // debug 自动化专用：客户端只收不发，用来验证「接收 → 解码 → AAudio 播放」。
-                """
-                [[routes]]
-                name = "network-to-speaker"
-                source = { kind = "network" }
-                sink = { kind = "speaker" }
-                """.trimIndent()
-            } else {
-                """
-                [[routes]]
-                name = "mic-to-network"
-                source = { kind = "mic" }
-                processing = [ { kind = "aec" } ]
-                sink = { kind = "network" }
-                """.trimIndent()
-            }
         } else {
             transport.append("\nrole = \"listen\"")
+        }
+        // playbackOnly 仅用于 debug 自动化：只验证「接收 → 解码 → AAudio 播放」。
+        val micRoute = if (playbackOnly) {
+            ""
+        } else {
             """
+            [[routes]]
+            name = "mic-to-network"
+            source = { kind = "mic" }
+            processing = [ { kind = "aec" } ]
+            sink = { kind = "network" }
+            """.trimIndent()
+        }
+        val playRoute = """
             [[routes]]
             name = "network-to-speaker"
             source = { kind = "network" }
             sink = { kind = "speaker" }
-            """.trimIndent()
-        }
+        """.trimIndent()
         return """
             [session]
             name = "android-endpoint"
@@ -273,7 +325,9 @@ class MainActivity : AppCompatActivity() {
 
             $transport
 
-            $route
+            $micRoute
+
+            $playRoute
         """.trimIndent()
     }
 
@@ -293,7 +347,7 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     poller.post {
                         statusView.text = Strings.t(lang, "focus_lost")
-                        stopSession()
+                        disconnect()
                     }
                 }
             }
@@ -308,9 +362,11 @@ class MainActivity : AppCompatActivity() {
         focusRequest = null
     }
 
-    private fun startSession() {
+    /** 建立会话（网络连接）。采集默认关闭，等用户点「开始采集」。 */
+    private fun connect() {
         if (handle != 0L) return
-        Log.i(TAG, "startSession: role=${if (clientRadio.isChecked) "connect" else "listen"} audioReady=$audioBackendReady")
+        val role = if (clientRadio.isChecked) "connect" else "listen"
+        Log.i(TAG, "connect: role=$role audioReady=$audioBackendReady")
         if (!audioBackendReady) {
             statusView.text = Strings.t(lang, "audio_not_ready")
             return
@@ -340,16 +396,163 @@ class MainActivity : AppCompatActivity() {
             MicWeaveBridge.destroySession(handle)
             handle = 0
             abandonAudioFocus()
+            return
         }
+        // 连接后先不发音频：等用户点「开始采集」。
+        val captureApplied = MicWeaveBridge.setCapture(handle, !playbackOnly)
+        capturing = captureApplied && !playbackOnly
+        startButton.isEnabled = false
+        stopButton.isEnabled = true
+        applyLanguage()
     }
 
-    private fun stopSession() {
+    /** 切换「本机采集并发送」。不重建会话，因此对端握手不受影响。 */
+    private fun toggleCapture(force: Boolean? = null) {
         if (handle == 0L) return
-        statusView.text = MicWeaveBridge.statusJson(handle)
+        val next = force ?: !capturing
+        if (next && peerCapturing) {
+            statusView.text = Strings.t(lang, "state_peer_capturing")
+            return
+        }
+        if (!MicWeaveBridge.setCapture(handle, next)) {
+            statusView.text = MicWeaveBridge.lastError(handle)
+            return
+        }
+        capturing = next
+        Log.i(TAG, "setCapture -> $capturing")
+        applyLanguage()
+    }
+
+    private fun disconnect() {
+        if (handle == 0L) return
         MicWeaveBridge.stopSession(handle)
         MicWeaveBridge.destroySession(handle)
         handle = 0
+        capturing = false
+        peerCapturing = false
+        lastNetwork = null
         abandonAudioFocus()
+        startButton.isEnabled = true
+        stopButton.isEnabled = false
+        stateView.text = Strings.t(lang, "state_idle")
+        stateView.setTextColor(0xFF666666.toInt())
+        statusView.text = ""
+    }
+
+    /** 会话线程报错：释放句柄但把失败原因留在横幅上。 */
+    private fun failAndReset(message: String) {
+        MicWeaveBridge.stopSession(handle)
+        MicWeaveBridge.destroySession(handle)
+        handle = 0
+        capturing = false
+        peerCapturing = false
+        lastNetwork = null
+        abandonAudioFocus()
+        startButton.isEnabled = true
+        stopButton.isEnabled = false
+        stateView.text = String.format(Strings.t(lang, "state_failed"), message)
+        stateView.setTextColor(0xFFB00020.toInt())
+        captureButton.text = Strings.t(lang, "capture_start")
+        captureButton.isEnabled = false
+        Log.e(TAG, "session failed: $message")
+    }
+
+    /**
+     * 连接状态一眼可见：未连接 / 监听中 / 连接中 / 已连接 / 失败，以及当前谁在采集。
+     * 状态文本用可读文案渲染，不再把原始 JSON 丢给用户。
+     */
+    private fun renderState() {
+        val connected = lastNetwork?.optBoolean("connected") == true
+        val text: String
+        val color: Int
+        if (handle == 0L) {
+            text = Strings.t(lang, "state_idle")
+            color = 0xFF666666.toInt()
+        } else if (!connected) {
+            text = if (clientRadio.isChecked) {
+                String.format(Strings.t(lang, "state_connecting"), peerInput.text.toString().trim())
+            } else {
+                String.format(Strings.t(lang, "state_listening"), LISTEN_PORT)
+            }
+            color = 0xFFB26A00.toInt()
+        } else if (peerCapturing) {
+            text = Strings.t(lang, "state_peer_capturing")
+            color = 0xFF1B7F3A.toInt()
+        } else if (capturing) {
+            text = Strings.t(lang, "state_capturing")
+            color = 0xFF1B7F3A.toInt()
+        } else {
+            text = String.format(
+                Strings.t(lang, "state_connected"),
+                lastNetwork?.optString("peer_addr").orEmpty(),
+            )
+            color = 0xFF1B7F3A.toInt()
+        }
+        stateView.text = text
+        stateView.setTextColor(color)
+        captureButton.isEnabled = handle != 0L && connected && (capturing || !peerCapturing)
+        captureButton.text = Strings.t(lang, if (capturing) "capture_stop" else "capture_start")
+    }
+
+    /** 把状态 JSON 翻译成可读信息（不再直接展示 JSON）。 */
+    private fun applyStatus(status: JSONObject) {
+        val network = status.optJSONObject("network")
+        lastNetwork = network
+        peerCapturing = network?.optBoolean("peer_active") == true
+        if (capturing && peerCapturing) {
+            // 对端开始采集后本机自动让出采集（避免双方同时发送）。
+            toggleCapture(false)
+        }
+        renderState()
+
+        val lines = mutableListOf<String>()
+        val t = { key: String -> Strings.t(lang, key) }
+        val format = status.optJSONObject("session_format")
+        val rate = format?.optInt("sample_rate") ?: 0
+        val ch = format?.optInt("channels") ?: 0
+        lines += "${t("st_session")}: ${status.optString("name")} · " +
+            String.format("%.1f s · %d Hz/%d ch", status.optDouble("uptime_secs"), rate, ch)
+
+        if (network == null) {
+            lines += "${t("st_network")}: ${t("st_none")}"
+        } else {
+            val role = network.optString("role")
+            val roleText = if (role == "listen") t("role_server") else t("role_client")
+            lines += "${t("st_network")}: ${t("st_routerole")} $roleText · " +
+                "${t("st_listen")} ${network.optString("local_addr")} · " +
+                "${t("st_peer")} ${network.optString("peer_addr")} · " +
+                "${t("st_rx")} ${network.optLong("rx_frames")} ${t("st_frames")}"
+        }
+
+        val routes = status.optJSONArray("routes")
+        if (routes != null) {
+            for (i in 0 until routes.length()) {
+                val route = routes.optJSONObject(i) ?: continue
+                val name = route.optString("name")
+                val mode = route.optString("mode")
+                val label = when {
+                    name.startsWith("mic") -> t("st_capture")
+                    mode == "network-in" -> t("st_playback")
+                    else -> name
+                }
+                val state = if (name.startsWith("mic")) {
+                    if (capturing) t("st_on") else t("st_off")
+                } else {
+                    t("st_on")
+                }
+                val device = route.optString("device")
+                val deviceText = if (device.isEmpty() || device == "null") "" else " · $device"
+                lines += "$label: $state · $name ${route.optLong("frames")} ${t("st_frames")}" +
+                    " · ${route.optString("device_state")}$deviceText"
+            }
+        }
+
+        val aec = status.optJSONObject("aec")
+        if (aec != null) {
+            lines += "${t("st_aec")}: ${aec.optString("backend")} · " +
+                String.format("%.1f ms", aec.optDouble("algorithmic_latency_ms"))
+        }
+        statusView.text = lines.joinToString("\n")
     }
 
     /**
@@ -357,13 +560,13 @@ class MainActivity : AppCompatActivity() {
      * 长时间后台录音会被系统限制甚至杀死，直接停止比留下半死的音频线程更可靠。
      */
     override fun onStop() {
-        stopSession()
+        disconnect()
         super.onStop()
     }
 
     override fun onDestroy() {
         poller.removeCallbacks(pollStatus)
-        stopSession()
+        disconnect()
         abandonAudioFocus()
         super.onDestroy()
     }

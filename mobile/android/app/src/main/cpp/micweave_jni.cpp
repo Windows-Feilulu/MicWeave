@@ -19,6 +19,7 @@ int micweave_session_start(void *session);
 int micweave_session_is_running(void *session);
 char *micweave_session_last_error(void *session);
 char *micweave_session_status_json(void *session);
+int micweave_session_set_capture(void *session, int enabled);
 void micweave_session_stop(void *session);
 void micweave_session_destroy(void *session);
 int micweave_android_init_audio(void *java_vm, void *context);
@@ -125,6 +126,14 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_dev_micweave_MicWeaveBridge_statusJson(JNIEnv *env, jclass, jlong handle) {
     return to_jstring(env, take(micweave_session_status_json(
                                  reinterpret_cast<void *>(handle))));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_micweave_MicWeaveBridge_setCapture(JNIEnv *, jclass, jlong handle, jboolean enabled) {
+    return micweave_session_set_capture(reinterpret_cast<void *>(handle),
+                                        enabled == JNI_TRUE ? 1 : 0) == 0
+               ? JNI_TRUE
+               : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL

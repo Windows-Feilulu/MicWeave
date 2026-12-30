@@ -225,10 +225,20 @@ pub unsafe extern "C" fn micweave_session_last_error(session: *mut MicWeaveSessi
     let Ok(err) = session.last_error.lock() else {
         return std::ptr::null_mut();
     };
-    match err.as_ref() {
-        Some(text) => into_c_string(text.clone()),
-        None => std::ptr::null_mut(),
+    if let Some(text) = err.as_ref() {
+        return into_c_string(text.clone());
     }
+    drop(err);
+    // 会话线程里的致命错误（握手超时、设备打开失败等）也要暴露出来，
+    // 否则移动端只能看到“一直连接中”，无法判断失败原因。
+    if let Ok(guard) = session.handle.lock() {
+        if let Some(handle) = guard.as_ref() {
+            if let Some(text) = handle.last_error() {
+                return into_c_string(text);
+            }
+        }
+    }
+    std::ptr::null_mut()
 }
 
 /// 1 while the session is running, 0 otherwise.
@@ -266,6 +276,33 @@ pub unsafe extern "C" fn micweave_session_status_json(
     match guard.as_ref() {
         Some(handle) => into_c_string(handle.status_json()),
         None => std::ptr::null_mut(),
+    }
+}
+
+/// Enable or disable sending local microphone audio (the "开始采集" toggle).
+///
+/// The session keeps both routes alive (`mic → network` and `network → speaker`); this only
+/// gates whether captured frames are transmitted, so switching does not restart the handshake.
+///
+/// # Safety
+/// $ptr must be NULL or a pointer previously returned by this library / a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn micweave_session_set_capture(
+    session: *mut MicWeaveSession,
+    enabled: i32,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return -1;
+    };
+    let Ok(guard) = session.handle.lock() else {
+        return -1;
+    };
+    match guard.as_ref() {
+        Some(handle) => {
+            handle.set_capture(enabled != 0);
+            0
+        }
+        None => -1,
     }
 }
 

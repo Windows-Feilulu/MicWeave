@@ -49,6 +49,12 @@ pub struct NetworkStatus {
     /// True once the handshake finished, i.e. calibration may be triggered manually.
     pub connected: bool,
     pub dropped_outbound: u64,
+    /// Audio frames received from the peer since the session started.
+    pub rx_frames: u64,
+    /// Milliseconds since the last audio packet from the peer (`null` = never received).
+    pub last_packet_ms: Option<f64>,
+    /// True while the peer is actively sending audio, i.e. the peer is capturing.
+    pub peer_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +112,12 @@ pub struct SessionOptions {
     pub stop: Arc<AtomicBool>,
     /// In-memory copy of the status file, used by embedders (FFI) that cannot read the file.
     pub status_sink: Option<Arc<Mutex<StatusFile>>>,
+    /// Optional recorder for peer audio, used by echo-delay calibration.
+    pub inbound_tap: Option<Arc<Mutex<crate::calibrate::InboundTap>>>,
+    /// Gate for outbound audio: while false the microphone is still drained (so the device keeps
+    /// its timing) but nothing is sent. This is the "开始采集" toggle and does not restart the
+    /// session, hence the peer handshake survives.
+    pub capture: Arc<AtomicBool>,
 }
 
 impl SessionOptions {
@@ -117,6 +129,8 @@ impl SessionOptions {
             status_path,
             stop: Arc::new(AtomicBool::new(false)),
             status_sink: None,
+            inbound_tap: None,
+            capture: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -227,6 +241,8 @@ struct NetReceiver {
     clock_start: Instant,
     frame_buf: Vec<f32>,
     pub last_packet_ms: f64,
+    /// Audio packets received from the peer (used for the `peer_active` status flag).
+    pub rx_frames: u64,
 }
 
 impl NetReceiver {
@@ -248,6 +264,7 @@ impl NetReceiver {
             clock_start: Instant::now(),
             frame_buf: vec![0.0; frame_samples],
             last_packet_ms: 0.0,
+            rx_frames: 0,
         })
     }
 
@@ -258,6 +275,7 @@ impl NetReceiver {
                 self.pipeline
                     .push(pkt.seq, pkt.timestamp, pkt.frame_type, pkt.payload, now_ms);
                 self.last_packet_ms = now_ms;
+                self.rx_frames += 1;
             }
         }
         while let Some(res) = self.pipeline.pull(now_ms, &mut self.frame_buf) {
@@ -332,6 +350,10 @@ struct RouteRunner {
     sink_state: DeviceState,
     hotplug_events: u64,
     last_device_probe: Instant,
+    /// Records peer audio while a calibration measurement is armed.
+    tap: Option<Arc<Mutex<crate::calibrate::InboundTap>>>,
+    /// Outbound gate: false = drain the microphone but do not transmit.
+    capture: Arc<AtomicBool>,
 }
 
 impl RouteRunner {
@@ -416,8 +438,10 @@ impl RouteRunner {
                             }
                         }
                         RouteMode::NetworkOut => {
-                            if let Some(tx) = &mut self.net_tx {
-                                tx.send(&self.frame_buf)?;
+                            if self.capture.load(Ordering::Relaxed) {
+                                if let Some(tx) = &mut self.net_tx {
+                                    tx.send(&self.frame_buf)?;
+                                }
                             }
                         }
                         RouteMode::NetworkIn => {}
@@ -436,6 +460,11 @@ impl RouteRunner {
                     self.pending.drain(..fs);
                     for stage in &mut self.stages {
                         stage.process(&mut self.frame_buf, &self.format)?;
+                    }
+                    if let Some(tap) = &self.tap {
+                        if let Ok(mut tap) = tap.lock() {
+                            tap.push(&self.frame_buf);
+                        }
                     }
                     if let Some(sink) = &mut self.sink {
                         sink.write(&self.frame_buf)?;
@@ -958,6 +987,9 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         role: b.role.to_string(),
         connected: true,
         dropped_outbound: b.dropped_outbound.load(Ordering::Relaxed),
+        rx_frames: 0,
+        last_packet_ms: None,
+        peer_active: false,
     });
 
     let mut runners: Vec<RouteRunner> = Vec::new();
@@ -1082,6 +1114,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             sink_state: DeviceState::Ok,
             hotplug_events: 0,
             last_device_probe: Instant::now(),
+            tap: opts.inbound_tap.clone(),
+            capture: opts.capture.clone(),
         });
     }
 
@@ -1127,6 +1161,26 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         aec: build_aec_status(),
     };
 
+    // Peer liveness comes from the network-in route, so it has to be sampled per status write
+    // instead of once at startup.
+    let net_snapshot = |base: &Option<NetworkStatus>,
+                        runners: &[RouteRunner],
+                        connected: bool|
+     -> Option<NetworkStatus> {
+        base.as_ref().map(|n| {
+            let rx = runners.iter().find_map(|r| r.net_rx.as_ref());
+            NetworkStatus {
+                connected,
+                rx_frames: rx.map(|r| r.rx_frames).unwrap_or(0),
+                last_packet_ms: rx.filter(|r| r.rx_frames > 0).map(|r| r.last_packet_ms),
+                peer_active: rx
+                    .map(|r| r.rx_frames > 0 && r.last_packet_ms < 1000.0)
+                    .unwrap_or(false),
+                ..n.clone()
+            }
+        })
+    };
+
     let tick_period = Duration::from_millis(2);
     loop {
         let tick_started = Instant::now();
@@ -1142,7 +1196,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         }
         if last_status_write.elapsed() >= Duration::from_secs(1) {
             last_status_write = Instant::now();
-            let status = make_status(true, &runners, &tracker.stats(), elapsed, &network_status);
+            let net = net_snapshot(&network_status, &runners, true);
+            let status = make_status(true, &runners, &tracker.stats(), elapsed, &net);
             publish_status(&status_path, opts.status_sink.as_ref(), &status);
         }
         let spent = tick_started.elapsed();
@@ -1160,6 +1215,13 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         role: b.role.to_string(),
         connected: false,
         dropped_outbound: b.dropped_outbound.load(Ordering::Relaxed),
+        rx_frames: runners
+            .iter()
+            .find_map(|r| r.net_rx.as_ref())
+            .map(|r| r.rx_frames)
+            .unwrap_or(0),
+        last_packet_ms: None,
+        peer_active: false,
     });
     let final_status = StatusFile {
         pid: std::process::id(),
@@ -1201,6 +1263,11 @@ fn publish_status(path: &PathBuf, sink: Option<&Arc<Mutex<StatusFile>>>, status:
 pub struct SessionHandle {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<StatusFile>>,
+    tap: Arc<Mutex<crate::calibrate::InboundTap>>,
+    capture: Arc<AtomicBool>,
+    /// First fatal error from the session thread (e.g. handshake timeout). Needed because a
+    /// failed session otherwise just stops updating its status, with no visible reason.
+    error: Arc<Mutex<Option<String>>>,
     join: Option<std::thread::JoinHandle<Result<SessionReport>>>,
 }
 
@@ -1208,6 +1275,12 @@ impl SessionHandle {
     /// Start a session on a background thread.
     pub fn spawn(mut opts: SessionOptions) -> Result<Self> {
         let stop = opts.stop.clone();
+        let tap = opts.inbound_tap.clone().unwrap_or_else(|| {
+            Arc::new(Mutex::new(crate::calibrate::InboundTap::new(
+                opts.config.session.sample_rate,
+            )))
+        });
+        opts.inbound_tap = Some(tap.clone());
         let status = Arc::new(Mutex::new(StatusFile {
             pid: std::process::id(),
             name: opts.config.session.name.clone(),
@@ -1242,15 +1315,63 @@ impl SessionHandle {
             },
         }));
         opts.status_sink = Some(status.clone());
+        let capture = opts.capture.clone();
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let error_slot = error.clone();
         let join = std::thread::Builder::new()
             .name("micweave-session".into())
-            .spawn(move || run_session(opts))
+            .spawn(move || {
+                let result = run_session(opts);
+                if let Err(e) = &result {
+                    if let Ok(mut slot) = error_slot.lock() {
+                        *slot = Some(e.to_string());
+                    }
+                }
+                result
+            })
             .map_err(|e| Error::Device(format!("spawn session thread: {e}")))?;
         Ok(Self {
             stop,
             status,
+            tap,
+            capture,
+            error,
             join: Some(join),
         })
+    }
+
+    /// Fatal error that ended the session thread (handshake timeout, device failure, …).
+    pub fn last_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|e| e.clone())
+    }
+
+    /// Start/stop transmitting the local microphone ("开始采集" toggle).
+    pub fn set_capture(&self, enabled: bool) {
+        self.capture.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether outbound capture is currently enabled.
+    pub fn capture_enabled(&self) -> bool {
+        self.capture.load(Ordering::Relaxed)
+    }
+
+    /// Echo-delay calibration over the live call: play the probe locally, detect it in the audio
+    /// the peer keeps sending back. Requires the peer to be capturing.
+    pub fn calibrate_via_peer(
+        &self,
+        opts: &crate::calibrate::CalibrationOptions,
+    ) -> Result<crate::calibrate::CalibrationReport> {
+        let connected = self
+            .status()
+            .and_then(|s| s.network)
+            .map(|n| n.connected)
+            .unwrap_or(false);
+        if !connected {
+            return Err(Error::Transport(
+                "会话尚未连接对端，无法做回声延迟测量".into(),
+            ));
+        }
+        crate::calibrate::run_remote_calibration(self.tap.clone(), opts)
     }
 
     /// Ask the session loop to stop.
@@ -1325,6 +1446,8 @@ mod tests {
             status_path: status.clone(),
             stop: Arc::new(AtomicBool::new(false)),
             status_sink: None,
+            inbound_tap: None,
+            capture: Arc::new(AtomicBool::new(true)),
         })
         .unwrap();
         assert!(
@@ -1380,6 +1503,8 @@ mod tests {
             status_path: temp_status("aec"),
             stop: Arc::new(AtomicBool::new(false)),
             status_sink: None,
+            inbound_tap: None,
+            capture: Arc::new(AtomicBool::new(true)),
         })
         .unwrap();
         assert!(report.routes[0].frames > 0);
@@ -1411,6 +1536,8 @@ mod tests {
             status_path: temp_status("stereo"),
             stop: Arc::new(AtomicBool::new(false)),
             status_sink: None,
+            inbound_tap: None,
+            capture: Arc::new(AtomicBool::new(true)),
         })
         .unwrap();
         assert!(report.routes[0].frames > 0);

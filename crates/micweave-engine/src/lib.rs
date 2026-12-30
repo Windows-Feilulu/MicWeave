@@ -10,8 +10,8 @@ pub mod network;
 pub mod session;
 
 pub use calibrate::{
-    chirp_probe, measure_delay, run_calibration, CalibrationOptions, CalibrationReport,
-    CalibrationRound, CALIBRATION_RATE,
+    chirp_probe, measure_delay, run_calibration, run_remote_calibration, CalibrationOptions,
+    CalibrationReport, CalibrationRound, InboundTap, CALIBRATION_RATE,
 };
 pub use io_adapter::{ResamplingSink, ResamplingSource};
 pub use network::{

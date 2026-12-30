@@ -262,6 +262,193 @@ pub fn run_calibration(opts: &CalibrationOptions) -> Result<CalibrationReport> {
     })
 }
 
+/// Records the audio a running session receives from the peer, so calibration can correlate
+/// "what we played" with "what came back through the peer's microphone".
+#[derive(Debug)]
+pub struct InboundTap {
+    rate: u32,
+    enabled: bool,
+    samples: Vec<f32>,
+    cap: usize,
+}
+
+impl InboundTap {
+    pub fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            enabled: false,
+            samples: Vec::new(),
+            // 30 s is more than any probe + tail, and bounds memory if nobody collects it.
+            cap: rate as usize * 30,
+        }
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Start a new measurement: drop everything recorded so far.
+    pub fn arm(&mut self) {
+        self.samples.clear();
+        self.enabled = true;
+    }
+
+    /// Stop recording and hand the samples over.
+    pub fn disarm(&mut self) -> Vec<f32> {
+        self.enabled = false;
+        std::mem::take(&mut self.samples)
+    }
+
+    /// Called by the network-in route for every processed frame while armed.
+    pub fn push(&mut self, data: &[f32]) {
+        if !self.enabled || self.samples.len() >= self.cap {
+            return;
+        }
+        let take = data.len().min(self.cap - self.samples.len());
+        self.samples.extend_from_slice(&data[..take]);
+    }
+}
+
+/// Play the probe through the local output device and measure the delay from the audio the peer
+/// sends back (peer microphone → network → our receiver).
+///
+/// This is the only calibration path that exercises the real call loop: local loudspeaker →
+/// peer microphone → peer encoder → network → our decoder. It therefore needs a connected
+/// session whose peer is capturing; without inbound audio it fails loudly instead of
+/// reporting 0 ms.
+pub fn run_remote_calibration(
+    tap: std::sync::Arc<std::sync::Mutex<InboundTap>>,
+    opts: &CalibrationOptions,
+) -> Result<CalibrationReport> {
+    let rate = {
+        let guard = tap
+            .lock()
+            .map_err(|_| Error::Device("tap lock poisoned".into()))?;
+        guard.rate()
+    };
+    let format = AudioFormat::mono(rate);
+    let reference = chirp_probe(rate, opts.probe);
+    let rounds = opts.rounds.max(1);
+    let mut measurements: Vec<CalibrationRound> = Vec::with_capacity(rounds);
+    let mut coarse_confidence = 0.0f32;
+    let mut recording_samples = 0usize;
+    let mut output_name: Option<String> = None;
+
+    let mut sink: Box<dyn AudioSink> = match &opts.output_device {
+        Some(name) => Box::new(CpalSink::open_by_name(name)?),
+        None => Box::new(CpalSink::open_default()?),
+    };
+    if output_name.is_none() {
+        output_name = Some(sink.name().to_string());
+    }
+    sink = Box::new(ResamplingSink::new(sink, format)?);
+
+    for round in 1..=rounds {
+        {
+            let mut guard = tap
+                .lock()
+                .map_err(|_| Error::Device("tap lock poisoned".into()))?;
+            guard.arm();
+        }
+        play_probe(&mut sink, &reference, rate)?;
+        std::thread::sleep(opts.tail);
+        let mic = {
+            let mut guard = tap
+                .lock()
+                .map_err(|_| Error::Device("tap lock poisoned".into()))?;
+            guard.disarm()
+        };
+        if mic.len() < rate as usize / 10 {
+            return Err(Error::Device(format!(
+                "第 {round} 轮没有收到对端回传的音频（只收到 {} ms）。请先在对端点击「开始采集」，\
+                 确认对端麦克风在采集且网络已连通",
+                mic.len() * 1000 / rate as usize
+            )));
+        }
+        recording_samples = recording_samples.max(mic.len());
+        let estimate = measure_delay(&mic, &reference, rate, opts.max_delay_ms);
+        if round == 1 {
+            coarse_confidence =
+                estimate_delay_envelope(&mic, &reference, opts.max_delay_ms, rate).confidence;
+        }
+        // A silent or unrelated recording correlates weakly; report that explicitly instead of
+        // returning a meaningless 0 ms.
+        if estimate.confidence < 0.05 || coarse_confidence < 0.02 {
+            return Err(Error::Device(format!(
+                "第 {round} 轮没有在对端回传的音频里检测到校准音（置信度 {:.3}/0.02）。\
+                 请确认对端正在采集、外放音量足够且环境安静",
+                estimate.confidence
+            )));
+        }
+        tracing::info!(
+            round,
+            delay_ms = estimate.delay_ms,
+            confidence = estimate.confidence,
+            "remote calibration round finished"
+        );
+        measurements.push(CalibrationRound {
+            round: round as u32,
+            delay_ms: estimate.delay_ms,
+            delay_samples: estimate.delay_samples,
+            confidence: estimate.confidence,
+        });
+    }
+
+    let count = measurements.len() as f64;
+    let mean_delay = measurements.iter().map(|m| m.delay_ms).sum::<f64>() / count;
+    let min_delay = measurements
+        .iter()
+        .map(|m| m.delay_ms)
+        .fold(f64::INFINITY, f64::min);
+    let max_delay = measurements
+        .iter()
+        .map(|m| m.delay_ms)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mean_confidence = measurements.iter().map(|m| m.confidence).sum::<f32>() / count as f32;
+    let delay_samples = (mean_delay * rate as f64 / 1000.0).round() as isize;
+    let recommended = (mean_delay.max(0.0) * 10.0).round() / 10.0;
+    let note = format!(
+        "本机外放 → 对端麦克风 → 网络回传 → 本机检测：{rounds} 轮平均（{recording_samples} 个采样点）；\
+         该值包含对端采集与网络缓冲，建议写入 aec.delay_ms = {recommended}"
+    );
+    Ok(CalibrationReport {
+        input_device: Some("对端麦克风（网络回传）".into()),
+        output_device: output_name,
+        synthetic: false,
+        sample_rate: rate,
+        probe_secs: opts.probe.as_secs_f64(),
+        rounds_taken: rounds as u32,
+        rounds: measurements,
+        delay_ms: mean_delay,
+        delay_spread_ms: max_delay - min_delay,
+        delay_samples,
+        confidence: mean_confidence,
+        coarse_confidence,
+        recommended_aec_delay_ms: recommended,
+        note,
+    })
+}
+
+/// Push the probe to the sink at real-time pace (no recording side: the peer provides it).
+fn play_probe(sink: &mut Box<dyn AudioSink>, reference: &[f32], rate: u32) -> Result<()> {
+    let started = Instant::now();
+    let mut played = 0usize;
+    while played < reference.len() {
+        let end = (played + BLOCK).min(reference.len());
+        sink.write(&reference[played..end])?;
+        played = end;
+        let deadline = Duration::from_secs_f64(played as f64 / rate as f64);
+        while started.elapsed() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(())
+}
+
 /// One measurement: either the synthetic echo path or a real play/record round trip.
 fn capture_round(
     opts: &CalibrationOptions,
