@@ -6,12 +6,11 @@ add_library(micweavejni SHARED micweave_jni.cpp)
 
 set(RUST_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}")
 
-add_library(micweave_ffi SHARED IMPORTED)
-set_target_properties(
-    micweave_ffi
-    PROPERTIES
-    IMPORTED_LOCATION "${RUST_LIB_DIR}/libmicweave_ffi.so"
-)
-
-target_link_libraries(micweavejni micweave_ffi log)
+# 必须用 -l 按文件名链接，不能把 .so 的绝对路径交给链接器：
+# rustc 产出的 libmicweave_ffi.so 没有 SONAME，链接器会把构建机上的绝对路径
+# （D:/Repositories/.../jniLibs/arm64-v8a/libmicweave_ffi.so）写进 DT_NEEDED，
+# 真机上 dlopen 会按路径去找这个不存在的目录，抛出 UnsatisfiedLinkError 直接闪退
+# （模拟器走 houdini 翻译，加载器宽松，所以之前没暴露）。
+target_link_directories(micweavejni PRIVATE "${RUST_LIB_DIR}")
+target_link_libraries(micweavejni -lmicweave_ffi log)
 target_compile_features(micweavejni PRIVATE cxx_std_17)

@@ -136,8 +136,14 @@ class MainActivity : AppCompatActivity() {
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         // AAudio/oboe 需要 JavaVM + Context，必须在任何采集/播放流创建之前注入。
-        audioBackendReady = MicWeaveBridge.initAudio(applicationContext)
-        Log.i(TAG, "native audio init ok=$audioBackendReady version=${MicWeaveBridge.version()}")
+        // 原生库加载失败（UnsatisfiedLinkError）时不要直接闪退，改为在界面上报错并留 logcat。
+        audioBackendReady = try {
+            MicWeaveBridge.initAudio(applicationContext)
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "native libraries failed to load", e)
+            false
+        }
+        Log.i(TAG, "native audio init ok=$audioBackendReady version=$nativeVersion")
 
         applyLanguage()
         if (!audioBackendReady) {
@@ -182,9 +188,19 @@ class MainActivity : AppCompatActivity() {
         startButton.post { startSession() }
     }
 
+    /** 原生库版本号；原生库不可用时返回 `unavailable`，避免取版本号本身导致闪退。 */
+    private val nativeVersion: String by lazy {
+        try {
+            MicWeaveBridge.version()
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "native version unavailable", e)
+            "unavailable"
+        }
+    }
+
     /** 按当前语言刷新所有可见文本（切换语言后立即调用）。 */
     private fun applyLanguage() {
-        titleView.text = Strings.t(lang, "app_name") + " v" + MicWeaveBridge.version()
+        titleView.text = Strings.t(lang, "app_name") + " v" + nativeVersion
         langButton.text = "${Strings.t(lang, "language")}: ${Strings.label(Strings.toggle(lang))}"
         roleLabel.text = Strings.t(lang, "role")
         serverRadio.text = Strings.t(lang, "role_server")

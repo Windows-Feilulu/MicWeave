@@ -230,3 +230,47 @@ APK 内含 `arm64-v8a` / `armeabi-v7a` 两套 `libmicweave_ffi.so`、`libmicweav
   --es micweave.role connect --es micweave.peer <ip:port> [--es micweave.route play]`），
   仅在 `debuggable` 构建生效，release 包不受影响。用法见 `docs/user-guide.md`。
 
+### 5.7 真机闪退：`DT_NEEDED` 里写进了构建机绝对路径
+
+现象：模拟器（MuMu / houdini 翻译 arm64 库）一切正常，**真机装上后一启动就闪退**。
+
+根因：`app/src/main/cpp/CMakeLists.txt` 之前用
+`add_library(micweave_ffi SHARED IMPORTED)` + `IMPORTED_LOCATION` 绝对路径链接 Rust cdylib。
+rustc 产出的 `libmicweave_ffi.so` **没有 SONAME**，链接器只能把命令行上的路径原样写进依赖表：
+
+```text
+$ llvm-readelf -d lib/arm64-v8a/libmicweavejni.so | grep NEEDED
+  NEEDED  Shared library: [D:/Repositories/MicWeave/mobile/android/app/src/main/cpp/../jniLibs/arm64-v8a/libmicweave_ffi.so]
+```
+
+真机 bionic 对含 `/` 的 `DT_NEEDED` 按**文件路径**处理，`dlopen("libmicweavejni.so")` 时找不到
+`D:/...` 于是抛 `UnsatisfiedLinkError`；该调用发生在 `MainActivity.onCreate` 里
+`MicWeaveBridge.initAudio(...)` 触发的类初始化阶段，异常未捕获 → 进程直接退出（无 Java 堆栈）。
+MuMu 走 houdini 的 ARM 翻译层，加载器宽松，所以模拟器上从未复现。
+
+修复：改为按文件名链接，让 `DT_NEEDED` 只保留 `libmicweave_ffi.so`（同目录解析）：
+
+```cmake
+target_link_directories(micweavejni PRIVATE "${RUST_LIB_DIR}")
+target_link_libraries(micweavejni -lmicweave_ffi log)
+```
+
+复核（两个 ABI 都必须干净，否则真机仍会闪退）：
+
+```powershell
+# 从 APK 里解出 so 后
+llvm-readelf -d lib/arm64-v8a/libmicweavejni.so | Select-String NEEDED
+# NEEDED: libmicweave_ffi.so / liblog.so / libm.so / libc++_shared.so / libdl.so / libc.so
+```
+
+另把 `initAudio` 包进 `try/catch (UnsatisfiedLinkError)`：原生库真加载失败时界面显示
+`audio_init_failed` 并写 logcat（`Log.e(TAG, "native libraries failed to load")`），不再闪退。
+用户侧自查命令：`adb logcat | findstr /i "UnsatisfiedLinkError dlopen"`。
+
+当前 ADB 连接方式（MuMu 改成「网络桥接 + 远程连接」后）：
+`adb devices` 为空，`127.0.0.1:16384` 也不再监听；先让 MuMu 自己完成连接
+（`MuMuManager.exe adb -v 0 -c "connect"`，VM 刚启动时会返回 `vm not ready`，等 40–60 秒重试），
+之后平台自带 adb 即可 `adb connect 127.0.0.1:16384`，设备显示为
+`127.0.0.1:16384  device  product:manet model:23117RK66C`。
+网桥模式下 guest 走 DHCP 上 LAN，宿主侧没有再暴露可连端口，故**不能**用真实局域网 IP 直连。
+

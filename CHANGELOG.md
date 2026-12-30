@@ -108,6 +108,19 @@
 
 ### 修复
 
+- **真机启动闪退（`UnsatisfiedLinkError`）**：JNI 桥的 `CMakeLists.txt` 把 Rust 的
+  `libmicweave_ffi.so` 以 `IMPORTED_LOCATION` 绝对路径交给链接器，而 rustc 产出的 cdylib
+  没有 SONAME，于是构建机路径被写进 `DT_NEEDED`：
+  `D:/Repositories/MicWeave/mobile/android/app/src/main/cpp/../jniLibs/arm64-v8a/libmicweave_ffi.so`。
+  真机 bionic 见到含 `/` 的依赖会**当路径**去找，找不到就抛
+  `UnsatisfiedLinkError: dlopen failed: library "D:/..." not found`，
+  `MainActivity` 在 `initAudio` 触发的类初始化阶段直接闪退；模拟器走 houdini 翻译、
+  加载器宽松，所以只有真机复现。
+  改为 `target_link_directories(...)` + `-lmicweave_ffi` 按文件名链接，
+  `llvm-readelf -d` 复核两个 ABI 的 `NEEDED` 均为 `libmicweave_ffi.so`。
+  同时把 `initAudio` 包进 `try/catch (UnsatisfiedLinkError)`：原生库加载失败时在状态栏
+  显示 `audio_init_failed` 并写 logcat，而不是闪退。
+
 - **Android 启动即闪退**：`MainActivity` 继承 `AppCompatActivity`，但 manifest 用的是平台默认主题，
   启动抛 `IllegalStateException: You need to use a Theme.AppCompat theme (or descendant) with this activity.`
   现在新增 `res/values/themes.xml`（`Theme.MicWeave`，父 `Theme.AppCompat.DayNight.NoActionBar`）
