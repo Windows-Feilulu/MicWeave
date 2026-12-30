@@ -308,11 +308,12 @@ impl App {
         match rx.try_recv() {
             Ok(Ok(report)) => {
                 self.aec_delay_ms = report.recommended_aec_delay_ms;
+                let rounds = format!("{} {}", report.rounds_taken, self.s("rounds_avg"));
                 self.message = Some(format!(
                     "{} {:.1} ms ({}, {:.2} ms, {} {:.2}) → aec.delay_ms = {:.1}",
                     self.s("echo_delay_result"),
                     report.delay_ms,
-                    format!("{} {}", report.rounds_taken, self.s("rounds_avg")),
+                    rounds,
                     report.delay_spread_ms,
                     self.s("confidence"),
                     report.confidence,

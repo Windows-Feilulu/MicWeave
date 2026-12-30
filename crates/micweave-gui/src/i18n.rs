@@ -117,7 +117,7 @@ const STRINGS: &[(&str, &str, &str)] = &[
 ];
 
 /// 取文案；未知键回退为键名。
-pub fn t<'a>(lang: Lang, key: &'a str) -> &'a str {
+pub fn t(lang: Lang, key: &str) -> &str {
     match STRINGS.iter().find(|(k, _, _)| *k == key) {
         Some((_, zh, _)) if lang == Lang::Zh => zh,
         Some((_, _, en)) => en,

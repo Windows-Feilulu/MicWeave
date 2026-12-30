@@ -108,6 +108,22 @@
 
 ### 修复
 
+- **Android 启动即闪退**：`MainActivity` 继承 `AppCompatActivity`，但 manifest 用的是平台默认主题，
+  启动抛 `IllegalStateException: You need to use a Theme.AppCompat theme (or descendant) with this activity.`
+  现在新增 `res/values/themes.xml`（`Theme.MicWeave`，父 `Theme.AppCompat.DayNight.NoActionBar`）
+  并在 `<application android:theme>` 应用；debug 与 release 包在模拟器上均可正常启动。
+- **Android 角色单选失效**：`RadioButton.isChecked` 在 `addView` 之前设置，`RadioGroup` 未登记 id，
+  两个单选同时为 `checked=true`，`startSession()` 永远走客户端分支并报「对端地址为空」。
+  改为 `addView` 之后 `check(serverRadio.id)`。
+- **Android 上 Rust 侧错误不可见**：`SessionHandle::spawn` 立即返回 `Ok`，真正失败发生在后台线程
+  且只写 `tracing`，而 Android 没有 stdio，表现为「点启动没反应」。`micweave-ffi` 新增
+  `init_android_logging()`（`android_logger` + 自定义 `MakeWriter` 把 `tracing` 转 `log`），
+  `adb logcat -s micweave` 即可看到会话建立/握手失败等日志；同时 `startSession()` 打印
+  `createSession`/`startSession` 关键返回值，失败原因直接显示在状态栏。
+- **MuMu 模拟器上 `input tap` 点不动应用界面**：MuMu 用独立 presentation 窗口渲染应用，
+  `adb shell input tap` 注入到底层桌面。为自动化验证新增 **debug-only intent 钩子**
+  （`micweave.autostart` / `role` / `peer` / `route`），仅 `debuggable` 构建生效。
+
 - **GUI 中文显示为豆腐块**：egui 自带字体（`Ubuntu-Light` / `Hack`）不含 CJK 字形，
   界面切到中文后每个汉字都是 `□`。现在启动时把系统中文字体装入回退链
   （见「新增 · 中文字体回退」），并用截图与单测双重确认：

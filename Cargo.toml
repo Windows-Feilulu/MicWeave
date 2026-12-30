@@ -50,6 +50,8 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+log = "0.4"
+android_logger = "0.14"
 hmac = "0.12"
 sha2 = "0.10"
 libloading = "0.8"

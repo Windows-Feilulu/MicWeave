@@ -251,6 +251,23 @@ adb shell am start -n dev.micweave/.MainActivity
 - 系统声音采集（loopback）与虚拟麦克风在 Android 上无法实现，原因见
   [platform-matrix.md](platform-matrix.md) 5.5。
 
+调试自动化（仅 `debuggable` 构建生效，release 包会忽略这些 extra）：
+模拟器/自动化环境里 `adb shell input tap` 常常点不动应用界面（如 MuMu 用独立显示窗口），
+可以用 intent 直接指定角色与对端并自动启动会话：
+
+```powershell
+# 客户端采集→发送：连到 10.0.2.2:47777（模拟器 NAT 下的宿主机）
+adb shell am start -n dev.micweave/.MainActivity --ez micweave.autostart true `
+  --es micweave.role connect --es micweave.peer 10.0.2.2:47777
+
+# 客户端只收不发（验证 接收→解码→AAudio 播放）
+adb shell am start -n dev.micweave/.MainActivity --ez micweave.autostart true `
+  --es micweave.role connect --es micweave.peer 10.0.2.2:47777 --es micweave.route play
+
+# 日志：Rust 引擎的 tracing 已转到 logcat
+adb logcat -s micweave
+```
+
 ## 3. 配置文件
 ```toml
 [session]

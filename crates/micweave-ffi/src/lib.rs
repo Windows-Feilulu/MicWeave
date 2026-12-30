@@ -112,6 +112,7 @@ pub unsafe extern "C" fn micweave_android_init_audio(
     java_vm: *mut c_void,
     context: *mut c_void,
 ) -> i32 {
+    init_android_logging();
     match micweave_audio::android::initialize(java_vm, context) {
         Ok(()) => 0,
         Err(e) => {
@@ -120,7 +121,6 @@ pub unsafe extern "C" fn micweave_android_init_audio(
         }
     }
 }
-
 /// Validate a TOML configuration. Returns 0 when valid, -1 otherwise (error in `out_error`).
 ///
 /// # Safety
@@ -301,6 +301,55 @@ pub unsafe extern "C" fn micweave_session_destroy(session: *mut MicWeaveSession)
         let _ = handle.shutdown();
     }
 }
+
+/// 把 Rust 日志接到 logcat。
+///
+/// `micweave_session_start` 只负责起后台线程，真正的设备打开/握手失败发生在
+/// `run_session` 里，错误只会写进 tracing。Android 上没有 stdio，必须走
+/// `android_logger`，否则用户看到的是「按钮点了没反应」而不是具体原因。
+#[cfg(target_os = "android")]
+fn init_android_logging() {
+    use std::io::Write;
+    use std::sync::Once;
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_tag("micweave")
+                .with_max_level(log::LevelFilter::Debug),
+        );
+        /// 把 tracing 的格式化输出转成 `log` 记录（同时打进 logcat）。
+        struct LogcatWriter;
+        impl Write for LogcatWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let text = String::from_utf8_lossy(buf);
+                let text = text.trim_end();
+                if !text.is_empty() {
+                    log::info!("{text}");
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogcatWriter {
+            type Writer = LogcatWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                LogcatWriter
+            }
+        }
+        let _ = tracing_subscriber::fmt()
+            .with_writer(LogcatWriter)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .try_init();
+    });
+}
+
+#[cfg(not(target_os = "android"))]
+fn init_android_logging() {}
 
 #[cfg(test)]
 mod tests {

@@ -147,8 +147,8 @@ Gradle 里的 `cargoNdk-<abi>` 任务会先执行 `cargo ndk`（逐 ABI 设置 `
 
 | 文件 | 大小 | 签名状态 |
 |---|---|---|
-| `micweave-0.1.0-debug.apk` | 9.98 MB | AGP 调试证书（`CN=Android Debug`） |
-| `micweave-0.1.0-release.apk` | 8.02 MB | 无自备证书 → AGP 调试证书（`CN=Android Debug`，`apksigner verify` 退出码 0，v2 方案） |
+| `micweave-0.1.0-debug.apk` | 10.46 MB | AGP 调试证书（`CN=Android Debug`） |
+| `micweave-0.1.0-release.apk` | 8.23 MB | 无自备证书 → AGP 调试证书（`CN=Android Debug`，`apksigner verify` 退出码 0，v2 方案） |
 
 AAB 由 CI 产出（本地不再保留 `dist/android/*.aab`），未提供自备证书时同样以调试证书签名。
 
@@ -183,5 +183,50 @@ APK 内含 `arm64-v8a` / `armeabi-v7a` 两套 `libmicweave_ffi.so`、`libmicweav
     当前实现切后台（`onStop`）即停止会话，避免被系统限制后留下半死状态。
   - 仅打包 `arm64-v8a` / `armeabi-v7a`，未含 x86_64（模拟器需自行加 ABI 并补 target）。
 - **验证程度**：交叉编译、JNI 符号导出（`llvm-nm` 可查 `micweave_android_init_audio`）、
-  APK/AAB 打包与权限清单均已在本机验证；**实际采集→发送、接收→播放未验证**，
-  因为本机没有 Android 真机也没有可用模拟器（`adb devices` 为空）。
+  APK/AAB 打包与权限清单均已在本机验证；采集→发送、接收→播放在 MuMu 模拟器上实测通过，
+  详见 5.6。
+
+### 5.6 模拟器实测（MuMu，Android 15）
+
+设备：MuMu 模拟器（Android 15 / API 35，`x86_64` + `abilist=x86_64,arm64-v8a,x86`，
+通过 houdini 翻译运行 APK 内的 `arm64-v8a` 原生库）。
+`adb connect 127.0.0.1:16384`（MuMu 的 NAT 端口转发，见 `vms/*/configs/vm_config.json` 的
+`nat.port_forward.adb.host_port`）；guest 地址 `10.0.2.15/24`，宿主（QEMU user-mode NAT 网关）为 `10.0.2.2`。
+
+实测通过项：
+
+| 项目 | 结果 |
+|---|---|
+| 安装 | debug / release 两个 APK 均 `adb install` 成功 |
+| 启动 | 两个包启动后进程存活、`logcat -b crash` 无记录 |
+| 权限 | 首次启动弹出「要允许“MicWeave”录音吗？」，授予后 `RECORD_AUDIO` 生效 |
+| 界面 | `uiautomator dump` 可见完整中文文案；角色单选默认「服务端（监听）」且对端输入框 `enabled=false` |
+| 语言 | 点「语言」按钮在中文 ↔ English 间切换，所有可见文本随即刷新 |
+| 设备枚举 | 「查看设备」返回 oboe/CPAL 枚举：2 路 input + 3 路 output（`23117RK66C`，44100 Hz / 2ch） |
+| 音频焦点 | `MediaFocusControl: requestAudioFocus() ... USAGE_VOICE_COMMUNICATION` |
+| 采集→发送 | Android client（`mic → network`）→ Windows listen（`network → null`）：宿主 `frames=653, samples=626880, dropped_outbound=0`；Android 状态 `role=connect, connected=true`、AEC `nlms-cpu`、`algorithmic_latency_ms≈16.67`、`device_state=ok` |
+| 接收→播放 | Windows listen（`test_tone → network`）→ Android client（`network → speaker`）：Android 状态 `frames=986, samples=946560, underruns=0, concealed_frames=515, device_state=ok` |
+
+为跑通上述链路修复的三个问题：
+
+1. **启动即闪退**：`MainActivity` 继承 `AppCompatActivity` 但主题是平台默认主题，抛
+   `IllegalStateException: You need to use a Theme.AppCompat theme (or descendant) with this activity.`
+   → 新增 `res/values/themes.xml`（`Theme.MicWeave`，父 `Theme.AppCompat.DayNight.NoActionBar`）并在
+   manifest 应用。
+2. **角色单选失效**：`isChecked` 在 `addView` 之前设置，`RadioGroup` 未登记 id，
+   两个 RadioButton 同时 `checked=true`，会话总走 client 分支报「对端地址为空」
+   → 改为 `addView` 之后 `check(serverRadio.id)`。
+3. **Rust 侧失败对 Android 不可见**：`SessionHandle::spawn` 立即返回，真正失败在后台线程只进
+   `tracing`，而 Android 没有 stdio → `micweave-ffi` 新增 `init_android_logging()`
+   （`android_logger` + 自定义 `MakeWriter` 把 `tracing` 输出转 `log`），日志可用
+   `adb logcat -s micweave` 查看。
+
+**模拟器上的客观限制**（不是实现缺陷）：
+
+- QEMU user-mode NAT 下宿主无法主动连 guest，`adb forward/reverse` 只能转 TCP，而音频走 UDP，
+  因此「Android 作服务端接受外部入站」无法在本机验证；测试统一让 Android 作客户端连 `10.0.2.2:47777`。
+- MuMu 用独立的 presentation 窗口渲染应用，`adb shell input tap` 注入的是底层桌面，
+  点不动应用界面。因此 app 增加 **debug-only 自启动钩子**（`--ez micweave.autostart true
+  --es micweave.role connect --es micweave.peer <ip:port> [--es micweave.route play]`），
+  仅在 `debuggable` 构建生效，release 包不受影响。用法见 `docs/user-guide.md`。
+

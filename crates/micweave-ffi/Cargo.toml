@@ -16,3 +16,10 @@ micweave-platform.workspace = true
 micweave-engine.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+# Android 上把 Rust 日志送到 logcat：没有它，引擎线程里的错误会完全静默
+# （`micweave_session_start` 只负责起线程，真正的失败发生在后台线程里）。
+[target.'cfg(target_os = "android")'.dependencies]
+log.workspace = true
+android_logger.workspace = true
+tracing-subscriber.workspace = true
