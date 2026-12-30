@@ -1,0 +1,46 @@
+package dev.micweave
+
+import android.content.Context
+
+/**
+ * JNI 桥：只做 Kotlin ↔ C ABI 的类型转换，所有音频/网络逻辑都在 Rust 引擎
+ * （`micweave-ffi`）里。对应实现见 src/main/cpp/micweave_jni.cpp。
+ *
+ * 返回的字符串由 Rust 分配、在本层释放；句柄为 0 表示创建失败。
+ */
+object MicWeaveBridge {
+    init {
+        System.loadLibrary("micweavejni")
+    }
+
+    @JvmStatic external fun version(): String
+
+    @JvmStatic external fun devicesJson(): String
+
+    @JvmStatic external fun platformReportJson(): String
+
+    /**
+     * 注入 AAudio（oboe）后端需要的 JavaVM 与 Context，必须在 [createSession] 之前调用。
+     * 重复调用是幂等的；返回 false 表示上下文无效。
+     */
+    @JvmStatic external fun initAudio(context: Context): Boolean
+
+    /** 创建会话；失败返回 0，原因通过 [lastError] 获取。 */
+    @JvmStatic external fun createSession(
+        configToml: String,
+        statusPath: String,
+        synthetic: Boolean,
+    ): Long
+
+    @JvmStatic external fun lastError(handle: Long): String
+
+    @JvmStatic external fun startSession(handle: Long): Boolean
+
+    @JvmStatic external fun isRunning(handle: Long): Boolean
+
+    @JvmStatic external fun statusJson(handle: Long): String
+
+    @JvmStatic external fun stopSession(handle: Long)
+
+    @JvmStatic external fun destroySession(handle: Long)
+}

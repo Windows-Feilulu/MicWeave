@@ -1,0 +1,18 @@
+[package]
+name = "micweave-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "MicWeave session engine: source → processing → sink routing, device adapters and the UDP bridge"
+
+[dependencies]
+micweave-core.workspace = true
+micweave-audio.workspace = true
+micweave-transport.workspace = true
+micweave-aec.workspace = true
+micweave-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

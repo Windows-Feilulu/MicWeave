@@ -1,0 +1,47 @@
+/target/
+**/*.rs.bk
+.cowork-temp/
+*.pdb
+*.exe
+*.dll
+*.lib
+*.wav
+*.pcm
+*.raw
+/dist/
+/third_party/localvqe/models/
+# 可选组件与第三方虚拟声卡：不随仓库分发（见 docs/third-party-licenses.md）
+*.onnx
+*.gguf
+*.pt
+libpylocalvqe*
+VBCABLE_Setup*
+BlackHole*.pkg
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Android 构建产物：Rust 交叉编译输出与 NDK 预编译依赖都由构建生成，不入库
+/mobile/android/.gradle/
+/mobile/android/.kotlin/
+/mobile/android/build/
+/mobile/android/app/build/
+/mobile/android/app/.cxx/
+/mobile/android/app/src/main/jniLibs/
+/mobile/android/prebuilt/
+/mobile/android/local.properties
+/mobile/ios/build/
+*.jks
+*.keystore
+
+# 安装包产物：由构建/打包生成（发布物放在 dist/，同样不入库）
+*.apk
+*.aab
+packaging/**/Output/
+
+# 本地临时目录与工具缓存
+/.tmp/
+/.trae/
+*.hprof
+hs_err_pid*.log

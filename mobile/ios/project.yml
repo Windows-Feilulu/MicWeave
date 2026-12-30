@@ -1,0 +1,36 @@
+# XcodeGen 工程描述：`xcodegen generate` 生成 MicWeave.xcodeproj。
+#
+# Rust 引擎先编译为静态库（cargo build --release --target aarch64-apple-ios -p micweave-ffi），
+# 由 preBuildScripts 自动执行。真机需要开发者证书与描述文件（本项目不包含）。
+name: MicWeave
+options:
+  bundleIdPrefix: dev.micweave
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+targets:
+  MicWeave:
+    type: application
+    platform: iOS
+    sources:
+      - path: MicWeave
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.micweave.ios
+        INFOPLIST_FILE: MicWeave/Info.plist
+        SWIFT_VERSION: "5.9"
+        SWIFT_OBJC_BRIDGING_HEADER: MicWeave/MicWeave-Bridging-Header.h
+        OTHER_LDFLAGS:
+          - "-lmicweave_ffi"
+        LIBRARY_SEARCH_PATHS:
+          - "$(SRCROOT)/../../target/aarch64-apple-ios/release"
+        ENABLE_BITCODE: NO
+        CODE_SIGN_STYLE: Automatic
+    preBuildScripts:
+      - name: Build Rust engine
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          cd "$SRCROOT/../.."
+          cargo build --release -p micweave-ffi --target aarch64-apple-ios

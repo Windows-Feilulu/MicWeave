@@ -1,0 +1,78 @@
+name: Release packages
+
+# 标签发布或手动触发：构建 release 二进制并产出各平台安装包。
+# 注意：这里产出的 macOS pkg 默认未签名（无证书），签名/公证需在持有
+# Developer ID 的环境执行 packaging/macos/build-pkg.sh 并设置 PRODUCTSIGN_IDENTITY。
+# Windows 安装包只含应用与快捷方式，不含任何内核驱动；虚拟麦克风由用户安装
+# 第三方虚拟声卡（VB-CABLE 等）提供。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-linux:
+    name: package (linux-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: Build
+        run: cargo build --release -p micweave-cli
+      - name: Build deb
+        run: bash packaging/linux/build-deb.sh
+      - name: Build AppImage
+        continue-on-error: true
+        run: |
+          set -e
+          wget -q -O /tmp/appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          APPIMAGETOOL=/tmp/appimagetool bash packaging/linux/build-appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: micweave-linux
+          path: dist/*
+          if-no-files-found: warn
+
+  package-windows:
+    name: package (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p micweave-cli
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Build installer
+        run: "& 'C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe' packaging\\windows\\MicWeave.iss"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: micweave-windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  package-macos:
+    name: package (macos)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p micweave-cli
+      - name: Build pkg (unsigned)
+        run: bash packaging/macos/build-pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: micweave-macos
+          path: dist/*.pkg
+          if-no-files-found: error

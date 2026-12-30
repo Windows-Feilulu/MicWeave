@@ -1,0 +1,18 @@
+[package]
+name = "micweave-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "MicWeave C ABI bridge for Android (JNI) and iOS (Swift) shells"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+micweave-core.workspace = true
+micweave-audio.workspace = true
+micweave-platform.workspace = true
+micweave-engine.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

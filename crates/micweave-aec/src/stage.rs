@@ -1,0 +1,482 @@
+//! [`ProcessingStage`] wrapper that runs an [`AecEngine`] inside the 48 kHz session
+//! pipeline: resample 48k→16k, process 256-sample hops, resample back 16k→48k, keep the
+//! output frame-aligned with the input.
+
+use crate::align::DelayAligner;
+use crate::controller::validate_aec_format;
+use crate::engine::AecEngine;
+use micweave_core::resample::SincResampler;
+use micweave_core::{AudioFormat, Error, ProcessingStage, Result, AEC_HOP, AEC_SAMPLE_RATE};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+const OUT_FIFO_CAPACITY: usize = 48_000; // 1 s of 48 kHz mono
+/// Upper bound of the configurable reference delay (1 s at 16 kHz).
+const MAX_REFERENCE_DELAY_SAMPLES: usize = AEC_SAMPLE_RATE as usize;
+
+/// Live counters published by the AEC stage and read by the session status writer.
+///
+/// The stage runs on the pipeline thread while the status file is written from the session
+/// loop, so values are exchanged through atomics (f32 stored as raw bits).
+#[derive(Debug, Default)]
+pub struct AecTelemetry {
+    erle_db_bits: AtomicU32,
+    erle_valid: AtomicU64,
+    hops: AtomicU64,
+}
+
+impl AecTelemetry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Latest ERLE estimate in dB (`None` until the engine has produced one).
+    pub fn erle_db(&self) -> Option<f32> {
+        if self.erle_valid.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(f32::from_bits(self.erle_db_bits.load(Ordering::Relaxed)))
+    }
+
+    pub fn hops(&self) -> u64 {
+        self.hops.load(Ordering::Relaxed)
+    }
+
+    fn record(&self, erle_db: Option<f32>) {
+        self.hops.fetch_add(1, Ordering::Relaxed);
+        if let Some(v) = erle_db.filter(|v| v.is_finite()) {
+            self.erle_db_bits.store(v.to_bits(), Ordering::Relaxed);
+            self.erle_valid.store(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct AecStage {
+    format: AudioFormat,
+    engine: Box<dyn AecEngine>,
+    down: Option<SincResampler>,
+    up: Option<SincResampler>,
+    down_buf: Vec<f32>,
+    up_buf: Vec<f32>,
+    mic16: Vec<f32>,
+    ref16: Vec<f32>,
+    /// Optional reference delay line (echo time alignment), fed at 16 kHz.
+    aligner: Option<DelayAligner>,
+    delay_ms: f64,
+    telemetry: Arc<AecTelemetry>,
+    out_fifo: VecDeque<f32>,
+    bypassed: bool,
+}
+
+impl AecStage {
+    pub fn new(format: AudioFormat, engine: Box<dyn AecEngine>, bypassed: bool) -> Result<Self> {
+        Self::with_options(format, engine, bypassed, 0.0, Arc::new(AecTelemetry::new()))
+    }
+
+    /// Build a stage with an explicit reference delay (see `aec.delay_ms`) and a shared
+    /// telemetry cell so the session can report ERLE without borrowing the pipeline.
+    pub fn with_options(
+        format: AudioFormat,
+        engine: Box<dyn AecEngine>,
+        bypassed: bool,
+        delay_ms: f64,
+        telemetry: Arc<AecTelemetry>,
+    ) -> Result<Self> {
+        validate_aec_format(&format)?;
+        engine.check_rate()?;
+        let (down, up) = if format.sample_rate == 48_000 {
+            let mut d = SincResampler::new(48_000, AEC_SAMPLE_RATE, 1);
+            let mut u = SincResampler::new(AEC_SAMPLE_RATE, 48_000, 1);
+            d.reserve_frames(2048);
+            u.reserve_frames(1024);
+            (Some(d), Some(u))
+        } else {
+            (None, None)
+        };
+        let delay_samples = (delay_ms.max(0.0) * AEC_SAMPLE_RATE as f64 / 1000.0).round() as isize;
+        let aligner = if delay_samples > 0 {
+            let mut a = DelayAligner::new(MAX_REFERENCE_DELAY_SAMPLES, AEC_SAMPLE_RATE);
+            a.set_delay(delay_samples);
+            Some(a)
+        } else {
+            None
+        };
+        if delay_ms < 0.0 {
+            tracing::warn!(
+                delay_ms,
+                "negative aec.delay_ms ignored (reference can only be delayed)"
+            );
+        }
+        Ok(Self {
+            format,
+            engine,
+            down,
+            up,
+            down_buf: Vec::with_capacity(4096),
+            up_buf: Vec::with_capacity(4096),
+            mic16: Vec::with_capacity(2048),
+            ref16: Vec::with_capacity(2048),
+            aligner,
+            delay_ms: delay_samples as f64 * 1000.0 / AEC_SAMPLE_RATE as f64,
+            telemetry,
+            out_fifo: VecDeque::with_capacity(OUT_FIFO_CAPACITY),
+            bypassed,
+        })
+    }
+
+    pub fn engine(&self) -> &dyn AecEngine {
+        self.engine.as_ref()
+    }
+
+    pub fn format(&self) -> AudioFormat {
+        self.format
+    }
+
+    /// Backend actually running inside the stage (`localvqe-cpu`, `localvqe-cuda`, `nlms-cpu`).
+    pub fn backend_name(&self) -> &'static str {
+        self.engine.backend().as_str()
+    }
+
+    /// Configured reference delay (quantised to the 16 kHz AEC rate), in milliseconds.
+    pub fn reference_delay_ms(&self) -> f64 {
+        self.delay_ms
+    }
+
+    pub fn telemetry(&self) -> Arc<AecTelemetry> {
+        self.telemetry.clone()
+    }
+
+    /// Latest ERLE estimate reported by the engine.
+    pub fn erle_db(&self) -> Option<f32> {
+        self.telemetry.erle_db()
+    }
+
+    fn push_reference(aligner: &mut Option<DelayAligner>, ref16: &mut Vec<f32>, block: &[f32]) {
+        match aligner {
+            Some(aligner) => {
+                let aligned = aligner.align(block);
+                ref16.extend_from_slice(&aligned);
+            }
+            None => ref16.extend_from_slice(block),
+        }
+    }
+
+    /// Algorithmic latency of the stage (resamplers + one AEC hop), in milliseconds.
+    pub fn algorithmic_latency_ms(&self) -> f64 {
+        let resample_delay = match (&self.down, &self.up) {
+            (Some(d), Some(u)) => (d.delay_seconds() + u.delay_seconds()) * 1000.0,
+            _ => 0.0,
+        };
+        resample_delay + (AEC_HOP as f64 * 1000.0 / AEC_SAMPLE_RATE as f64)
+    }
+
+    /// Feed the far-end reference (speaker playback) at the session rate. Call once per
+    /// processed block, before or after [`Self::process`] of the same block.
+    pub fn feed_reference(&mut self, far_end: &[f32]) -> Result<()> {
+        if self.bypassed || far_end.is_empty() {
+            return Ok(());
+        }
+        if far_end.len() % self.format.channels as usize != 0 {
+            return Err(Error::InvalidFormat(
+                "far-end reference is not frame aligned".into(),
+            ));
+        }
+        if let Some(down) = &mut self.down {
+            self.down_buf.clear();
+            self.down_buf.resize(4096, 0.0);
+            let n = down.process_into(far_end, &mut self.down_buf)?;
+            Self::push_reference(&mut self.aligner, &mut self.ref16, &self.down_buf[..n]);
+        } else {
+            Self::push_reference(&mut self.aligner, &mut self.ref16, far_end);
+        }
+        // Keep the reference queue bounded if the mic path stalls.
+        let max_ref = AEC_SAMPLE_RATE as usize; // 1 s
+        if self.ref16.len() > max_ref {
+            let excess = self.ref16.len() - max_ref;
+            self.ref16.drain(..excess);
+        }
+        Ok(())
+    }
+
+    fn run_pending_hops(&mut self) -> Result<()> {
+        let mut mic_chunk = [0.0f32; AEC_HOP];
+        let mut ref_chunk = [0.0f32; AEC_HOP];
+        let mut out16 = [0.0f32; AEC_HOP];
+        while self.mic16.len() >= AEC_HOP {
+            mic_chunk.copy_from_slice(&self.mic16[..AEC_HOP]);
+            self.mic16.drain(..AEC_HOP);
+            while self.ref16.len() < AEC_HOP {
+                self.ref16.push(0.0);
+            }
+            ref_chunk.copy_from_slice(&self.ref16[..AEC_HOP]);
+            self.ref16.drain(..AEC_HOP);
+
+            self.engine
+                .process_into(&mic_chunk, &ref_chunk, &mut out16)?;
+            self.telemetry.record(self.engine.erle_db());
+
+            if let Some(up) = &mut self.up {
+                self.up_buf.clear();
+                self.up_buf.resize(up.max_out_samples(AEC_HOP), 0.0);
+                let n = up.process_into(&out16, &mut self.up_buf)?;
+                self.out_fifo.extend(&self.up_buf[..n]);
+            } else {
+                self.out_fifo.extend(out16.iter().copied());
+            }
+            // Safety valve: never let the FIFO grow without bound.
+            while self.out_fifo.len() > OUT_FIFO_CAPACITY {
+                self.out_fifo.pop_front();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ProcessingStage for AecStage {
+    fn name(&self) -> &str {
+        "aec"
+    }
+
+    fn process(&mut self, buf: &mut [f32], _format: &AudioFormat) -> Result<()> {
+        if self.bypassed {
+            return Ok(());
+        }
+        let n_out = buf.len();
+        if let Some(down) = &mut self.down {
+            self.down_buf.clear();
+            self.down_buf.resize(down.max_out_samples(buf.len()), 0.0);
+            let n = down.process_into(buf, &mut self.down_buf)?;
+            self.mic16.extend_from_slice(&self.down_buf[..n]);
+        } else {
+            self.mic16.extend_from_slice(buf);
+        }
+        self.run_pending_hops()?;
+        for slot in buf.iter_mut() {
+            *slot = self.out_fifo.pop_front().unwrap_or(0.0);
+        }
+        if self.out_fifo.len() > n_out * 4 + 4096 {
+            // The input ran ahead of consumption (should not happen in normal flow).
+            self.out_fifo.clear();
+        }
+        Ok(())
+    }
+
+    fn feed_reference(&mut self, far_end: &[f32]) -> Result<()> {
+        AecStage::feed_reference(self, far_end)
+    }
+
+    fn reset(&mut self) {
+        self.engine.reset();
+        if let Some(d) = &mut self.down {
+            d.reset();
+        }
+        if let Some(u) = &mut self.up {
+            u.reset();
+        }
+        if let Some(a) = &mut self.aligner {
+            a.reset();
+        }
+        self.mic16.clear();
+        self.ref16.clear();
+        self.out_fifo.clear();
+    }
+
+    fn is_bypassed(&self) -> bool {
+        self.bypassed
+    }
+
+    fn set_bypass(&mut self, bypassed: bool) {
+        if bypassed != self.bypassed {
+            self.bypassed = bypassed;
+            self.engine.set_bypass(bypassed);
+            self.reset();
+        }
+    }
+}
+
+trait EngineRateCheck {
+    fn check_rate(&self) -> Result<()>;
+}
+
+impl EngineRateCheck for Box<dyn AecEngine> {
+    fn check_rate(&self) -> Result<()> {
+        if self.sample_rate() != AEC_SAMPLE_RATE {
+            return Err(Error::Aec(format!(
+                "engine {} runs at {} Hz, expected {AEC_SAMPLE_RATE} Hz",
+                self.name(),
+                self.sample_rate()
+            )));
+        }
+        if self.hop_size() != AEC_HOP {
+            return Err(Error::Aec(format!(
+                "engine {} hop is {}, expected {AEC_HOP}",
+                self.name(),
+                self.hop_size()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::create_engine;
+    use crate::nlms::{NlmsAec, NlmsConfig};
+    use micweave_core::signal::{erle_db, rms, Rng};
+    use micweave_core::{AecConfig, AudioFormat};
+
+    fn make_stage(rate: u32) -> AecStage {
+        let engine: Box<dyn AecEngine> = Box::new(NlmsAec::new(NlmsConfig::default()).unwrap());
+        AecStage::new(AudioFormat::mono(rate), engine, false).unwrap()
+    }
+
+    #[test]
+    fn sixteen_k_stage_suppresses_echo_after_convergence() {
+        let format = AudioFormat::mono(16_000);
+        let mut stage = make_stage(16_000);
+        let n = 16_000 * 5;
+        let mut rng = Rng::new(2025);
+        let reference = rng.white_noise(n, 0.25);
+        let mut mic = vec![0.0f32; n];
+        for i in 131..n {
+            mic[i] = 0.6 * reference[i - 128] + 0.2 * reference[i - 131];
+        }
+        // Feed in 20 ms blocks.
+        let mut processed = Vec::with_capacity(n);
+        for (m, r) in mic.chunks(320).zip(reference.chunks(320)) {
+            stage.feed_reference(r).unwrap();
+            let mut block = m.to_vec();
+            stage.process(&mut block, &format).unwrap();
+            processed.extend_from_slice(&block);
+        }
+        let start = n - 16_000 * 2;
+        let erle = erle_db(&mic[start..], &processed[start..]);
+        assert!(erle > 12.0, "stage ERLE {erle} dB");
+        assert_eq!(processed.len(), n);
+        assert!(processed.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn output_stays_frame_aligned_at_48k() {
+        let format = AudioFormat::mono(48_000);
+        let mut stage = make_stage(48_000);
+        let n = 48_000;
+        let mut rng = Rng::new(99);
+        let reference = rng.white_noise(n, 0.2);
+        // Microphone captures an independent tone plus a small amount of the reference.
+        let mic: Vec<f32> = (0..n)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin() * 0.3)
+            .collect();
+        let mut outputs = Vec::new();
+        for (m, r) in mic.chunks(960).zip(reference.chunks(960)) {
+            stage.feed_reference(r).unwrap();
+            let mut block: Vec<f32> = m.to_vec();
+            stage.process(&mut block, &format).unwrap();
+            assert_eq!(block.len(), m.len());
+            outputs.extend_from_slice(&block);
+        }
+        assert_eq!(outputs.len(), n);
+        assert!(outputs.iter().all(|x| x.is_finite()));
+        // After the warm-up latency the signal must be present (not stuck at zero).
+        let tail = &outputs[outputs.len() - 9600..];
+        assert!(rms(tail) > 0.01, "rms {}", rms(tail));
+        let lat = stage.algorithmic_latency_ms();
+        assert!((lat - 16.5).abs() < 2.0, "latency {lat} ms");
+    }
+
+    #[test]
+    fn bypass_passes_audio_unmodified() {
+        let format = AudioFormat::mono(48_000);
+        let mut stage = make_stage(48_000);
+        stage.set_bypass(true);
+        assert!(stage.is_bypassed());
+        let mut block: Vec<f32> = (0..960).map(|i| (i as f32 * 0.01).sin()).collect();
+        let original = block.clone();
+        stage.process(&mut block, &format).unwrap();
+        assert_eq!(block, original);
+        // Re-enable clears state without panicking.
+        stage.set_bypass(false);
+        stage.feed_reference(&original).unwrap();
+        stage.process(&mut block, &format).unwrap();
+        assert!(block.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn rejects_unsupported_format() {
+        let engine: Box<dyn AecEngine> = Box::new(NlmsAec::new(NlmsConfig::default()).unwrap());
+        assert!(AecStage::new(AudioFormat::new(48_000, 2), engine, false).is_err());
+    }
+
+    #[test]
+    fn factory_engine_runs_in_stage() {
+        let format = AudioFormat::mono(16_000);
+        let engine = create_engine(&AecConfig::default()).unwrap();
+        let mut stage = AecStage::new(format, engine, false).unwrap();
+        let mut block = vec![0.1f32; 320];
+        stage.feed_reference(&vec![0.05f32; 320]).unwrap();
+        stage.process(&mut block, &format).unwrap();
+        assert!(block.iter().all(|x| x.is_finite()));
+    }
+
+    /// Run the stage over a synthetic echo path with `echo_delay` samples of loudspeaker
+    /// round trip and return the steady-state ERLE.
+    fn erle_for_path(echo_delay: usize, configured_delay_ms: f64) -> f32 {
+        let format = AudioFormat::mono(16_000);
+        let engine: Box<dyn AecEngine> = Box::new(NlmsAec::new(NlmsConfig::default()).unwrap());
+        let mut stage = AecStage::with_options(
+            format,
+            engine,
+            false,
+            configured_delay_ms,
+            Arc::new(AecTelemetry::new()),
+        )
+        .unwrap();
+        let n = 16_000 * 8;
+        let mut rng = Rng::new(6060);
+        let reference = rng.white_noise(n, 0.25);
+        let mut mic = vec![0.0f32; n];
+        for i in echo_delay..n {
+            mic[i] = 0.6 * reference[i - echo_delay];
+        }
+        let mut processed = Vec::with_capacity(n);
+        for (m, r) in mic.chunks(320).zip(reference.chunks(320)) {
+            stage.feed_reference(r).unwrap();
+            let mut block = m.to_vec();
+            stage.process(&mut block, &format).unwrap();
+            processed.extend_from_slice(&block);
+        }
+        let start = n - 16_000 * 2;
+        // The aligner buffers exactly the configured delay before emitting reference.
+        let erle = erle_db(&mic[start..], &processed[start..]);
+        assert!(stage.erle_db().is_some(), "telemetry must report ERLE");
+        assert!((stage.reference_delay_ms() - configured_delay_ms).abs() < 0.1);
+        assert_eq!(stage.backend_name(), "nlms-cpu");
+        erle
+    }
+
+    #[test]
+    fn reference_delay_alignment_cancels_echo_beyond_filter_tail() {
+        // 75 ms round trip exceeds the 1024-tap (64 ms) NLMS tail, so an unaligned reference
+        // cannot be cancelled; configuring the measured delay must restore suppression.
+        let echo_delay = 1_200;
+        let aligned = erle_for_path(echo_delay, 75.0);
+        let unaligned = erle_for_path(echo_delay, 0.0);
+        assert!(
+            aligned > unaligned + 6.0,
+            "aligned ERLE {aligned} dB vs unaligned {unaligned} dB"
+        );
+        assert!(aligned > 12.0, "aligned ERLE {aligned} dB");
+    }
+
+    #[test]
+    fn zero_delay_keeps_reference_untouched() {
+        let format = AudioFormat::mono(16_000);
+        let engine: Box<dyn AecEngine> = Box::new(NlmsAec::new(NlmsConfig::default()).unwrap());
+        let stage =
+            AecStage::with_options(format, engine, false, 0.0, Arc::new(AecTelemetry::new()))
+                .unwrap();
+        assert_eq!(stage.reference_delay_ms(), 0.0);
+    }
+}

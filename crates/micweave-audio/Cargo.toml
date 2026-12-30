@@ -1,0 +1,28 @@
+[package]
+name = "micweave-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "MicWeave audio I/O: CPAL device discovery, capture/playback streams and synthetic test endpoints"
+
+[dependencies]
+micweave-core.workspace = true
+cpal.workspace = true
+tracing.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+# CPAL 的 Android 宿主（oboe/AAudio）需要 JavaVM + Context，由 ndk-context 保存。
+ndk-context = "0.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }

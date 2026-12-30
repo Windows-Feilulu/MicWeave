@@ -1,0 +1,356 @@
+# 用户手册
+
+MicWeave 把本机麦克风 / 系统声音，或网络另一端的声音，路由到扬声器或虚拟麦克风。
+本手册覆盖 CLI 全部命令、配置格式与六种路由预设。
+
+相关文档：[安装指南](install.md) · [虚拟声卡](virtual-audio.md) ·
+[平台矩阵](platform-matrix.md) · [隐私说明](privacy.md) · [故障排查](troubleshooting.md)
+
+## 1. 快速开始
+
+```bash
+# 1. 看看有哪些设备、平台支持什么
+micweave devices
+
+# 2. 查看六种内置路由预设
+micweave presets
+
+# 3. 不需要声卡的自检（合成音 440 Hz → 空输出）
+micweave start --preset local-loopback --synthetic --duration-secs 5
+
+# 4. 本机麦克风 → 扬声器（真实设备，Ctrl-C 停止）
+micweave start --preset local-loopback --duration-secs 30
+
+# 5. 另一台机器接收并暴露为虚拟麦克风
+micweave start --preset network-to-virtual-mic
+```
+
+系统 loopback（扬声器声音）采集：
+
+```bash
+# Linux：捕获默认 sink 的 monitor
+micweave start --preset speaker-to-speaker
+MICWEAVE_LOOPBACK_SINK=alsa_output.pci-0000_00_1f.3.analog-stereo micweave start --preset speaker-to-virtual-mic
+
+# macOS：先把系统输出切到 BlackHole，再以 BlackHole 作为输入源
+micweave virtual backend status
+micweave start --preset speaker-to-speaker
+```
+
+在配置文件中用 `device` 指定具体的 sink / 设备名（`loopback` 端点）。
+
+图形界面：`micweave-gui`（见 2.11）。
+
+## 2. 命令参考
+
+```
+micweave <命令> [选项]
+```
+
+全局选项：`--verbose` 提高日志级别（输出到 stderr）。
+
+### 2.1 `devices`
+
+列出输入/输出设备、默认设备标记，以及平台能力与虚拟麦克风/系统 loopback 状态。
+
+```bash
+micweave devices
+micweave devices --json
+```
+
+### 2.2 `presets` / `routes`
+
+```bash
+micweave presets                      # 列出六种预设及其 source/sink
+micweave routes --preset mic-to-speaker --peer 192.168.1.9:47777
+micweave routes --config micweave.toml
+```
+
+`routes` 会校验配置后打印 JSON；不含 `--config` 且不含 `--preset` 时等价于 `presets`。
+
+### 2.3 `start`
+
+```bash
+micweave start --preset mic-to-virtual-mic
+micweave start --config micweave.toml --aec
+micweave start --preset network-to-virtual-mic --aec --gpu --model /opt/localvqe/v1.4-aec
+micweave start --preset local-loopback --synthetic --duration-secs 3 --status-file /tmp/status.json
+```
+
+| 选项 | 说明 |
+|---|---|
+| `--config <file>` | 从 TOML 载入完整配置（与 `--preset` 二选一） |
+| `--preset <names>` | 逗号分隔的预设名，可重复 |
+| `--peer <ip:port>` | 客户端模式的目标地址（`--role connect` 时必填） |
+| `--role <listen\|connect\|auto>` | 客户端/服务端角色；所有平台都可任选。缺省 `auto`：给了 `--peer` 就是 `connect`，否则 `listen` |
+| `--synthetic` | 用合成源/空输出替代真实设备（CI、无设备机器） |
+| `--duration-secs <n>` | 到时自动结束 |
+| `--status-file <path>` | 状态文件路径，默认 `micweave-status.json` |
+| `--aec` | 在采集类路由前插入 AEC 阶段，并置 `aec.enabled = true` |
+| `--aec-delay-ms <f>` | far-end reference 延迟对齐值（由 `micweave calibrate` 测得） |
+| `--input-device <name>` | 把所有采集类端点（`mic` / `loopback`）绑定到该设备 |
+| `--output-device <name>` | 把所有播放类端点（`speaker` / `virtual_mic`）绑定到该设备 |
+| `--model <dir>` | LocalVQE 模型目录；缺省用内置 NLMS |
+| `--gpu` | 优先 CUDA 后端（不可用时自动回退 CPU/NLMS） |
+
+运行中会周期性写状态文件；结束时逐条打印路由实际解析到的设备
+（`route <name> device=<resolved> state=ok|degraded hotplug=<n>`）与 `SessionReport` JSON。
+Ctrl-C 优雅停止。
+
+### 2.4 `status`
+
+```bash
+micweave status
+micweave status --json --status-file /tmp/status.json
+```
+
+人类可读输出包含：会话名、pid、运行时长、采样格式、每条路由的
+`frames/underruns/concealed`、设备与 `device_state`（`ok` / `degraded`）、
+热插拔事件数、tick 延迟分位数、网络地址与丢弃计数。
+
+### 2.5 `aec`
+
+```bash
+micweave aec bench --frames 500      # 每 hop 处理耗时、实时倍数、是否在 16 ms 预算内
+micweave aec probe --model /opt/localvqe/v1.4-aec --gpu
+```
+
+`probe` 输出：桥接库是否找到、候选路径、请求的后端、**实际选中的后端与引擎**、
+hop size 与采样率。没有桥接库时会明确显示回退到 NLMS。
+
+### 2.5.1 `calibrate`
+
+```bash
+# 真实设备：从输出设备播放 chirp，从输入设备回采，测回环延迟
+micweave calibrate --input-device "Microphone" --output-device "Headphones"
+# 无硬件时验证算法闭环（合成回环，模拟 120 ms 回声）
+micweave calibrate --synthetic --simulated-delay-ms 120 --json
+```
+
+默认**连续测三轮并取平均**（`--rounds 3`，可改），因为单次测量容易被一次点击声或
+设备缓冲抖动带偏。输出会逐个列出每轮结果，再给出平均值、极差与置信度，并给出可直接
+复制的 `micweave start ... --aec-delay-ms <建议值>` 命令。
+
+> 校准是一次**手动**动作：GUI 里「测量回声延迟」按钮只有在会话启动且网络握手成功后
+> 才可点击（此时远端参考信号真实存在）；CLI 由用户显式执行。测量原理与验证边界见
+> `docs/latency-budget.md` 2.3.1。
+
+### 2.6 `latency`
+
+```bash
+micweave latency --seconds 5 --delay-ms 20 --jitter-ms 5 --loss 0.02 --reorder 0
+```
+
+在合成链路上注入延迟/抖动/丢包/乱序，输出 p50/p95/p99 与预算判定。
+口径见 [latency-budget.md](latency-budget.md)。
+
+### 2.7 `netem`
+
+```bash
+micweave netem simulate --packets 1000 --loss 0.02 --jitter-ms 5 --reorder 0.01
+micweave netem proxy --listen 127.0.0.1:5000 --target 127.0.0.1:47777 --loss 0.02
+```
+
+`simulate` 离线跑包序列并给出统计；`proxy` 是双向 UDP 损伤代理，
+把客户端连到代理端口再转发给真实服务端，用于复现弱网。
+
+### 2.8 `virtual`
+
+```bash
+micweave virtual list
+micweave virtual create                 # Linux: pw-loopback；Windows/macOS: 报告已装设备
+micweave virtual destroy --name "MicWeave Virtual Mic"
+micweave virtual backend status
+micweave virtual backend install        # macOS: brew install blackhole-2ch
+micweave virtual backend uninstall
+```
+
+Windows **不会创建任何设备**，只检测用户安装的第三方虚拟声卡；细节见
+[virtual-audio.md](virtual-audio.md)。
+
+### 2.9 `check`
+
+```bash
+micweave check --config micweave.toml
+```
+
+校验配置、平台能力与 AEC 可用性，失败时给出具体原因。
+
+### 2.10 `diag`
+
+```bash
+micweave diag                                  # 输出到 stdout
+micweave diag --output micweave-diag.json      # 写入文件，便于附在问题反馈里
+micweave diag --config micweave.toml --status-file /tmp/status.json
+```
+
+导出支持包：版本与构建信息、平台能力、输入/输出设备名、配置校验结果（有效/错误原因/
+路由与 AEC 设置）、会话状态文件内容。**不包含任何音频**，并且：
+
+- IPv4 只保留前两段（`192.168.1.10:5000` → `192.168.x.x:5000`，回环地址保留原样）；
+- IPv6 最多保留前两组（`::1` 保留原样）；
+- 用户家目录替换为 `~`（`C:\Users\<name>`、`/home/<name>`、`/Users/<name>`）。
+
+细节见 [privacy.md](privacy.md)。
+
+### 2.11 桌面 GUI（`micweave-gui`）
+
+```bash
+cargo run -p micweave-gui      # 或运行打包后的 micweave-gui
+```
+
+同一套引擎与配置 schema 的最小图形界面：路由预设、输入/输出设备下拉、**客户端/服务端角色**、
+AEC 开关、CPU/GPU 后端、网络对端、合成模式（无声卡也能跑），以及运行中的
+帧数 / 欠载 / 隐藏帧 / tick 延迟 / 网络（含角色与连接状态）/ AEC 后端 / 延迟对齐与 ERLE。
+CLI 与会话状态文件仍然有效，GUI 只调用 `SessionHandle`。
+
+- **角色**：`服务端（监听）` / `客户端（连接）`，与 CLI `--role` 等价，所有平台都能任选；
+  服务端不需要填对端地址，对端在握手时学习。
+- **语言**：默认跟随系统语言（中文环境中文、其余英文），标题栏的按钮可手动切换中/英文。
+- **无控制台窗口**：Windows 发布版按 `windows_subsystem = "windows"` 链接，
+  双击 `micweave-gui.exe` 不会弹出命令行窗口；`micweave.exe`（CLI）仍是控制台程序。
+
+「Echo cancellation」分组里的 **Measure echo delay** 按钮在与 `micweave calibrate`
+相同的引擎函数上运行测量（工作线程执行，不阻塞界面），**必须先启动会话并连接成功**
+才可点击；每次测量跑三轮 chirp 并取平均延迟，测得值直接填入
+`Far-end reference delay (ms)`，下次启动会话即写入 `aec.delay_ms`。
+
+### 2.12 Android 端（APK）
+
+Android 只作为采集/播放端点（网络远端音频 → 扬声器，或麦克风 → 网络），不提供系统虚拟声卡。
+
+构建（需要 SDK 34 + NDK r27 + JDK 17 + Gradle wrapper，详见
+[platform-matrix.md](platform-matrix.md) 第 5 节）：
+
+```powershell
+cd mobile/android
+.\gradlew.bat assembleDebug       # 调试包，AGP 用调试证书签名
+.\gradlew.bat assembleRelease     # 发布包；未配置签名时输出 *-unsigned.apk
+```
+
+安装与运行：
+
+```powershell
+adb install -r dist/android/micweave-0.1.0-debug.apk
+adb shell am start -n dev.micweave/.MainActivity
+```
+
+应用启动时会申请 `RECORD_AUDIO`；界面提供三项设置：
+
+- **角色**：`服务端（监听）` → 路由 `network → speaker`（默认监听 UDP 47777，对端握手时学习）；
+  `客户端（连接）` → 路由 `mic → network`，需要在输入框填写对端 `host:port`。
+- **语言**：默认跟随系统语言，按钮可在中文/英文之间切换。
+- **会话**：点「启动会话」后请求音频焦点并开始收发；「查看设备」列出 CPAL 枚举到的输入/输出端点；
+  「停止会话」释放麦克风与音频焦点。
+
+已知限制：
+
+- 切后台（`onStop`）即停止会话：本轮没有前台服务，后台长时间录音会被系统限制。
+- 来电等音频焦点被抢占时自动停止会话，不会崩溃。
+- 不打包 x86_64 ABI，模拟器需要自行加 ABI 与 Rust target。
+- 系统声音采集（loopback）与虚拟麦克风在 Android 上无法实现，原因见
+  [platform-matrix.md](platform-matrix.md) 5.5。
+
+## 3. 配置文件
+```toml
+[session]
+name = "desk"
+sample_rate = 48000      # 8000/12000/16000/24000/48000
+channels = 1             # 1 或 2
+frame_ms = 20            # 10/20/40/60
+
+[transport]
+bind = "0.0.0.0:47777"   # 本地绑定
+role = "connect"         # connect（客户端）| listen（服务端）| auto（默认：看 peer）
+peer = "192.168.1.9:47777"  # connect 角色必填；listen 角色必须留空
+stream_id = 1
+bitrate_bps = 32000
+fec = true
+jitter_target_ms = 40
+keepalive_ms = 1000
+shared_key = "至少八个字符"   # 可选；为空则不做握手鉴权
+
+[aec]
+enabled = true
+backend = "cpu"          # cpu | cuda
+model_path = "/opt/localvqe/v1.4-aec"  # 省略则用 NLMS
+bypass = false
+use_loopback_reference = true
+delay_ms = 0.0           # 回声时间对齐；由 `micweave calibrate` 测得
+
+[[routes]]
+name = "mic-to-virtual"
+source = { kind = "mic" }
+processing = [ { kind = "aec" }, { kind = "resample", target_rate = 16000 } ]
+sink = { kind = "virtual_mic" }
+
+[[routes]]
+name = "net-in"
+source = { kind = "network" }
+sink = { kind = "speaker" }
+```
+
+### 3.1 端点类型
+
+| `kind` | 可作为 source | 可作为 sink | 说明 |
+|---|---|---|---|
+| `mic` | ✅ | ❌ | 麦克风，`device` 可选 |
+| `loopback` | ✅ | ❌ | 系统声音，`device` 可选 |
+| `speaker` | ❌ | ✅ | 扬声器/耳机 |
+| `virtual_mic` | ❌ | ✅ | 虚拟麦克风（Windows 走第三方设备） |
+| `network` | ✅ | ✅ | source = 监听端，sink = 发送端 |
+| `null` | ❌ | ✅ | 丢弃数据（自检） |
+| `test_tone` | ✅ | ❌ | 合成正弦，`frequency_hz` / `amplitude` |
+
+### 3.2 处理阶段
+
+| `kind` | 参数 | 说明 |
+|---|---|---|
+| `aec` | — | 回声消除（16 kHz / 256 hop） |
+| `resample` | `target_rate`（8000–192000） | 采样率转换 |
+| `drift_compensation` | — | 时钟漂移补偿 |
+| `gain` | `db` | 增益 |
+
+配置严格校验（未知字段直接报错），常见错误见 [troubleshooting.md](troubleshooting.md)。
+
+## 4. 六种路由预设
+
+| 预设 | 链路 | 典型用途 |
+|---|---|---|
+| `mic-to-virtual-mic` | 麦克风 → 虚拟麦克风 | 把本机麦克风共享给会议软件 |
+| `mic-to-speaker` | 麦克风 → 扬声器 | 本机监听、AEC 自测 |
+| `speaker-to-virtual-mic` | 系统声音 → 虚拟麦克风 | 把系统声音当麦克风共享 |
+| `speaker-to-speaker` | 系统声音 → 扬声器 | 系统声音中继 |
+| `local-loopback` | 麦克风 → 扬声器 | 链路自检 |
+| `network-to-virtual-mic` | 网络 → 虚拟麦克风 | 接收远端音频并暴露为麦克风 |
+
+## 5. AEC 使用建议
+
+- 只有采集类路由（`mic` / `loopback`）会插入 AEC。
+- far-end reference 默认从系统 loopback 自动获取（`use_loopback_reference = true`，
+  桌面端有效）。
+- 关闭 AEC 最快的方式是 `--config` 中设 `bypass = true`，无需改动路由。
+- 回声延迟超过自适应滤波器尾巴（NLMS 1024 tap ≈ 64 ms）时必须先跑
+  `micweave calibrate`，把建议值写入 `aec.delay_ms`；否则 ERLE 会很低甚至为 0。
+- 低端 CPU 上先跑 `micweave aec bench`，确认 p95 在 16 ms 以内。
+
+## 6. 状态文件字段
+
+| 字段 | 含义 |
+|---|---|
+| `pid` / `name` / `running` / `uptime_secs` | 进程与会话基本信息 |
+| `session_format` | 采样率与声道 |
+| `routes[].mode` | `local` / `network-out` / `network-in` |
+| `routes[].underruns` | 源供给不足次数 |
+| `routes[].concealed_frames` | PLC + FEC 恢复帧数 |
+| `routes[].device` / `device_state` / `hotplug_events` | 绑定设备、`ok`/`degraded`、热插拔次数 |
+| `tick_latency` | 单次调度耗时 p50/p95/p99 |
+| `network` | 本地/对端地址与出站丢弃数 |
+| `aec` | 是否启用/旁路、实际后端、`delay_ms`、算法延迟、实时 `erle_db` |
+
+## 7. 退出码
+
+| 码 | 含义 |
+|---|---|
+| 0 | 正常结束 |
+| 非 0 | 配置错误、设备不可用、平台不支持等；stderr 有具体原因 |

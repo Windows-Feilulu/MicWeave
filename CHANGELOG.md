@@ -1,0 +1,124 @@
+# 变更日志
+
+本项目遵循语义化版本；当前为 **0.1.0**，尚未发布稳定版。
+
+## [0.1.0] — 未发布
+
+首个可用版本：Rust workspace + CLI + 实时音频管线 + 传输层 + AEC 框架 + 平台虚拟声卡适配。
+
+### 新增
+
+- **workspace 结构**：`micweave-core` / `micweave-audio` / `micweave-transport` /
+  `micweave-aec` / `micweave-platform` / `micweave-engine` / `micweave-cli` / `micweave-ffi`，
+  依赖方向单向、无环。
+- **核心音频**：`AudioSource` / `AudioSink` / `ProcessingStage` trait；SPSC 无锁环形缓冲；
+  任意采样率 sinc 重采样；时钟漂移补偿；延迟打点与 p50/p95/p99 统计。
+- **路由与配置**：TOML 配置 schema（严格字段校验）、六种路由预设、
+  `micweave routes/presets/check`。
+- **传输层**：19 字节二进制头协议、Tokio UDP 端点与握手、Opus 20 ms 编解码、
+  自适应抖动缓冲、FEC/PLC、多流并发、HMAC-SHA256 可选鉴权、netem 损伤模拟与 UDP 代理。
+- **AEC**：`AecEngine` trait、LocalVQE C ABI 动态加载、NLMS 回退引擎、
+  16 kHz/256 hop 流式处理、mic/reference 时间对齐、作为 `ProcessingStage` 可 bypass、
+  引擎基准与探测命令。
+- **回声时间校准**：`micweave calibrate`（A 端指定设备播放 chirp → 回采 → 包络粗估 +
+  采样级互相关细化 → 建议 `aec.delay_ms`），GUI「Measure echo delay」复用同一实现；
+  `AecStage` 内的 `DelayAligner` 真正对 far-end reference 施加该延迟，
+  会话状态新增 `aec.delay_ms` 与实时 `erle_db`。
+- **设备选择**：CLI `start --input-device/--output-device` 绑定采集/播放端点并在结束时回显
+  实际解析到的设备；GUI 下拉与状态表继续显示绑定设备。
+- **引擎与会话**：`run_session` 编排器、状态文件、设备热插拔探测与降级/重建、
+  合成模式（无声卡可跑）、`SessionHandle`（供 FFI 使用）。
+- **CLI**：`devices/start/status/routes/presets/aec/calibrate/latency/netem/virtual/check/diag`。
+- **FFI**：C ABI（`micweave_session_create/start/status_json/stop/destroy`、
+  `micweave_config_validate`、`micweave_devices_json`、`micweave_platform_report_json`）。
+- **平台适配**：Windows 第三方虚拟声卡检测（VB-CABLE/VoiceMeeter/Virtual Audio Cable）
+  与 WASAPI loopback；Linux `pw-loopback` 虚拟设备管理；macOS BlackHole 检测与安装引导；
+  移动端明确“无系统虚拟声卡”。
+- **测试**：核心/传输/AEC/platform/ffi 单元测试；transport UDP 集成测试（含丢包/抖动/乱序）；
+  engine 端到端会话测试；实时零分配审计测试。
+- **CI**：fmt / clippy / 三平台 test / 移动目标交叉检查 / rustdoc。
+- **文档**：需求矩阵、延迟预算、实时音频规范、ADR、协议、虚拟声卡、平台矩阵、
+  用户手册、安装指南、隐私说明、故障排查、第三方许可证。
+- **打包**：`packaging/windows`（Inno Setup）、`packaging/linux`（deb + AppImage）、
+  `packaging/macos`（pkg 脚本）。
+- **移动端骨架**：`mobile/android`（Gradle + Kotlin + JNI）、`mobile/ios`（Swift 壳）。
+- **诊断导出**：`micweave diag [--output <file>]` 一键导出支持包（版本、平台能力、设备名、
+  配置校验结果、会话状态）；不包含音频，IPv4/IPv6 地址与用户家目录自动脱敏。
+- **桌面 GUI**：新增 `micweave-gui`（eframe/egui）：预设与设备选择、AEC 开关、
+  CPU/GPU 后端选择、网络对端、合成模式，以及实时帧数/欠载/tick 延迟/网络/AEC 状态。
+- **系统 loopback 采集（Linux/macOS）**：Linux 通过 `pw-record` 捕获
+  `<sink>.monitor`（`MICWEAVE_LOOPBACK_SINK` 可指定 sink），macOS 通过 BlackHole
+  作为普通输入设备；两者同时作为 AEC 的 far-end reference。
+- **Android 音频后端（AAudio）**：`micweave-audio` 新增 `android` 模块，
+  通过 `micweave_ffi::micweave_android_init_audio(java_vm, context)` 把 `JavaVM` 与
+  `Context` 注入 `ndk-context`，CPAL 的 oboe/AAudio 宿主据此创建采集与播放流；
+  Kotlin 壳在 `onCreate` 调用 `MicWeaveBridge.initAudio(applicationContext)`，
+  并新增音频焦点请求/丢失处理与“切后台即停会话”。
+- **Android 构建链**：新增 Gradle wrapper、`cargo-ndk` 逐 ABI 构建任务（`LIBOPUS_LIB_DIR`  指向 NDK 编译的 `libopus.a`）、发布签名配置（从 `local.properties`/环境变量读取，
+  不落库）；已产出 `micweave-0.1.0-debug.apk`、`micweave-0.1.0-release-unsigned.apk`
+  与 `.aab`（`dist/android/`），APK 内含 `arm64-v8a` / `armeabi-v7a` 两套原生库。
+- **传输角色显式化**：新增 `transport.role = connect | listen | auto`（默认 `auto`）。
+  五个平台都能任选客户端或服务端；`listen` 角色下对端地址在握手时学习，
+  `sink = network` 的路由不再强制要求 `transport.peer`。CLI `start --role`、
+  GUI「角色」单选与 Android 界面单选均已接入；会话状态 `network` 段新增
+  `role` / `connected` 字段。
+- **回声延迟校准改为“连接成功后手动触发 + 三轮平均”**：`run_calibration` 默认连测 3 轮
+  取算术平均，报告新增 `rounds` / `rounds_taken` / `delay_spread_ms`；CLI 新增
+  `--rounds`；GUI「测量回声延迟」按钮只在会话启动且握手成功后可用。
+- **界面双语（中文 / 英文）**：GUI（`crates/micweave-gui/src/i18n.rs`）与 Android 壳
+  （`Strings.kt`）默认跟随系统语言（`sys-locale` / `Locale`），并各提供手动切换按钮。
+- **GUI 不显示控制台窗口**：`micweave-gui` 以 `windows_subsystem = "windows"` 链接
+  （PE 子系统 = GUI），双击不再弹出命令行窗口；`micweave.exe`（CLI）仍为控制台程序。
+- **中文字体回退**：新增 `crates/micweave-gui/src/fonts.rs`，从系统字体目录加载一款
+  中文字体（Windows 微软雅黑 → 等线 → 黑体 → 宋体；macOS 苹方；Linux Noto CJK /
+  文泉驿 / 文鼎），追加到 `Proportional` 与 `Monospace` 回退链**末尾**——
+  中文正常显示，拉丁字符仍用 egui 默认字体，中英混排度量不变。
+
+### 变更
+
+- Windows 虚拟麦克风策略由“自研内核驱动”改为**依赖用户安装的第三方虚拟声卡**，
+  项目不再包含、签名或分发任何驱动；相关计划、实现、文档与测试同步调整。
+- `network` 端点语义修正：作为 source 时是监听端，可不配置 `transport.peer`；
+  作为 sink 时需要用 `transport.role = "connect"` 并提供 peer（`listen` 角色下
+  服务端可以把音频发回握手学到的对端）。
+- `micweave calibrate` 默认从 1 次改为 **3 次并取平均**，输出新增每轮明细、极差；
+  GUI 的测量按钮从“仅未运行时可用”改为“连接成功后可用”。
+- `transport.jitter_target_ms` 默认值 60 ms → **40 ms**，与延迟预算表一致；
+  自适应抖动缓冲仍可在 40–80 ms 区间上浮。
+- `micweave latency` 改为逐帧合成测试音（不再预渲染整段音频），内存占用不再随
+  `--seconds` 线性增长；`--seconds` 限制在 1–600。
+
+### 修复
+
+- **GUI 中文显示为豆腐块**：egui 自带字体（`Ubuntu-Light` / `Hack`）不含 CJK 字形，
+  界面切到中文后每个汉字都是 `□`。现在启动时把系统中文字体装入回退链
+  （见「新增 · 中文字体回退」），并用截图与单测双重确认：
+  `fonts::tests::chinese_glyphs_resolve_only_after_install` 断言默认字体没有
+  `回/声/取/麦` 的字形、装载后有。
+- `micweave latency`：抖动缓冲的初始深度不再用 `40 ms + 2 × netem 最大抖动` 预置，
+  改为与真实接收路径一致（`transport.jitter_target_ms` 40 ms 起，由抖动缓冲自适应到
+  40–80 ms）。此前把抖动裕量重复计入，使 `--jitter-ms 10` 场景的 p99 报成 103–104 ms；
+  修复后同一场景 p99 = 83 ms，默认场景 p99 = 79 ms，均在 100 ms 预算内。
+- `micweave-transport::jitter`：为“期望包尚未到达”增加 15 ms 宽限窗口。
+  此前播放调度一旦越过截止时间就把包判为丢失，随后该包到达时又因序号过期被丢弃，
+  形成永久空洞。在本机 10 分钟环回链路中，隐藏帧比例从约 31% 降到 0。
+
+### 已知限制
+
+- Linux 的 loopback 采集依赖 PipeWire 的 `pw-record`，macOS 依赖已安装的 BlackHole；
+  两者均已完成实现与单元/编译验证，但尚未在真机上做端到端验收。
+- 移动端（Android AAudio / iOS AVAudioEngine）音频后端：Android 已完成接线并可打出 APK，
+  但本机无真机/模拟器，采集→发送与接收→播放**未在设备上验证**；iOS 仍需 macOS + Xcode。
+- Android 壳：系统声音采集（loopback）与虚拟麦克风在平台层面无法实现；后台持续音频需要
+  前台服务，本轮切后台即停止会话。仅打包 `arm64-v8a`/`armeabi-v7a`。
+- 发布签名需要自备证书（`local.properties` 或环境变量四要素），本仓库不含任何密钥，
+  因此 `dist/android` 里的 release 产物为未签名包。
+- LocalVQE 模型与推理库不分发，默认走 NLMS 回退。
+- 未做 NAT 穿透；音频负载未加密（仅握手鉴权）。
+- 24 小时稳定性、真机五平台矩阵、安装包签名/公证未验证（见开发排程文末）。
+
+### 关于版本号
+
+`Cargo.toml` 中 `[workspace.package].version = "0.1.0"`，CLI 通过 `clap` 的 `version`
+输出该值，`micweave_ffi::micweave_version()` 输出 `micweave <ver> (<os>)`。
+发布前需同步更新本文件与 `Cargo.lock`。

@@ -1,0 +1,15 @@
+[package]
+name = "micweave-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "MicWeave core: audio types, realtime-safe primitives, routing configuration and latency instrumentation"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+rtrb.workspace = true
+tracing.workspace = true

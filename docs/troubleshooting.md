@@ -1,0 +1,75 @@
+# 故障排查
+
+先跑三条命令收集信息：
+
+```bash
+micweave devices            # 设备与平台能力
+micweave virtual list       # 虚拟设备检测结果
+micweave status --json      # 当前/最近一次会话状态（含 device_state、underruns）
+```
+
+## 1. 配置与启动错误
+
+| 错误信息 | 原因 | 处理 |
+|---|---|---|
+| `a route uses 'network' but transport.peer is not set` | 路由把 `network` 用作 sink（发送端）但没配对端 | 在 `[transport]` 里设置 `peer = "ip:port"`；接收端把 `network` 用作 source 时无需 peer |
+| `route 'x': network → network routing is not allowed` | 同一个路由两端都是 network | 拆成两条路由，中间经过本机端点 |
+| `route 'x': virtual_mic is not supported on Android/...` | 移动端不提供系统虚拟声卡 | 移动端只做采集/播放端点，见 [platform-matrix.md](platform-matrix.md) |
+| `route 'x': loopback capture is not supported on ...` | 平台无系统 loopback 能力 | 桌面端确认 WASAPI / PipeWire monitor / BlackHole 可用 |
+| `session.sample_rate N is not an Opus-supported rate` | 采样率不在 8000/12000/16000/24000/48000 | 改为允许值 |
+| `session.frame_ms N must be one of 10, 20, 40, 60` | 帧长非法 | 改为 20（推荐） |
+| `duplicate route name 'x'` | 两条路由同名 | 改 `name` |
+| `transport.shared_key must be at least 8 characters` | 密钥太短 | 用 ≥8 字符，两端一致 |
+| `unknown route preset 'x'` | 预设名拼错 | `micweave presets` 查看可用名 |
+| `unknown field 'typo_field'` | TOML 字段名不合法（配置是严格模式） | 对照 [user-guide.md](user-guide.md) 的 schema |
+| `either --config <file> or --preset <names> is required` | 既没给配置也没给预设 | 二选一 |
+
+## 2. 设备与虚拟声卡
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `no third-party virtual audio device installed` | Windows 未装 VB-CABLE 等 | 安装后重启；`micweave virtual list` 复查 |
+| `virtual device '<name>' is not available; run 'micweave virtual create'` | Linux 未创建 `pw-loopback` 节点 | `micweave virtual create`，或改用 `--synthetic` 自检 |
+| `pw-loopback not found in PATH` | 缺 pipewire-bin | `sudo apt install pipewire pipewire-bin` |
+| `BlackHole is not installed` | macOS 缺 HAL 插件 | `micweave virtual backend install` 后 `sudo killall coreaudiod` |
+| `automatic backend install is only implemented for macOS` | 在非 macOS 上调用 `backend install` | Windows/Linux 按安装指南手动安装 |
+| `micweave virtual destroy` 报“no virtual microphone recorded” | 记录文件不存在或已被清理 | 用 `pkill pw-loopback` 兜底；或重新 create |
+| 虚拟麦克风里没有声音 | 应用选了错误的端点 | 应用应选 **CABLE Output / BlackHole / MicWeave Virtual Mic**；MicWeave 渲染的是 **CABLE Input / Sink** |
+| 虚拟麦克风音量偏小 | 系统把该端点音量调低 | 在系统混音器里提高对应端点音量 |
+
+## 3. 音频质量问题
+
+| 症状 | 排查 | 处理 |
+|---|---|---|
+| 断续 / 爆音 | `status` 中 `underruns` 持续增长 | 增大设备缓冲；关闭其他占用 CPU 的任务；`--synthetic` 对比是否设备问题 |
+| `device_state = "degraded"` | 绑定设备被拔出或默认设备切换 | 重新插回设备，MicWeave 会在 2 秒探测周期后自动重建；`hotplug_events` 记录次数 |
+| 远端听到自己的回声 | 本机扬声器被麦克风拾取 | 开 `--aec`；或改用 `network-to-virtual-mic` 不走扬声器 |
+| AEC 开了没效果 | reference 取错 | 确认 `use_loopback_reference = true` 且系统 loopback 可用；`micweave aec probe` 确认后端 |
+| 音调偏高/偏低 | 采样率不匹配或漂移补偿异常 | 检查 `[session].sample_rate` 与设备是否一致；`drift_compensation` 阶段是否存在 |
+| 延迟明显偏高 | 抖动缓冲过深 | 降低 `jitter_target_ms`（默认 40，自适应上界 80） |
+
+## 4. 网络问题
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 连不上对端 | `peer` 地址错误或防火墙拦截 | 确认 `47777/udp` 双向放行；`micweave routes --preset network-to-virtual-mic` 看解析结果 |
+| 对端拒绝连接 | `shared_key` 不一致 | 两端使用同一密钥（≥8 字符） |
+| 丢包严重 | 无线/跨网段 | `micweave netem proxy` 复现，观察 `concealed_frames`；必要时降低码率 |
+| 长时间后音频卡住 | 时钟漂移累积 | 确认启用了 `drift_compensation`；重启会话 |
+| `dropped_outbound` 增长 | 网络写入阻塞 | 检查链路带宽与 MTU，避免 VPN 分片 |
+
+## 5. AEC 与性能
+
+| 现象 | 处理 |
+|---|---|
+| `aec probe` 显示 `nlms` 而非 `localvqe` | 桥接库/模型未找到：用 `--model <目录>` 指定，或把 `libpylocalvqe` 放到库搜索路径 |
+| `aec bench` p95 超过 16 ms | 换轻量模型（`v1.4-AEC 2.7K`）或关闭 AEC；`--gpu` 仅在 CUDA 可用时有帮助 |
+| `--gpu` 但后端仍是 cpu | 无 NVIDIA/CUDA 运行时，自动回退属预期行为 |
+| 启动即报设备忙 | 其他程序独占设备；改用共享模式或换设备 |
+
+## 6. 日志与提交问题
+
+- 加 `--verbose` 输出 debug 日志（stderr）。
+- 提交问题时附上：`micweave devices`、`micweave virtual list`、`micweave status --json`
+  与错误原文。**不要附真实录音**；如必须提供音频，请自行脱敏。
+- 日志默认不含音频样本，但包含设备名与 IP，对外分享前请确认。

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MicWeave
+Comment=Cross-platform shared audio microphone (Opus/UDP + AEC)
+Exec=micweave devices
+Terminal=true
+Categories=AudioVideo;Audio;Network;
+Keywords=audio;microphone;virtual;opus;aec;loopback;
+StartupNotify=false
