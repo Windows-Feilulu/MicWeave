@@ -66,7 +66,8 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 | `capture.open_failures > 0` | 打不开采集设备 | 失败会按 1 秒退避重试，不会再把会话线程钉死；按错误信息修设备 |
 | `receive.gaps_gt_500ms > 0` / `max_gap_ms` 很大 | 传输断流（对端停了或链路丢包） | 查 Wi-Fi 与防火墙；用「通讯数据测试」量丢包 |
 | `decode.conceal_ratio > 0.3` | 三成以上帧靠 FEC/PLC 补出来 | 看下面「抖动缓冲明细」定位；必要时增大 `jitter_target_ms` |
-| `decode.jitter_late` / `jitter_stale` 增长 | 播放头跑在包前面：包到晚了被判过期，或队首包已被播放头越过 | 增大 `jitter_target_ms`；检查对端发包节奏 |
+| `decode.jitter_late` 增长**且** `jitter_pending_packets` 一直是 0、`normal` 帧数停在某个值 | 播放头跑到了发送端前面（对端发包略慢于 50 帧/秒），旧实现会把之后的包全判成过期 → 整场无声 | 0.1.0 起队列为空时老包会重锚播放头（`jitter_resyncs` 增长）；若仍出现看 `capture.frames_per_sec` 是否长期低于 50 |
+| 服务端界面看不到已连接的手机 | `Hello` 是单个 UDP 包，丢了服务端就没有记录 | 0.1.0 起收到任何未知地址的上行包都会补登记客户端 |
 | `decode.jitter_overflows` 增长且 `jitter_pending_packets` 长期等于容量 | 队列被撑到容量上限，新包全被丢掉 | 0.1.0 起超过「目标深度 + 2 帧」就裁掉最旧的包（计入 `jitter_trimmed`）；若 `overflows` 仍增长说明连容量上限都装不下 |
 | `decode.jitter_trimmed` 增长 | 队列被主动裁到目标深度（丢最旧、保最新） | 正常现象；持续高速增长说明对端发包节奏不匀，看 `receive.inter_arrival_ms` |
 | `decode.jitter_resyncs` 频繁增长 | 播放头反复与队列脱节 | 增大 `jitter_target_ms`；查 Wi-Fi 丢包与突发 |

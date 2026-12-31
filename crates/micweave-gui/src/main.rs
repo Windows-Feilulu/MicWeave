@@ -167,6 +167,8 @@ struct App {
     virtual_mic_detail: String,
     aec_enabled: bool,
     aec_delay_ms: f64,
+    /// 每个客户端各自的远端参考延迟（毫秒）。回声路径按客户端不同，切换时把该值推给 AEC。
+    aec_delay_by_client: std::collections::HashMap<ClientId, f64>,
     gpu: bool,
     synthetic: bool,
     peer: String,
@@ -200,6 +202,7 @@ impl App {
             virtual_mic_detail: String::new(),
             aec_enabled: false,
             aec_delay_ms: 0.0,
+            aec_delay_by_client: std::collections::HashMap::new(),
             gpu: false,
             synthetic: false,
             peer: String::new(),
@@ -689,6 +692,20 @@ impl App {
         self.message = Some(self.s("calibrating"));
     }
 
+    /// 把某个客户端自己的远端参考延迟推给正在跑的 AEC。
+    ///
+    /// 每个客户端的回声路径不同（不同输出设备、不同系统混音延迟），所以这个值按客户端
+    /// 存、按客户端应用；会话没在跑时只记住，下次启动用它。
+    fn apply_client_aec_delay(&mut self, client: ClientId) {
+        let Some(ms) = self.aec_delay_by_client.get(&client).copied() else {
+            return;
+        };
+        self.aec_delay_ms = ms;
+        if let Some(session) = self.session.as_ref() {
+            session.set_aec_delay(ms);
+        }
+    }
+
     fn poll_calibration(&mut self) {
         let Some((client, rx)) = self.calibration.as_ref() else {
             return;
@@ -697,7 +714,10 @@ impl App {
         match rx.try_recv() {
             Ok(Ok(report)) => {
                 self.echo_results.insert(client, report.delay_ms);
-                self.aec_delay_ms = report.recommended_aec_delay_ms;
+                // 回声测试的结果按客户端各自保存：每个客户端的回声路径不同。
+                self.aec_delay_by_client
+                    .insert(client, report.recommended_aec_delay_ms);
+                self.apply_client_aec_delay(client);
                 self.calibration_note = Some(format!(
                     "{} #{} {:.1} ms · {} {} · {} {:.2} ms · {} {:.2}\n{}",
                     self.s("echo_result"),
@@ -815,14 +835,9 @@ impl App {
             ui.radio_value(&mut self.gpu, true, gpu_label);
         });
         ui.label(self.s("gpu_hint"));
-        ui.horizontal(|ui| {
-            ui.label(self.s("far_end_delay"));
-            ui.add(
-                egui::DragValue::new(&mut self.aec_delay_ms)
-                    .range(0.0..=1_000.0)
-                    .speed(1.0),
-            );
-        });
+        // 「远端参考延迟」不再是全局配置：每个客户端的回声路径与延迟都不同，
+        // 现在按客户端一行一个独立的值（见下方「客户端」面板）。
+        ui.add(egui::Label::new(egui::RichText::new(self.s("delay_moved_hint")).small()).wrap());
         let calibrating = self.calibration.is_some();
         if calibrating {
             ui.colored_label(COLOR_PENDING, self.s("calibrating"));
@@ -1043,6 +1058,27 @@ impl App {
             if let Some(id) = echo_start {
                 self.start_calibration(id);
             }
+            // 该客户端自己的远端参考延迟（回声测试会直接把值填进来）。
+            ui.horizontal(|ui| {
+                ui.label(self.s("far_end_delay"));
+                let mut ms = self
+                    .aec_delay_by_client
+                    .get(&client.id)
+                    .copied()
+                    .unwrap_or(0.0);
+                let changed = ui
+                    .add(
+                        egui::DragValue::new(&mut ms)
+                            .range(0.0..=1_000.0)
+                            .speed(1.0)
+                            .suffix(" ms"),
+                    )
+                    .changed();
+                if changed {
+                    self.aec_delay_by_client.insert(client.id, ms);
+                    self.apply_client_aec_delay(client.id);
+                }
+            });
         }
         for (from, choice) in pending {
             self.apply_destination(edges, &from, &choice);

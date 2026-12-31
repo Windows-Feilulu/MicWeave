@@ -164,6 +164,33 @@ impl AecStage {
         self.delay_ms
     }
 
+    /// 运行时改远端参考延迟（每个客户端一行独立的值，切换时调用）。
+    ///
+    /// 延迟一变，对齐器里的历史就不再匹配，所以顺带复位整条处理链。
+    pub fn set_reference_delay_ms(&mut self, ms: f64) -> Result<()> {
+        let ms = ms.clamp(0.0, 1_000.0);
+        if (ms - self.delay_ms).abs() < 0.01 {
+            return Ok(());
+        }
+        self.delay_ms = ms;
+        let samples = (ms * AEC_SAMPLE_RATE as f64 / 1000.0).round() as isize;
+        if samples > 0 {
+            match &mut self.aligner {
+                Some(aligner) => aligner.set_delay(samples),
+                None => {
+                    let mut aligner =
+                        DelayAligner::new(MAX_REFERENCE_DELAY_SAMPLES, AEC_SAMPLE_RATE);
+                    aligner.set_delay(samples);
+                    self.aligner = Some(aligner);
+                }
+            }
+        } else {
+            self.aligner = None;
+        }
+        self.reset();
+        Ok(())
+    }
+
     pub fn telemetry(&self) -> Arc<AecTelemetry> {
         self.telemetry.clone()
     }
@@ -331,6 +358,10 @@ impl ProcessingStage for AecStage {
             self.engine.set_bypass(bypassed);
             self.reset();
         }
+    }
+
+    fn set_reference_delay_ms(&mut self, ms: f64) -> Result<()> {
+        AecStage::set_reference_delay_ms(self, ms)
     }
 }
 

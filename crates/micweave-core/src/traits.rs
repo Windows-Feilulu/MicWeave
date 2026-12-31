@@ -67,4 +67,10 @@ pub trait ProcessingStage: Send {
         false
     }
     fn set_bypass(&mut self, bypassed: bool);
+
+    /// 运行时改远端参考延迟（毫秒）。每个客户端的回声路径不同，切换客户端时调用。
+    /// 不需要参考的 stage 忽略这个调用。
+    fn set_reference_delay_ms(&mut self, _ms: f64) -> Result<()> {
+        Ok(())
+    }
 }

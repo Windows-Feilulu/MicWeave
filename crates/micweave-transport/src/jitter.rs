@@ -275,8 +275,19 @@ impl JitterBuffer {
         if let Some(next) = self.next_seq {
             let diff = packet.seq.wrapping_sub(next) as i32;
             if diff < 0 {
-                self.stats.late += 1;
-                return PushOutcome::TooOld;
+                if !self.queue.is_empty() {
+                    // 队列里还有更晚的包：这只是普通的迟到/重复包，丢掉。
+                    self.stats.late += 1;
+                    return PushOutcome::TooOld;
+                }
+                // 队列已经空了，说明是**播放头自己跑到了发送端前面**：对端发包略慢于
+                // 50 帧/秒时的累积漂移，或者刚发生过一次长时间补偿。旧实现把它也判成
+                // 过期丢掉，`next_seq` 只会越跑越远，最终整场会话把所有包都丢掉
+                // （实测「过期 3402 / 缺包 3432」= 68 秒完全无声，必须重启采集才恢复）。
+                // 这里把播放头拉回对端（保留播放时钟，所以下一帧立刻播出，不再补一次延迟）。
+                self.next_seq = Some(packet.seq);
+                self.missing_streak = 0;
+                self.stats.resyncs += 1;
             }
         }
         if self.queue.iter().any(|p| p.seq == packet.seq) {
@@ -338,10 +349,12 @@ impl JitterBuffer {
     /// 只要还在播放（已经锚定过）且对端没走，每个帧周期都会给出一帧（`Ready` 或 `Missing`），
     /// 这样下游才能稳定地拿到 50 帧/秒。
     pub fn pop(&mut self, now_ms: f64) -> Option<PopEvent> {
-        if self.next_seq.is_none() {
-            // First packet after reset: anchor the schedule.
-            let first = self.queue.front()?.seq;
-            self.next_seq = Some(first);
+        if self.scheduled_at_ms.is_none() {
+            // 还没有播放时钟（首次收到包，或刚做过一次重对齐）：锚定到「现在 + 目标延迟」。
+            let anchor = self
+                .next_seq
+                .or_else(|| self.queue.front().map(|p| p.seq))?;
+            self.next_seq = Some(anchor);
             self.scheduled_at_ms = Some(now_ms + self.target_delay_ms);
             self.stats.target_delay_ms = self.target_delay_ms;
         }
@@ -522,10 +535,22 @@ mod tests {
             let _ = jb.pop(now);
             now += 1.0;
         }
-        // seq 0 was released at ~40 ms; a copy arriving later is too old.
-        assert_eq!(jb.push(pkt(0), 300.0), PushOutcome::TooOld);
+        // 队列里还有更晚的包时，迟到/重复的老包才会被丢掉。
+        jb.push(pkt(5), 300.0);
+        assert_eq!(jb.push(pkt(0), 301.0), PushOutcome::TooOld);
         assert!(jb.stats().duplicates >= 1);
         assert!(jb.stats().late >= 1);
+        // 队列空的时候老包不是「过期」而是「播放头跑快了」，要重新锚定并播出，
+        // 否则整场会话会把所有包都丢掉（见 playhead_drift_ahead_of_the_sender_recovers）。
+        let mut jb2 = JitterBuffer::new(20, 40, 40, 80);
+        jb2.push(pkt(0), 0.0);
+        let mut now = 0.0;
+        while now < 200.0 {
+            let _ = jb2.pop(now);
+            now += 1.0;
+        }
+        assert_eq!(jb2.push(pkt(0), 300.0), PushOutcome::Accepted);
+        assert_eq!(jb2.stats().resyncs, 1);
     }
 
     #[test]
@@ -690,6 +715,40 @@ mod tests {
             "播放序列出现空洞: {seqs:?}"
         );
         assert_eq!(jb.stats().missing, 0);
+    }
+
+    /// 回归：播放头一旦跑到发送端前面，整场会话再也不会出声。
+    ///
+    /// 旧实现把所有 `seq < next_seq` 的包都判成「过期」丢掉，而 `next_seq` 只会越跑越远
+    /// （每次补偿又把播放头推前一帧），于是每个包都被丢掉、每帧都走 PLC。实测报告里
+    /// 过期 3402 / 缺包 3432 = 连续 68 秒完全无声，必须停止采集再开始采集才恢复。
+    /// 触发原因是对端发包速率略低于 50 帧/秒（49.3 帧/秒）造成的累积漂移。
+    #[test]
+    fn playhead_drift_ahead_of_the_sender_recovers() {
+        let mut jb = JitterBuffer::new(20, 50, 30, 80);
+        let mut seq = 0u32;
+        let mut send_at = 0.0f64;
+        let mut ready = 0usize;
+        let mut now = 0.0f64;
+        while now < 20_000.0 {
+            // 发送端 49.5 帧/秒：比播放时钟慢 0.5 帧/秒。
+            while send_at <= now {
+                jb.push(pkt(seq), send_at);
+                seq += 1;
+                send_at += 20.4;
+            }
+            if let Some(PopEvent::Ready(_)) = jb.pop(now) {
+                ready += 1;
+            }
+            now += 1.0;
+        }
+        assert!(seq > 950, "发送端只发了 {seq} 包");
+        assert!(
+            ready > 900,
+            "只播出 {ready} 帧真实音频（旧的漂移逻辑会让整场会话 PLC）"
+        );
+        assert!(jb.stats().resyncs > 0, "漂移没有被重新锚定");
+        assert!(jb.stats().late < 100, "过期包太多：{}", jb.stats().late);
     }
 
     /// 回归：缓冲被掏空时播放时钟必须继续走。

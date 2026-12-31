@@ -195,6 +195,9 @@ pub struct SessionControl {
     tap_client: Mutex<Option<ClientId>>,
     /// 待启动的通讯数据测试（被会话线程取走后清空）。
     link_test: Mutex<Option<LinkTestOptions>>,
+    /// 待应用的远端参考延迟（毫秒）。每个客户端的回声路径不同，界面上给每个客户端
+    /// 一行独立的值，切换时把该客户端算出来的值推给正在跑的 AEC。
+    aec_delay_ms: Mutex<Option<f64>>,
 }
 
 impl SessionControl {
@@ -205,7 +208,20 @@ impl SessionControl {
             edges: Mutex::new(BTreeMap::new()),
             tap_client: Mutex::new(None),
             link_test: Mutex::new(None),
+            aec_delay_ms: Mutex::new(None),
         }
+    }
+
+    /// 请求把远端参考延迟改成 `ms`（下一次 tick 生效）。
+    pub fn set_aec_delay_ms(&self, ms: f64) {
+        if let Ok(mut guard) = self.aec_delay_ms.lock() {
+            *guard = Some(ms);
+        }
+        self.bump();
+    }
+
+    fn take_aec_delay_ms(&self) -> Option<f64> {
+        self.aec_delay_ms.lock().ok().and_then(|mut g| g.take())
     }
 
     pub fn capture(&self) -> &Arc<AtomicBool> {
@@ -2083,6 +2099,14 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             .map(|b| b.clients().into_iter().map(|c| c.id).collect())
             .unwrap_or_default();
         probe.registry_lock(registry_started.elapsed());
+        // 界面改了某个客户端的远端参考延迟：立刻应用到采集侧的 AEC 阶段。
+        if let Some(ms) = control.take_aec_delay_ms() {
+            for node in &mut graph.sources {
+                for stage in &mut node.stages {
+                    let _ = stage.set_reference_delay_ms(ms);
+                }
+            }
+        }
         let version = control.version();
         if version != routing_version || clients != routing_clients {
             let overrides: BTreeMap<(String, String), bool> = control
@@ -3140,6 +3164,11 @@ impl SessionHandle {
 
     pub fn status(&self) -> Option<StatusFile> {
         self.status.lock().ok().map(|s| s.clone())
+    }
+
+    /// 运行时改远端参考延迟（界面上按客户端一行一个值，切换时调用）。
+    pub fn set_aec_delay(&self, ms: f64) {
+        self.control.set_aec_delay_ms(ms);
     }
 
     pub fn status_json(&self) -> String {

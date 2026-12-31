@@ -143,7 +143,12 @@ const STRINGS: &[(&str, &str, &str)] = &[
         "LocalVQE 推理库缺失时自动回退 CPU。",
         "Falls back to CPU automatically when the LocalVQE bridge is missing.",
     ),
-    ("far_end_delay", "远端参考延迟（毫秒）：", "Far-end reference delay (ms):"),
+    ("far_end_delay", "远端参考延迟：", "Far-end reference delay:"),
+    (
+        "delay_moved_hint",
+        "远端参考延迟已改为按客户端设置：每个客户端的回声路径不同，各自一行独立的值（见「客户端」面板）。",
+        "Far-end reference delay is now per client: each client has its own echo path, so each row keeps its own value (see the Clients panel).",
+    ),
     (
         "measure_moved_hint",
         "回声测试按钮已放到「客户端」面板：每个客户端可单独选择外放设备并测量。",

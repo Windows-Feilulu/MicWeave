@@ -500,34 +500,50 @@ pub fn spawn_network_bridge(
                                 }
                                 _ => {}
                             }
+                            let mut registered: Option<ClientId> = None;
                             let id = thread_registry.lock().ok().and_then(|mut g| {
-                                g.values_mut()
-                                    .find(|c| c.addr == from)
-                                    .map(|c| {
-                                        c.last_rx = Instant::now();
-                                        if pkt.header.frame_type == FrameType::Opus {
-                                            c.last_audio = Some(Instant::now());
-                                            // 记录对端音频序号是否连续：序号跳变会让接收端抖动缓冲
-                                            // 以为中间丢了包，从而整段走 PLC（补偿）。
-                                            let seq = pkt.header.seq;
-                                            if let Some(prev) = c.last_seq {
-                                                let step = seq.wrapping_sub(prev) as i32;
-                                                if step == 0 {
-                                                    c.seq_duplicates += 1;
-                                                } else if step < 0 {
-                                                    c.seq_backwards += 1;
-                                                } else if step > 1 {
-                                                    c.seq_jumps += 1;
-                                                    c.seq_jump_frames += (step - 1) as u64;
-                                                }
+                                // 未知地址的上行包：Hello 是单个 UDP 包，丢一次（或服务端还没
+                                // bind 完就收到）就再也不会重发，客户端那边照样显示「已连接」，
+                                // 服务端却没有任何记录——界面看不到客户端、音频也被静默丢弃，
+                                // 必须重启服务端才好。这里补登记，保证「收到包 = 界面上可见」。
+                                if !g.values().any(|c| c.addr == from) {
+                                    if role != TransportRole::Listen {
+                                        return None;
+                                    }
+                                    let id = next_id;
+                                    next_id = next_id.wrapping_add(1).max(1);
+                                    g.insert(id, ClientRecord::new(id, from, None));
+                                    registered = Some(id);
+                                    tracing::info!(%from, client = id, "registered client from inbound packet");
+                                }
+                                g.values_mut().find(|c| c.addr == from).map(|c| {
+                                    c.last_rx = Instant::now();
+                                    if pkt.header.frame_type == FrameType::Opus {
+                                        c.last_audio = Some(Instant::now());
+                                        // 记录对端音频序号是否连续：序号跳变会让接收端抖动缓冲
+                                        // 以为中间丢了包，从而整段走 PLC（补偿）。
+                                        let seq = pkt.header.seq;
+                                        if let Some(prev) = c.last_seq {
+                                            let step = seq.wrapping_sub(prev) as i32;
+                                            if step == 0 {
+                                                c.seq_duplicates += 1;
+                                            } else if step < 0 {
+                                                c.seq_backwards += 1;
+                                            } else if step > 1 {
+                                                c.seq_jumps += 1;
+                                                c.seq_jump_frames += (step - 1) as u64;
                                             }
-                                            c.last_seq = Some(seq);
-                                            c.rx_frames += 1;
                                         }
-                                        c.rx_bytes += pkt.payload.len() as u64;
-                                        c.id
-                                    })
+                                        c.last_seq = Some(seq);
+                                        c.rx_frames += 1;
+                                    }
+                                    c.rx_bytes += pkt.payload.len() as u64;
+                                    c.id
+                                })
                             });
+                            if let Some(id) = registered {
+                                reset_receive_path(&in_tx, id);
+                            }
                             let Some(id) = id else { continue };
                             thread_counters
                                 .rx_bytes
