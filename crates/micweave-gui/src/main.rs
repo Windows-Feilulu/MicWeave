@@ -388,7 +388,13 @@ impl App {
             ));
         }
         let transport = TransportConfig {
-            bind: listen_bind(),
+            // 客户端用临时端口：服务端固定监听 47777，同一台机器双开时若客户端也去绑
+            // 47777 会直接“端口被占用”（对端地址是通过 peer 指定的，不依赖本端端口）。
+            bind: if self.client_mode {
+                "0.0.0.0:0".into()
+            } else {
+                listen_bind()
+            },
             peer: if self.client_mode { Some(peer) } else { None },
             role: if self.client_mode {
                 TransportRole::Connect
@@ -766,13 +772,21 @@ impl App {
             }
         });
         ui.add(egui::Label::new(egui::RichText::new(self.s("role_hint")).small()).wrap());
-        // 服务端明确显示监听端口，方便对端填写。
-        ui.label(format!(
-            "{}{}（{}）",
-            self.s("listen_port"),
-            listen_port(),
-            listen_bind()
-        ));
+        // 服务端明确显示监听端口；客户端用临时端口（避免与服务端抢端口）。
+        if self.client_mode {
+            ui.label(format!(
+                "{}{}",
+                self.s("listen_port_local"),
+                self.s("listen_port")
+            ));
+        } else {
+            ui.label(format!(
+                "{}{}（{}）",
+                self.s("listen_port"),
+                listen_port(),
+                listen_bind()
+            ));
+        }
         let synthetic_label = self.s("synthetic");
         ui.checkbox(&mut self.synthetic, synthetic_label);
 
@@ -871,7 +885,13 @@ impl App {
                     self.s("role"),
                     net.role
                 ));
-                ui.label(format!("{}{}", self.s("peer_addr"), net.peer_addr));
+                // 服务端在对端离开后地址会变成 “waiting”，此时不该再显示一个已经死掉的地址。
+                let peer = if net.peer_addr == "waiting" {
+                    self.s("waiting_peer")
+                } else {
+                    net.peer_addr.clone()
+                };
+                ui.label(format!("{}{}", self.s("peer_addr"), peer));
                 ui.label(format!(
                     "{}{}    {}{}    {}{}",
                     self.s("rx_frames"),
@@ -883,6 +903,29 @@ impl App {
                     },
                     self.s("dropped"),
                     net.dropped_outbound
+                ));
+                // 实时网速：状态每秒刷新一次，这里就是最近一秒的实测吞吐。
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{}↑ {:.1} kbit/s   ↓ {:.1} kbit/s",
+                        self.s("throughput"),
+                        net.tx_kbps,
+                        net.rx_kbps
+                    ));
+                    ui.add(
+                        egui::ProgressBar::new((net.tx_kbps / 128.0).clamp(0.0, 1.0) as f32)
+                            .desired_width(60.0),
+                    );
+                    ui.add(
+                        egui::ProgressBar::new((net.rx_kbps / 128.0).clamp(0.0, 1.0) as f32)
+                            .desired_width(60.0),
+                    );
+                });
+                ui.label(format!(
+                    "{} ↑ {:.1} KB / ↓ {:.1} KB",
+                    self.s("total_bytes"),
+                    net.tx_bytes as f64 / 1024.0,
+                    net.rx_bytes as f64 / 1024.0
                 ));
             }
             None => {

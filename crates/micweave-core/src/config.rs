@@ -188,7 +188,9 @@ impl Default for TransportConfig {
             peer: None,
             role: TransportRole::Auto,
             stream_id: 1,
-            bitrate_bps: 32_000,
+            // 32 kbit/s 的 VoIP 模式在语音上已经能听清，但留一点余量（48k）后
+            // 摩擦音/爆破音不再发闷，链路带宽代价可以忽略（约 6 KB/s）。
+            bitrate_bps: 48_000,
             fec: true,
             jitter_target_ms: 40,
             keepalive_ms: 1_000,

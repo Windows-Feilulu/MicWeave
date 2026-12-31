@@ -15,9 +15,18 @@ pub struct CpalSink {
     format: AudioFormat,
     _stream: cpal::Stream,
     producer: RingProducer<f32>,
+    /// 一段预分配的静音，用于把输出缓冲垫到 [`CUSHION_MS`] 深度。
+    silence: Vec<f32>,
     underruns: Arc<AtomicU64>,
     errors: Arc<AtomicU64>,
 }
+
+/// 输出缓冲的最小深度（毫秒）。
+///
+/// 会话按 2 ms 的节拍把 20 ms 帧写进环形缓冲，而声卡回调按自己的周期取数据：两者相位
+/// 一旦错开，回调就会读到空洞（听感是断续、发闷）。留一段很浅的垫底静音吸收这种抖动，
+/// 代价只有约 20 ms 的延迟；深度低于垫底值时补静音，高于时不动，因此不会累积延迟。
+const CUSHION_MS: usize = 20;
 
 // SAFETY: see the note on `CpalSource`: the stream handle is owned exclusively and may be
 // moved to the audio pipeline thread on all supported backends.
@@ -58,15 +67,33 @@ impl CpalSink {
         stream
             .play()
             .map_err(|e| Error::Device(format!("start output stream: {e}")))?;
+        let cushion = format.sample_rate as usize * format.channels as usize * CUSHION_MS / 1000;
         Ok(Self {
             name,
             device_name,
             format,
             _stream: stream,
             producer,
+            silence: vec![0.0; cushion.max(1)],
             underruns,
             errors,
         })
+    }
+
+    /// 缓冲里已有的样本数（回调还没取走的部分）。
+    fn queued_samples(&self) -> usize {
+        self.producer
+            .capacity()
+            .saturating_sub(self.producer.available())
+    }
+
+    /// 把输出缓冲垫到 [`CUSHION_MS`] 深度；已经更深时保持不动，不额外增加延迟。
+    fn top_up_cushion(&mut self) {
+        let depth = self.queued_samples();
+        let cushion = self.silence.len();
+        if depth < cushion {
+            let _ = self.producer.push_slice(&self.silence[..cushion - depth]);
+        }
     }
 
     /// Resolved name of the underlying hardware device (for hot-plug tracking).
@@ -97,6 +124,7 @@ impl AudioSink for CpalSink {
     }
 
     fn write(&mut self, input: &[f32]) -> Result<usize> {
+        self.top_up_cushion();
         let written = self.producer.push_slice(input);
         if written < input.len() {
             tracing::debug!(dropped = input.len() - written, "output ring buffer full");

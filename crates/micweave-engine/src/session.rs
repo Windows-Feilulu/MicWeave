@@ -48,7 +48,7 @@ pub struct NetworkStatus {
     pub peer_addr: String,
     /// Role this endpoint played: listen (server) or connect (client).
     pub role: String,
-    /// True once the handshake finished, i.e. calibration may be triggered manually.
+    /// True while a peer is paired, i.e. calibration may be triggered manually.
     pub connected: bool,
     pub dropped_outbound: u64,
     /// Audio frames received from the peer since the session started.
@@ -57,6 +57,12 @@ pub struct NetworkStatus {
     pub last_packet_ms: Option<f64>,
     /// True while the peer is actively sending audio, i.e. the peer is capturing.
     pub peer_active: bool,
+    /// Audio payload bytes sent / received since the session started.
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    /// Instantaneous throughput in kbit/s, resampled every status write.
+    pub tx_kbps: f64,
+    pub rx_kbps: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,9 +214,15 @@ impl NetSender {
         bitrate: u32,
         fec: bool,
     ) -> Result<Self> {
+        let mut encoder = OpusEncoder::new(format, frame_ms, bitrate, fec)?;
+        if fec {
+            // Opus 只有在知道预期丢包率时才会真正分配 in-band FEC 的冗余比特；
+            // 不设置的话 `fec = true` 只是白打开一个不生效的开关。
+            encoder.set_packet_loss_percent(10)?;
+        }
         Ok(Self {
             tx,
-            encoder: OpusEncoder::new(format, frame_ms, bitrate, fec)?,
+            encoder,
             seq: 0,
             timestamp: 0,
             payload: vec![0u8; 1500],
@@ -273,6 +285,14 @@ impl NetReceiver {
     fn drain(&mut self, out: &mut Vec<f32>) {
         let now_ms = self.clock_start.elapsed().as_secs_f64() * 1000.0;
         while let Ok(pkt) = self.inbound.try_recv() {
+            // 网桥在对端重新握手或离开时推一个 Hello 标记：新流的序号从头开始，
+            // 必须复位抖动缓冲，否则新报文都会被判成“过期”而永远放不出来。
+            if pkt.frame_type == FrameType::Hello {
+                self.pipeline.reset();
+                self.last_packet_ms = 0.0;
+                self.rx_frames = 0;
+                continue;
+            }
             if pkt.frame_type == FrameType::Opus {
                 self.pipeline
                     .push(pkt.seq, pkt.timestamp, pkt.frame_type, pkt.payload, now_ms);
@@ -974,6 +994,95 @@ fn open_reference(
     }
 }
 
+/// Report returned when a session is cancelled before the pipeline started (e.g. the user
+/// pressed "断开连接" while a listener was still waiting for its first client).
+fn empty_report(cfg: &Config) -> SessionReport {
+    SessionReport {
+        name: cfg.session.name.clone(),
+        duration_secs: 0.0,
+        routes: Vec::new(),
+        tick_latency: LatencyStats {
+            count: 0,
+            min_ms: 0.0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+            max_ms: 0.0,
+            mean_ms: 0.0,
+        },
+        network: None,
+        aec: AecStatus {
+            enabled: cfg.aec.enabled,
+            bypassed: cfg.aec.bypass,
+            backend: "not started".into(),
+            algorithmic_latency_ms: 0.0,
+            delay_ms: cfg.aec.delay_ms,
+            erle_db: None,
+        },
+    }
+}
+
+/// Samples the bridge byte counters once per status write and turns the delta into kbit/s.
+#[derive(Default)]
+struct RateSampler {
+    last_at: Option<Instant>,
+    last_tx: u64,
+    last_rx: u64,
+    tx_kbps: f64,
+    rx_kbps: f64,
+}
+
+impl RateSampler {
+    fn sample(&mut self, bridge: Option<&NetworkBridge>) -> (f64, f64) {
+        let now = Instant::now();
+        let (tx, rx) = bridge
+            .map(|b| (b.counters.tx_bytes(), b.counters.rx_bytes()))
+            .unwrap_or((0, 0));
+        if let Some(last_at) = self.last_at {
+            let secs = now.duration_since(last_at).as_secs_f64();
+            if secs > 0.05 {
+                self.tx_kbps = tx.saturating_sub(self.last_tx) as f64 * 8.0 / 1000.0 / secs;
+                self.rx_kbps = rx.saturating_sub(self.last_rx) as f64 * 8.0 / 1000.0 / secs;
+            }
+        }
+        self.last_at = Some(now);
+        self.last_tx = tx;
+        self.last_rx = rx;
+        (self.tx_kbps, self.rx_kbps)
+    }
+}
+
+/// Sleep for `dur` with the system timer resolution raised, so the 2 ms pipeline tick really
+/// runs every ~2 ms.
+///
+/// On Windows `thread::sleep` otherwise rounds up to the default timer granularity (~15.6 ms),
+/// which batches audio frames into bursts: capture leaves in clumps and playback starves between
+/// them, which is audible as stutter and dropouts.
+fn sleep_precise(dur: Duration) {
+    #[cfg(target_os = "windows")]
+    raise_timer_resolution();
+    std::thread::sleep(dur);
+}
+
+#[cfg(target_os = "windows")]
+fn raise_timer_resolution() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: `timeBeginPeriod` only lowers the per-process timer granularity; the setting
+        // is reverted by the OS when the process exits.
+        unsafe {
+            timeBeginPeriod(1);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+}
+
 /// Run a session until `stop` is signalled or `duration` elapses.
 pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     let cfg = &opts.config;
@@ -1003,19 +1112,32 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         matches!(r.source, EndpointConfig::Network) || matches!(r.sink, EndpointConfig::Network)
     });
     let mut bridge: Option<NetworkBridge> = if needs_network {
-        Some(spawn_network_bridge(&cfg.transport)?)
+        match spawn_network_bridge(&cfg.transport, opts.stop.clone()) {
+            Ok(bridge) => Some(bridge),
+            Err(e) => {
+                // 用户在握手完成前就点了「断开连接」：这是正常收尾，不是故障。
+                if opts.stop.load(Ordering::Relaxed) {
+                    return Ok(empty_report(cfg));
+                }
+                return Err(e);
+            }
+        }
     } else {
         None
     };
     let network_status = bridge.as_ref().map(|b| NetworkStatus {
         local_addr: b.local_addr.to_string(),
-        peer_addr: b.peer_addr.to_string(),
+        peer_addr: b.peer_display(),
         role: b.role.to_string(),
-        connected: true,
+        connected: b.peer_connected(),
         dropped_outbound: b.dropped_outbound.load(Ordering::Relaxed),
         rx_frames: 0,
         last_packet_ms: None,
         peer_active: false,
+        tx_bytes: 0,
+        rx_bytes: 0,
+        tx_kbps: 0.0,
+        rx_kbps: 0.0,
     });
 
     let mut runners: Vec<RouteRunner> = Vec::new();
@@ -1189,24 +1311,39 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     };
 
     // Peer liveness comes from the network-in route, so it has to be sampled per status write
-    // instead of once at startup.
+    // instead of once at startup. The peer address and throughput come from the bridge, which
+    // is what lets a listener report "waiting" after its client left and re-paired.
     let net_snapshot = |base: &Option<NetworkStatus>,
                         runners: &[RouteRunner],
-                        connected: bool|
+                        bridge: Option<&NetworkBridge>,
+                        rates: (f64, f64)|
      -> Option<NetworkStatus> {
         base.as_ref().map(|n| {
             let rx = runners.iter().find_map(|r| r.net_rx.as_ref());
+            let (tx_bytes, rx_bytes) = bridge
+                .map(|b| (b.counters.tx_bytes(), b.counters.rx_bytes()))
+                .unwrap_or((0, 0));
             NetworkStatus {
-                connected,
+                connected: bridge.map(|b| b.peer_connected()).unwrap_or(false),
+                peer_addr: bridge
+                    .map(|b| b.peer_display())
+                    .unwrap_or_else(|| n.peer_addr.clone()),
                 rx_frames: rx.map(|r| r.rx_frames).unwrap_or(0),
                 last_packet_ms: rx.filter(|r| r.rx_frames > 0).map(|r| r.last_packet_ms),
                 peer_active: rx
                     .map(|r| r.rx_frames > 0 && r.last_packet_ms < 1000.0)
                     .unwrap_or(false),
+                tx_bytes,
+                rx_bytes,
+                tx_kbps: rates.0,
+                rx_kbps: rates.1,
                 ..n.clone()
             }
         })
     };
+
+    // Throughput is a delta over the status interval: instantaneous kbit/s per direction.
+    let mut rate_sampler = RateSampler::default();
 
     let tick_period = Duration::from_millis(2);
     loop {
@@ -1223,33 +1360,27 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         }
         if last_status_write.elapsed() >= Duration::from_secs(1) {
             last_status_write = Instant::now();
-            let net = net_snapshot(&network_status, &runners, true);
+            let rates = rate_sampler.sample(bridge.as_ref());
+            let net = net_snapshot(&network_status, &runners, bridge.as_ref(), rates);
             let status = make_status(true, &runners, &tracker.stats(), elapsed, &net);
             publish_status(&status_path, opts.status_sink.as_ref(), &status);
         }
         let spent = tick_started.elapsed();
         if spent < tick_period {
-            std::thread::sleep(tick_period - spent);
+            sleep_precise(tick_period - spent);
         }
     }
 
     let elapsed = session_start.elapsed();
     let routes: Vec<RouteReport> = runners.iter().map(|r| r.report()).collect();
     let tick_latency = tracker.stats();
-    let net_final = bridge.as_ref().map(|b| NetworkStatus {
-        local_addr: b.local_addr.to_string(),
-        peer_addr: b.peer_addr.to_string(),
-        role: b.role.to_string(),
-        connected: false,
-        dropped_outbound: b.dropped_outbound.load(Ordering::Relaxed),
-        rx_frames: runners
-            .iter()
-            .find_map(|r| r.net_rx.as_ref())
-            .map(|r| r.rx_frames)
-            .unwrap_or(0),
-        last_packet_ms: None,
-        peer_active: false,
-    });
+    let final_rates = rate_sampler.sample(bridge.as_ref());
+    let mut net_final = net_snapshot(&network_status, &runners, bridge.as_ref(), final_rates);
+    if let Some(net) = &mut net_final {
+        net.connected = false;
+        net.peer_active = false;
+        net.last_packet_ms = None;
+    }
     let final_status = StatusFile {
         pid: std::process::id(),
         name: cfg.session.name.clone(),

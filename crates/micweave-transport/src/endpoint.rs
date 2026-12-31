@@ -30,6 +30,32 @@ impl UdpEndpoint {
         Self::from_socket(socket)
     }
 
+    /// Bind with retries while the address is still in use.
+    ///
+    /// A previous session's socket may not be released the instant the session stops
+    /// (the OS closes it asynchronously), so restarting a listener in the same process can
+    /// hit `WSAEADDRINUSE` even though the port is about to become free. Retrying briefly
+    /// turns that race into a normal startup delay instead of a user-visible failure.
+    pub async fn bind_with_retry(addr: &str, attempts: u32, backoff: Duration) -> Result<Self> {
+        let attempts = attempts.max(1);
+        let mut last_error = String::new();
+        for attempt in 0..attempts {
+            match UdpSocket::bind(addr).await {
+                Ok(socket) => return Self::from_socket(socket),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    last_error = e.to_string();
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+                Err(e) => return Err(Error::Transport(format!("bind {addr}: {e}"))),
+            }
+        }
+        Err(Error::Transport(format!(
+            "bind {addr}: address still in use after {attempts} attempts ({last_error})"
+        )))
+    }
+
     fn from_socket(socket: UdpSocket) -> Result<Self> {
         let local_addr = socket
             .local_addr()
@@ -159,20 +185,39 @@ impl UdpEndpoint {
             if packet.header.frame_type != FrameType::Hello {
                 continue;
             }
-            match verify_hello(key, &packet.payload) {
-                Ok(nonce) => {
-                    let ack = Packet::new(0, 0, 0, FrameType::HelloAck, ack_payload(key, &nonce))?;
-                    self.send_packet(from, &ack).await?;
-                    return Ok(from);
+            if self.handle_hello(from, &packet.payload, key).await {
+                return Ok(from);
+            }
+        }
+    }
+
+    /// Handle one `Hello` received from `from`; replies `HelloAck` when the proof is valid.
+    ///
+    /// Returns `true` when the peer is authenticated. The listener calls this for *every*
+    /// hello, not just the first one: a peer that restarts (or reconnects from a new source
+    /// port) has to be able to pair again, otherwise the survivor side stays stuck on a dead
+    /// address and the other end just times out.
+    pub async fn handle_hello(&self, from: SocketAddr, payload: &[u8], key: Option<&[u8]>) -> bool {
+        match verify_hello(key, payload) {
+            Ok(nonce) => {
+                match Packet::new(0, 0, 0, FrameType::HelloAck, ack_payload(key, &nonce)) {
+                    Ok(ack) => match self.send_packet(from, &ack).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!(%from, error = %e, "failed to send hello ack");
+                            false
+                        }
+                    },
+                    Err(_) => false,
                 }
-                Err(_) => {
-                    tracing::warn!(%from, "rejected unauthorized hello");
-                    if let Ok(ctrl) =
-                        Packet::new(0, 0, 0, FrameType::Control, b"auth-failed".to_vec())
-                    {
-                        let _ = self.send_packet(from, &ctrl).await;
-                    }
+            }
+            Err(_) => {
+                tracing::warn!(%from, "rejected unauthorized hello");
+                if let Ok(ctrl) = Packet::new(0, 0, 0, FrameType::Control, b"auth-failed".to_vec())
+                {
+                    let _ = self.send_packet(from, &ctrl).await;
                 }
+                false
             }
         }
     }

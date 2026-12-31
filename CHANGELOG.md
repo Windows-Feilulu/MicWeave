@@ -6,6 +6,55 @@
 
 首个可用版本：Rust workspace + CLI + 实时音频管线 + 传输层 + AEC 框架 + 平台虚拟声卡适配。
 
+### 本轮（2026-12-31）：重连、端口复用、音质与实时网速
+
+**修复**
+
+- **手机作客户端「断开连接」后无法重连**：根因在服务端——旧实现只握手一次，对端 `Bye`
+  后整个会话结束，客户端重连时既没人监听、又会被判为「地址不是当前对端」而丢弃。
+  现在监听端**任何时刻都接受新的 `Hello`**：验证通过即回 `HelloAck` 并把对端地址切换过去，
+  同时复位该接收路径的抖动缓冲（新流 `seq` 从 0 开始）；对端 `Bye` 或 keepalive 超时
+  （`3 × keepalive_ms`，最少 3 s）后回到等待状态（状态里 `peer_addr = "waiting"`、
+  `connected = false`），会话本身不退出。覆盖测试：
+  `session_e2e::listener_repairs_with_a_second_client_after_the_first_left`。
+- **服务端反复监听/断开后报 47777 端口被占用**：网络线程里的 UDP socket 之前只在
+  `Drop` 里异步关闭，下一次 `bind` 可能抢在释放之前。现在 `NetworkBridge::drop`
+  先发停止信号再 `join` 网络线程（socket 在线程内关闭），保证 `shutdown()` 返回时端口已释放；
+  另外 `UdpEndpoint::bind_with_retry` 对 `AddrInUse` 做 25 × 100 ms 退避重试。
+  覆盖测试：`session_e2e::listener_rebinds_the_same_port_immediately`。
+- **客户端不再抢占服务端端口**：桌面 GUI 在「客户端」角色下绑定 `0.0.0.0:0`（与 Android 一致），
+  同一台机器双开时不会再因两端都绑 47777 而失败。
+- **握手被看门狗打断导致偶发 `AuthenticationFailed`**：客户端握手若在 select 里每 100 ms
+  重建一次 future，会生成新 nonce，上一个 nonce 的 `HelloAck` 到达后校验必然失败。
+  改为整个握手阶段只创建一次 future。
+- **停止「还在等首个客户端」的监听会话会卡住**：会话停止标志现在会被网络线程的握手阶段看到，
+  `SessionHandle::shutdown()` 立即返回；此时按「正常收尾」返回空报告（`empty_report`），
+  而不是等到 10 s 超时抛错。
+
+**音质（需求 3）**
+
+- 默认码率 `transport.bitrate_bps` 32 kbit/s → **48 kbit/s**（单声道 VoIP 模式，约 6 KB/s）。
+- `fec = true` 时给编码器设置预期丢包率 10%，否则 in-band FEC 不会真正分配冗余比特。
+- **播放侧垫底缓冲**：`CpalSink` 保持约 20 ms 的静音垫底（深度不足时补静音，更深时不动），
+  吸收「2 ms 节拍写帧」与「声卡回调周期」之间的相位抖动，消除周期性欠载造成的断续。
+- **Windows 定时器精度**：会话启动时调用 `timeBeginPeriod(1)`，让 2 ms 管线节拍真正
+  2 ms 一次（默认 `thread::sleep` 会被四舍五入到 ~15.6 ms，音频成块进出，听感发闷、断续）。
+
+**实时网速（需求 4）**
+
+- `NetworkStatus` 新增 `tx_bytes` / `rx_bytes` / `tx_kbps` / `rx_kbps`：网桥统计实际收发的
+  音频负载字节，状态写入时按 1 s 增量换算成瞬时 kbit/s。
+- 桌面 GUI 状态面板显示 `↑ / ↓ kbit/s`（带进度条）与累计流量；Android 状态区显示
+  `网速: ↑ x kbit/s · ↓ y kbit/s`。
+- 服务端没有对端时状态里的对端地址显示为 `waiting`，界面显示「等待对端」而不是一个已死地址。
+
+**设计（需求 5–11，待确认后实现）**
+
+- 新增 [docs/multi-client-routing.md](docs/multi-client-routing.md)：多源 × 多目的地模型
+  （`Source` / `Sink` / `Forward` / `Client`、配置 schema v2、协议 `stream_id = ClientId`、
+  按客户的 AEC 参考与回声测试、分阶段实施计划、待确认问题）。
+
+
 ### 新增
 
 - **workspace 结构**：`micweave-core` / `micweave-audio` / `micweave-transport` /

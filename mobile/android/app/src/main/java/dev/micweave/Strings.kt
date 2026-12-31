@@ -50,6 +50,7 @@ object Strings {
         Triple("st_listen", "监听", "listen"),
         Triple("st_peer", "对端", "peer"),
         Triple("st_rx", "接收", "received"),
+        Triple("st_speed", "网速", "speed"),
         Triple("st_frames", "帧", "frames"),
         Triple("st_capture", "采集", "capture"),
         Triple("st_playback", "播放", "playback"),

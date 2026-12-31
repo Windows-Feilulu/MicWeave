@@ -518,10 +518,22 @@ class MainActivity : AppCompatActivity() {
         } else {
             val role = network.optString("role")
             val roleText = if (role == "listen") t("role_server") else t("role_client")
+            val peer = if (network.optString("peer_addr") == "waiting") {
+                t("state_listening").format(LISTEN_PORT)
+            } else {
+                network.optString("peer_addr")
+            }
             lines += "${t("st_network")}: ${t("st_routerole")} $roleText · " +
                 "${t("st_listen")} ${network.optString("local_addr")} · " +
-                "${t("st_peer")} ${network.optString("peer_addr")} · " +
+                "${t("st_peer")} $peer · " +
                 "${t("st_rx")} ${network.optLong("rx_frames")} ${t("st_frames")}"
+            // 实时网速：状态约每 0.5 s 轮询一次，数值由引擎每秒重采样一次。
+            lines += String.format(
+                "%s: ↑ %.1f kbit/s · ↓ %.1f kbit/s",
+                t("st_speed"),
+                network.optDouble("tx_kbps", 0.0),
+                network.optDouble("rx_kbps", 0.0),
+            )
         }
 
         val routes = status.optJSONArray("routes")
