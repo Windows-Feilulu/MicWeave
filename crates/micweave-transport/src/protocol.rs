@@ -48,6 +48,8 @@ pub enum FrameType {
     Bye = 5,
     /// Control/error message (UTF-8 text payload).
     Control = 6,
+    /// 通讯数据测试（链路探测）包：发送端按节奏发，接收端记录到达时间做丢包/抖动/时钟分析。
+    Test = 7,
 }
 
 impl FrameType {
@@ -60,6 +62,7 @@ impl FrameType {
             4 => Ok(FrameType::HelloAck),
             5 => Ok(FrameType::Bye),
             6 => Ok(FrameType::Control),
+            7 => Ok(FrameType::Test),
             other => Err(Error::Transport(format!("unknown frame type {other}"))),
         }
     }
@@ -325,12 +328,12 @@ mod tests {
 
     #[test]
     fn all_frame_types_roundtrip() {
-        for v in 0..=6u8 {
+        for v in 0..=7u8 {
             let t = FrameType::from_u8(v).unwrap();
             let pkt = Packet::new(1, 0, 0, t, vec![1, 2, 3]).unwrap();
             let dec = Packet::decode(&pkt.encode().unwrap()).unwrap();
             assert_eq!(dec.header.frame_type, t);
         }
-        assert!(FrameType::from_u8(7).is_err());
+        assert!(FrameType::from_u8(8).is_err());
     }
 }

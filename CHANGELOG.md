@@ -6,6 +6,42 @@
 
 首个可用版本：Rust workspace + CLI + 实时音频管线 + 传输层 + AEC 框架 + 平台虚拟声卡适配。
 
+### 本轮（2026-12-31）：通讯数据测试、按客户端回声测试、设备列表去重
+
+**回声测试（GUI）**
+
+- 「测量回声延迟」从 AEC 分组移到「客户端」面板：**每个客户端一个按钮**，旁边是该次测试
+  使用的输出设备下拉；结果按客户端分别显示（`echo_results`），测量值仍写入 `aec.delay_ms`。
+  每个客户端的回声路径不同，因此不再用「全局一个按钮 + 一个客户端选择」。
+
+**通讯数据测试（Android → PC）**
+
+- 协议新增 `FrameType::Test`（值 7）与探测包格式（`MWLT` 魔数、版本、序号、发送端 unix 微秒、
+  整包长度、可选发送端自述、可复现填充）；旧实现把未知帧类型整包丢弃，因此音频通话不受影响。
+- 引擎新增 `linktest` 模块：`LinkTestSender` 按节奏发包，`LinkTestRecorder` 逐包写 JSONL
+  （序号、字节、发送/接收时间、单向延迟、重复/乱序标记），停止 2 s 后自动写 `summary`
+  （丢包、重复、乱序、抖动、时钟偏差 ppm、延迟最小/均值/最大）。文件落在程序运行目录，
+  `MICWEAVE_LINKTEST_DIR` 可覆盖；会话结束时补写汇总行，文件总是完整的。
+- Android 新增「通讯数据测试」按钮（200 包/秒 × 1000 包 × 1200 字节），探测包里带
+  机型/系统版本/应用版本；PC 端自动创建文件并显示路径、包数与汇总。
+- 新增 FFI `micweave_session_start_link_test`、JNI `startLinkTest`、
+  `SessionHandle::start_link_test/link_test_status`、`StatusFile.link_test`。
+- GUI 状态面板新增「通讯数据测试」分组：可自己发包，也显示收到的测试文件与汇总。
+
+**设备列表去重**
+
+- 「去向」不再把同一台设备列两遍（输出设备 + 虚拟麦克风）：设备**只枚举一次**，
+  虚拟声卡带「虚拟声卡」标记——写入它，其他应用就能从对应录音设备读到声音。
+  删掉「写入虚拟麦克风」勾选框（它与设备选择重复），`DestChoice::VirtualMic` 一并移除。
+- 引擎仍接受 `sink:virtual_mic|<device>` 目的地（CLI/旧配置兼容），GUI 只用 `sink:speaker|`。
+
+**验证**
+
+- 新增 `linktest` 单元测试（探测包编解码、非探测包忽略、丢包/重复/乱序统计、发送节奏）
+  与 e2e `link_test_writes_a_per_packet_file_on_the_peer`（两个进程实测落盘）。
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace --all-targets`（198 用例）全绿。
+
 ### 本轮（2026-12-31）：多客户端「多源 × 多目的地」重构
 
 对应需求 5–11，按 `docs/multi-client-routing.md` 的 P0–P5 分阶段落地。

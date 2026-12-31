@@ -68,31 +68,47 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("dest_forward_to", "转发给", "forward to"),
     ("dest_none", "不转发", "not forwarded"),
     ("dest_device", "输出设备", "output device"),
-    ("dest_virtual_mic", "虚拟麦克风", "virtual mic"),
+    ("virtual_tag", "虚拟声卡", "virtual audio"),
     (
         "client_dest_hint",
         "每个客户端可单独选择声音去哪：本机某个输出设备、写入虚拟麦克风，或转发给另一个客户端。",
         "Each client picks its own destination: an output device, a virtual microphone, or another client.",
     ),
-    ("all_clients", "所有客户端", "all clients"),
-    ("echo_client", "回声测试客户端：", "Echo test client:"),
     ("input_device", "采集设备（麦克风）", "Capture device (microphone)"),
-    ("output_device", "输出设备（扬声器 / 虚拟麦克风）", "Output device (speakers / virtual mic)"),
+    ("output_device", "输出设备（扬声器 / 虚拟声卡）", "Output device (speakers / virtual audio)"),
     ("no_input_device", "<无输入设备>", "<no input device>"),
     ("no_output_device", "<无输出设备>", "<no output device>"),
     ("refresh_devices", "刷新设备", "Refresh devices"),
     ("output_endpoint", "本机输出：", "Local output:"),
     (
-        "write_virtual_mic",
-        "写入虚拟麦克风（把收到的声音当作麦克风给其他应用）",
-        "Write to a virtual microphone (expose received audio as a microphone)",
+        "virtual_mic_unavailable",
+        "未检测到虚拟声卡：若要把声音当作麦克风给其他应用，请先安装虚拟声卡（如 VB-CABLE），再在上面的设备列表里选它：",
+        "No virtual audio device detected. To expose audio as a microphone, install one (e.g. VB-CABLE) and pick it in the device list above:",
     ),
     (
-        "virtual_mic_unavailable",
-        "当前平台/环境不能写入虚拟麦克风（已改用扬声器输出）：",
-        "A virtual microphone is not available here (falling back to speakers):",
+        "virtual_device_hint",
+        "列表里带「虚拟声卡」标记的设备就是麦克风：写入它，其他应用就能从对应的录音设备读到声音。",
+        "Devices tagged as virtual audio are microphones: writing to them lets other apps read the audio from the matching recording device.",
     ),
-    ("virtual_mic_enabled_hint", "收到的声音写入所选虚拟麦克风，扬声器输出关闭。", "Received audio goes to the selected virtual microphone; speakers stay silent."),
+    ("echo_test", "测试回声", "Test echo"),
+    ("echo_device", "测试输出", "Test output"),
+    ("echo_result", "回声延迟", "echo delay"),
+    ("link_test", "通讯数据测试", "Link test"),
+    (
+        "link_test_hint",
+        "发送探测包对本端 → 对端的链路做丢包/乱序/抖动/时钟偏差统计；接收端的逐包记录文件写在它的程序运行目录：",
+        "Sends probe packets to measure loss, reordering, jitter and clock skew; the receiver writes a per-packet record file into its run directory:",
+    ),
+    ("link_test_start", "发送测试数据", "Send test data"),
+    ("link_test_started", "已开始发送测试数据。", "Test data is being sent."),
+    ("link_test_sending", "发送中", "sending"),
+    ("link_test_file", "记录文件：", "record file:"),
+    ("link_test_packets", "已记录包数：", "recorded packets:"),
+    ("link_test_lost", "丢包", "lost"),
+    ("link_test_dup", "重复", "duplicates"),
+    ("link_test_reorder", "乱序", "reordered"),
+    ("link_test_jitter", "抖动", "jitter"),
+    ("link_test_skew", "时钟偏差", "clock skew"),
     ("echo_cancellation", "回声消除", "Echo cancellation"),
     ("enable_aec", "启用 AEC（远端参考信号）", "Enable AEC (far-end reference)"),
     ("backend_cpu", "CPU（NLMS / LocalVQE CPU）", "CPU (NLMS / LocalVQE CPU)"),
@@ -103,11 +119,10 @@ const STRINGS: &[(&str, &str, &str)] = &[
         "Falls back to CPU automatically when the LocalVQE bridge is missing.",
     ),
     ("far_end_delay", "远端参考延迟（毫秒）：", "Far-end reference delay (ms):"),
-    ("measure_delay", "测量回声延迟", "Measure echo delay"),
     (
-        "measure_hint",
-        "需「已连接且对端正在采集」：点击后本机通过所选输出设备外放校准音，对端麦克风录到后经网络回传，本机检测延迟（3 轮取平均）。",
-        "Requires a connected peer that is capturing: the probe is played on the selected output device, recorded by the peer microphone and sent back over the network; three rounds are averaged.",
+        "measure_moved_hint",
+        "回声测试按钮已放到「客户端」面板：每个客户端可单独选择外放设备并测量。",
+        "Echo testing moved into the Clients panel: each client has its own output device and delay.",
     ),
     (
         "measure_locked",
@@ -248,8 +263,9 @@ mod tests {
 
     #[test]
     fn lookup_switches_language() {
-        assert_eq!(t(Lang::Zh, "measure_delay"), "测量回声延迟");
-        assert_eq!(t(Lang::En, "measure_delay"), "Measure echo delay");
+        assert_eq!(t(Lang::Zh, "echo_test"), "测试回声");
+        assert_eq!(t(Lang::En, "echo_test"), "Test echo");
+        assert_eq!(t(Lang::Zh, "link_test"), "通讯数据测试");
         // 未知键回退为键名，便于发现漏翻译。
         assert_eq!(t(Lang::En, "not_a_real_key"), "not_a_real_key");
     }

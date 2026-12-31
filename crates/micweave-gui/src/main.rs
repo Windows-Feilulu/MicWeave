@@ -27,9 +27,10 @@ use micweave_core::{
     TransportConfig, TransportRole,
 };
 use micweave_engine::{
-    CalibrationOptions, CalibrationReport, ClientId, ClientStatus, ForwardEdge, NetworkStatus,
-    SessionHandle, SessionOptions, StatusFile,
+    CalibrationOptions, CalibrationReport, ClientId, ClientStatus, ForwardEdge, LinkTestOptions,
+    NetworkStatus, SessionHandle, SessionOptions, StatusFile,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
@@ -108,10 +109,9 @@ enum DestChoice {
     None,
     /// 界面里选的本机输出设备（`playback` 路由）。
     Playback,
-    /// 指定输出设备：`sink:speaker|<device>`。
+    /// 指定输出设备：`sink:speaker|<device>`。写入虚拟声卡时，其他应用就能从对应的
+    /// 录音设备读到声音——所以设备只列一次，不再区分「输出设备 / 虚拟麦克风」。
     Speaker(String),
-    /// 写入指定虚拟麦克风：`sink:virtual_mic|<device>`。
-    VirtualMic(String),
     /// 转发给另一个客户端：`remote:<id>`。
     Client(ClientId),
 }
@@ -122,10 +122,29 @@ impl DestChoice {
             DestChoice::None => None,
             DestChoice::Playback => Some(PLAYBACK_ROUTE.to_string()),
             DestChoice::Speaker(device) => Some(format!("sink:speaker|{device}")),
-            DestChoice::VirtualMic(device) => Some(format!("sink:virtual_mic|{device}")),
             DestChoice::Client(id) => Some(format!("remote:{id}")),
         }
     }
+}
+
+/// 设备名看起来是不是虚拟声卡（VB-CABLE / BlackHole / VoiceMeeter / PipeWire monitor…）。
+///
+/// 只是给界面加个「虚拟声卡」标记：写入这类设备时，其他应用能从对应的录音设备读到声音，
+/// 也就是「把声音当麦克风用」。不靠它做任何路由判断。
+fn is_virtual_device(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [
+        "cable",
+        "virtual",
+        "blackhole",
+        "voicemeeter",
+        "vb-audio",
+        "monitor",
+        "soundflower",
+        "loopback",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// 采集源类型：麦克风还是系统回放。
@@ -143,9 +162,7 @@ struct App {
     output_sel: usize,
     /// 采集源：麦克风 or 系统回放。
     source_kind: SourceKind,
-    /// 本机输出写入虚拟麦克风（而不是扬声器）。
-    write_virtual_mic: bool,
-    /// 当前平台是否能用虚拟麦克风（不可用时勾选框置灰并给出说明）。
+    /// 当前平台是否检测到虚拟声卡（只用于提示：没有该设备时写入麦克风的效果无从谈起）。
     virtual_mic_available: bool,
     virtual_mic_detail: String,
     aec_enabled: bool,
@@ -161,12 +178,14 @@ struct App {
     message: Option<String>,
     last_error: Option<String>,
     device_error: Option<String>,
-    /// 进行中的回声延迟测量（后台线程跑，逐帧轮询结果）。
-    calibration: Option<mpsc::Receiver<Result<CalibrationReport, String>>>,
+    /// 进行中的回声延迟测量：哪个客户端 + 后台线程的结果通道。
+    calibration: Option<(ClientId, mpsc::Receiver<Result<CalibrationReport, String>>)>,
     /// 最近一次校准报告的可读说明（引擎的 note + 各轮统计）。
     calibration_note: Option<String>,
-    /// 回声测试选中的客户端（`None` = 所有对端）。
-    calibration_client: Option<ClientId>,
+    /// 每个客户端测到的回声延迟（毫秒），客户端面板里显示。
+    echo_results: HashMap<ClientId, f64>,
+    /// 每个客户端做回声测试时使用的输出设备（输出设备下标）。
+    echo_device: HashMap<ClientId, usize>,
 }
 
 impl App {
@@ -177,7 +196,6 @@ impl App {
             input_sel: 0,
             output_sel: 0,
             source_kind: SourceKind::Mic,
-            write_virtual_mic: false,
             virtual_mic_available: false,
             virtual_mic_detail: String::new(),
             aec_enabled: false,
@@ -194,7 +212,8 @@ impl App {
             device_error: None,
             calibration: None,
             calibration_note: None,
-            calibration_client: None,
+            echo_results: HashMap::new(),
+            echo_device: HashMap::new(),
         };
         app.refresh_devices();
         app.refresh_platform();
@@ -242,14 +261,11 @@ impl App {
         }
     }
 
-    /// 探测虚拟麦克风可用性：不可用时把勾选框复位，并在界面上说明原因。
+    /// 探测虚拟声卡：只用于提示（设备列表里带标记的就是它），不再改变路由方式。
     fn refresh_platform(&mut self) {
         let report = micweave_platform::report();
         self.virtual_mic_available = report.virtual_mic_available;
         self.virtual_mic_detail = report.virtual_mic_detail;
-        if !self.virtual_mic_available {
-            self.write_virtual_mic = false;
-        }
     }
 
     fn selected_input(&self) -> Option<String> {
@@ -260,16 +276,10 @@ impl App {
         self.outputs.get(self.output_sel).map(|d| d.name.clone())
     }
 
-    /// 本机输出端点：一份设备列表，用勾选框决定写扬声器还是虚拟麦克风。
+    /// 本机输出端点：设备只枚举一次，写入虚拟声卡时它本身就是「麦克风」。
     fn output_endpoint(&self) -> EndpointConfig {
-        if self.write_virtual_mic && self.virtual_mic_available {
-            EndpointConfig::VirtualMic {
-                device: self.selected_output(),
-            }
-        } else {
-            EndpointConfig::Speaker {
-                device: self.selected_output(),
-            }
+        EndpointConfig::Speaker {
+            device: self.selected_output(),
         }
     }
 
@@ -480,7 +490,9 @@ impl App {
             Ok(handle) => {
                 handle.set_capture(false);
                 self.calibration_note = None;
-                self.calibration_client = None;
+                // 每个客户端的编号在重连后会变，旧的测量结果不再对应任何客户端。
+                self.echo_results.clear();
+                self.echo_device.clear();
                 self.message = Some(self.s("session_started"));
                 self.session = Some(Arc::new(handle));
             }
@@ -558,16 +570,14 @@ impl App {
         if enabled.iter().any(|e| e.to == PLAYBACK_ROUTE) {
             return DestChoice::Playback;
         }
-        if let Some(edge) = enabled
-            .iter()
-            .find(|e| e.to.starts_with("sink:virtual_mic|"))
-        {
-            return DestChoice::VirtualMic(
-                edge.to.trim_start_matches("sink:virtual_mic|").to_string(),
-            );
-        }
-        if let Some(edge) = enabled.iter().find(|e| e.to.starts_with("sink:speaker|")) {
-            return DestChoice::Speaker(edge.to.trim_start_matches("sink:speaker|").to_string());
+        // 设备只枚举一次：`sink:speaker|<device>` 与（旧配置里的）`sink:virtual_mic|<device>`
+        // 都映射成同一个「输出设备」选项，界面上不会出现两条同名设备。
+        if let Some(edge) = enabled.iter().find(|e| e.to.starts_with("sink:")) {
+            if let Some((_, device)) = edge.to.split_once('|') {
+                if !device.is_empty() {
+                    return DestChoice::Speaker(device.to_string());
+                }
+            }
         }
         if let Some(edge) = enabled.iter().find(|e| e.to.starts_with("remote:")) {
             if let Ok(id) = edge.to.trim_start_matches("remote:").parse() {
@@ -597,12 +607,11 @@ impl App {
                 format!("{} ({})", self.s("dest_local_output"), self.output_label())
             }
             DestChoice::Speaker(device) => format!("{} {}", self.s("dest_device"), device),
-            DestChoice::VirtualMic(device) => format!("{} {}", self.s("dest_virtual_mic"), device),
             DestChoice::Client(id) => format!("{} #{}", self.s("dest_forward_to"), id),
         }
     }
 
-    /// 客户端「去向」的全部候选（含设备列表与转发目标）。
+    /// 客户端「去向」的全部候选：设备**只列一次**（虚拟声卡带标记），再加「转发给其他客户端」。
     fn dest_choices(&self, clients: &[ClientStatus], owner: ClientId) -> Vec<(DestChoice, String)> {
         let mut choices = vec![
             (DestChoice::None, self.s("dest_none")),
@@ -612,15 +621,14 @@ impl App {
             ),
         ];
         for device in &self.outputs {
+            let tag = if is_virtual_device(&device.name) {
+                format!(" · {}", self.s("virtual_tag"))
+            } else {
+                String::new()
+            };
             choices.push((
                 DestChoice::Speaker(device.name.clone()),
-                format!("{} {}", self.s("dest_device"), device.name),
-            ));
-        }
-        for device in &self.outputs {
-            choices.push((
-                DestChoice::VirtualMic(device.name.clone()),
-                format!("{} {}", self.s("dest_virtual_mic"), device.name),
+                format!("{} {}{}", self.s("dest_device"), device.name, tag),
             ));
         }
         for other in clients {
@@ -635,9 +643,10 @@ impl App {
         choices
     }
 
-    /// 在后台线程走「本机外放 → 指定客户端麦克风 → 网络回传 → 本机检测」测回声延迟，
-    /// 结果写回 `aec.delay_ms`；失败时原样显示引擎的中文原因（不是 0 ms）。
-    fn start_calibration(&mut self) {
+    /// 对**指定客户端**做回声测试：本机用该客户端选定的输出设备外放，
+    /// 该客户端麦克风采到后经网络回传，本机检测延迟。每个客户端的回声路径不同，
+    /// 所以按钮放在客户端列表里、结果也按客户端分别显示。
+    fn start_calibration(&mut self, client: ClientId) {
         if self.calibration.is_some() {
             self.message = Some(self.s("calibration_busy"));
             return;
@@ -654,40 +663,51 @@ impl App {
             self.last_error = Some(self.s("measure_locked_peer"));
             return;
         }
+        // 该客户端这次测试用的输出设备（默认跟随左侧选的本机输出）。
+        let device = self
+            .echo_device
+            .get(&client)
+            .and_then(|idx| self.outputs.get(*idx))
+            .map(|d| d.name.clone())
+            .or_else(|| self.selected_output());
         self.message = None;
         self.last_error = None;
         self.calibration_note = None;
         let opts = CalibrationOptions {
             // 回采来自客户端麦克风（网络回传），本机不录音，只从输出设备外放。
             input_device: None,
-            output_device: self.selected_output(),
+            output_device: device,
             probe: Duration::from_secs(2),
             tail: Duration::from_millis(400),
             rounds: 3,
             synthetic: false,
             ..CalibrationOptions::default()
         };
-        let client = self.calibration_client;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(
                 handle
-                    .calibrate_with_peer(client, &opts)
+                    .calibrate_with_peer(Some(client), &opts)
                     .map_err(|e| e.to_string()),
             );
         });
-        self.calibration = Some(rx);
+        self.calibration = Some((client, rx));
         self.message = Some(self.s("calibrating"));
     }
 
     fn poll_calibration(&mut self) {
-        let Some(rx) = &self.calibration else { return };
+        let Some((client, rx)) = self.calibration.as_ref() else {
+            return;
+        };
+        let client = *client;
         match rx.try_recv() {
             Ok(Ok(report)) => {
+                self.echo_results.insert(client, report.delay_ms);
                 self.aec_delay_ms = report.recommended_aec_delay_ms;
                 self.calibration_note = Some(format!(
-                    "{} {:.1} ms · {} {} · {} {:.2} ms · {} {:.2}\n{}",
-                    self.s("echo_delay_result"),
+                    "{} #{} {:.1} ms · {} {} · {} {:.2} ms · {} {:.2}\n{}",
+                    self.s("echo_result"),
+                    client,
                     report.delay_ms,
                     report.rounds_taken,
                     self.s("rounds_avg"),
@@ -698,8 +718,9 @@ impl App {
                     report.note
                 ));
                 self.message = Some(format!(
-                    "{} {:.1} ms → aec.delay_ms = {:.1}",
-                    self.s("echo_delay_result"),
+                    "{} #{} {:.1} ms → aec.delay_ms = {:.1}",
+                    self.s("echo_result"),
+                    client,
                     report.delay_ms,
                     report.recommended_aec_delay_ms
                 ));
@@ -763,17 +784,9 @@ impl App {
                     ui.selectable_value(&mut self.output_sel, i, &d.name);
                 }
             });
-        let virtual_mic_label = self.s("write_virtual_mic");
-        ui.add_enabled(
-            self.virtual_mic_available,
-            egui::Checkbox::new(&mut self.write_virtual_mic, virtual_mic_label),
-        );
-        if self.virtual_mic_available {
-            ui.add(
-                egui::Label::new(egui::RichText::new(self.s("virtual_mic_enabled_hint")).small())
-                    .wrap(),
-            );
-        } else {
+        // 设备只枚举一次：写到虚拟声卡时它本身就是「麦克风」，不再单列一份虚拟麦克风设备。
+        ui.add(egui::Label::new(egui::RichText::new(self.s("virtual_device_hint")).small()).wrap());
+        if !self.virtual_mic_available {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!(
@@ -817,19 +830,16 @@ impl App {
             );
         });
         let calibrating = self.calibration.is_some();
-        let can_calibrate = !calibrating && self.connected() && self.peer_capturing();
-        if ui
-            .add_enabled(can_calibrate, egui::Button::new(self.s("measure_delay")))
-            .clicked()
-        {
-            self.start_calibration();
+        if calibrating {
+            ui.colored_label(COLOR_PENDING, self.s("calibrating"));
         }
+        // 回声测试按钮已经移到「客户端」面板里：每个客户端的回声路径不同，
+        // 各自有独立的输出设备与延迟。
+        ui.add(egui::Label::new(egui::RichText::new(self.s("measure_moved_hint")).small()).wrap());
         if !self.connected() {
             ui.colored_label(COLOR_HINT, self.s("measure_locked"));
         } else if !self.peer_capturing() {
             ui.colored_label(COLOR_HINT, self.s("measure_locked_peer"));
-        } else {
-            ui.add(egui::Label::new(egui::RichText::new(self.s("measure_hint")).small()).wrap());
         }
 
         ui.add_space(8.0);
@@ -987,42 +997,129 @@ impl App {
             if chosen != current {
                 pending.push((from, chosen));
             }
+            // 回声测试：每个客户端一个按钮 + 该次测试用的输出设备（每个客户端的回声
+            // 路径不同，延迟也各不相同，所以结果按客户端分别显示）。
+            let mut echo_start: Option<ClientId> = None;
+            let mut echo_device_change: Option<(ClientId, usize)> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(self.s("echo_device"));
+                let current_idx = self
+                    .echo_device
+                    .get(&client.id)
+                    .copied()
+                    .unwrap_or(self.output_sel);
+                let device_label = self
+                    .outputs
+                    .get(current_idx)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| self.s("no_output_device"));
+                let mut idx = current_idx;
+                egui::ComboBox::from_id_salt(format!("echo-dev-{}", client.id))
+                    .selected_text(device_label)
+                    .show_ui(ui, |ui| {
+                        for (i, device) in self.outputs.iter().enumerate() {
+                            ui.selectable_value(&mut idx, i, &device.name);
+                        }
+                    });
+                if idx != current_idx {
+                    echo_device_change = Some((client.id, idx));
+                }
+                let busy = self.calibration.is_some();
+                let can_test = !busy && self.peer_capturing();
+                if ui
+                    .add_enabled(can_test, egui::Button::new(self.s("echo_test")))
+                    .clicked()
+                {
+                    echo_start = Some(client.id);
+                }
+                if let Some(delay) = self.echo_results.get(&client.id) {
+                    ui.colored_label(
+                        COLOR_OK,
+                        format!("{} {:.1} ms", self.s("echo_result"), delay),
+                    );
+                }
+                if self.calibration.as_ref().map(|(id, _)| *id) == Some(client.id) {
+                    ui.colored_label(COLOR_PENDING, self.s("calibrating"));
+                }
+            });
             ui.add_space(4.0);
+            if let Some((id, idx)) = echo_device_change {
+                self.echo_device.insert(id, idx);
+            }
+            if let Some(id) = echo_start {
+                self.start_calibration(id);
+            }
         }
         for (from, choice) in pending {
             self.apply_destination(edges, &from, &choice);
         }
         ui.add(egui::Label::new(egui::RichText::new(self.s("client_dest_hint")).small()).wrap());
+    }
 
-        // 回声测试目标客户端
-        ui.add_space(6.0);
-        ui.separator();
-        let selected = self
-            .calibration_client
-            .and_then(|id| clients.iter().find(|c| c.id == id))
-            .map(client_label)
-            .unwrap_or_else(|| self.s("all_clients"));
-        egui::ComboBox::from_label(self.s("echo_client"))
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(self.calibration_client.is_none(), self.s("all_clients"))
-                    .clicked()
-                {
-                    self.calibration_client = None;
-                }
-                for client in clients {
-                    if ui
-                        .selectable_label(
-                            self.calibration_client == Some(client.id),
-                            client_label(client),
-                        )
-                        .clicked()
-                    {
-                        self.calibration_client = Some(client.id);
-                    }
-                }
-            });
+    /// 通讯数据测试面板：本端可以发起（发包），对端的逐包记录写在它的运行目录里。
+    fn link_test_panel(&mut self, ui: &mut egui::Ui, status: &StatusFile) {
+        ui.heading(self.s("link_test"));
+        ui.add(egui::Label::new(egui::RichText::new(self.s("link_test_hint")).small()).wrap());
+        if ui
+            .add_enabled(
+                self.connected(),
+                egui::Button::new(self.s("link_test_start")),
+            )
+            .clicked()
+        {
+            if let Some(handle) = self.session.as_ref() {
+                let role = if self.is_client_session() {
+                    "client"
+                } else {
+                    "server"
+                };
+                let label = format!(
+                    "{} {} · micweave {} · {role}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    env!("CARGO_PKG_VERSION")
+                );
+                handle.start_link_test(LinkTestOptions {
+                    packets: 1_000,
+                    packets_per_sec: 200,
+                    payload_bytes: 1_200,
+                    label,
+                    ..LinkTestOptions::default()
+                });
+                self.message = Some(self.s("link_test_started"));
+            }
+        }
+        if let Some(link) = status.link_test.as_ref() {
+            if link.sending {
+                ui.label(format!(
+                    "{} {}/{}",
+                    self.s("link_test_sending"),
+                    link.sent,
+                    link.planned
+                ));
+            }
+            if let Some(path) = &link.path {
+                ui.label(format!("{} {path}", self.s("link_test_file")));
+            }
+            if link.packets > 0 {
+                ui.label(format!("{} {}", self.s("link_test_packets"), link.packets));
+            }
+            if let Some(summary) = &link.summary {
+                ui.label(format!(
+                    "{} {} · {} {} · {} {} · {} {:.2} ms · {} {:.1} ppm",
+                    self.s("link_test_lost"),
+                    summary.lost,
+                    self.s("link_test_dup"),
+                    summary.duplicates,
+                    self.s("link_test_reorder"),
+                    summary.reordered,
+                    self.s("link_test_jitter"),
+                    summary.jitter_ms,
+                    self.s("link_test_skew"),
+                    summary.clock_skew_ppm
+                ));
+            }
+        }
     }
 
     fn status_panel(&mut self, ui: &mut egui::Ui) {
@@ -1133,6 +1230,9 @@ impl App {
                 ui.label(format!("{}{}", self.s("network"), self.s("never")));
             }
         }
+        ui.add_space(8.0);
+        ui.separator();
+        self.link_test_panel(ui, &status);
         ui.add_space(8.0);
         ui.separator();
         ui.label(format!(

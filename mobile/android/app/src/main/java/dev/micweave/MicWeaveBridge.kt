@@ -49,6 +49,19 @@ object MicWeaveBridge {
      */
     @JvmStatic external fun setForward(handle: Long, from: String, to: String, enabled: Boolean): Boolean
 
+    /**
+     * 通讯数据测试：按节奏发 [packets] 个 [payloadBytes] 字节的探测包，
+     * 电脑端会把逐包记录写到它的程序运行目录（含丢包/乱序/抖动/时钟偏差汇总）。
+     * [label] 是本机自述（型号 / 系统版本），会写进对方的文件里。
+     */
+    @JvmStatic external fun startLinkTest(
+        handle: Long,
+        label: String,
+        packets: Int,
+        packetsPerSec: Int,
+        payloadBytes: Int,
+    ): Boolean
+
     @JvmStatic external fun stopSession(handle: Long)
 
     @JvmStatic external fun destroySession(handle: Long)

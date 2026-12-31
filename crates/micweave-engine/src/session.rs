@@ -15,6 +15,10 @@
 //! 不做混音广播。
 
 use crate::io_adapter::{ResamplingSink, ResamplingSource};
+use crate::linktest::{
+    decode_probe, LinkTestOptions, LinkTestRecorder, LinkTestSender, LinkTestStatus,
+    LinkTestSummary,
+};
 use crate::network::{
     spawn_network_bridge, ClientId, ClientSnapshot, InboundPacket, NetworkBridge, OutboundAudio,
     OutboundSender,
@@ -149,6 +153,9 @@ pub struct StatusFile {
     /// 当前所有可用的转发边（含被关闭的），界面据此渲染「去向」多选。
     #[serde(default)]
     pub forwards: Vec<ForwardEdge>,
+    /// 通讯数据测试（链路探测）状态：接收端文件路径与汇总。
+    #[serde(default)]
+    pub link_test: Option<LinkTestStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +177,8 @@ pub struct SessionControl {
     version: AtomicU64,
     edges: Mutex<BTreeMap<(String, String), bool>>,
     tap_client: Mutex<Option<ClientId>>,
+    /// 待启动的通讯数据测试（被会话线程取走后清空）。
+    link_test: Mutex<Option<LinkTestOptions>>,
 }
 
 impl SessionControl {
@@ -179,6 +188,7 @@ impl SessionControl {
             version: AtomicU64::new(1),
             edges: Mutex::new(BTreeMap::new()),
             tap_client: Mutex::new(None),
+            link_test: Mutex::new(None),
         }
     }
 
@@ -228,6 +238,20 @@ impl SessionControl {
 
     fn tap_client(&self) -> Option<ClientId> {
         self.tap_client.lock().ok().and_then(|guard| *guard)
+    }
+
+    /// 安排一次通讯数据测试：会话线程下一 tick 开始按节奏发包，对端收到后写文件。
+    pub fn start_link_test(&self, opts: LinkTestOptions) {
+        if let Ok(mut guard) = self.link_test.lock() {
+            *guard = Some(opts);
+        }
+    }
+
+    fn take_link_test(&self) -> Option<LinkTestOptions> {
+        self.link_test
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 }
 
@@ -572,6 +596,98 @@ struct TickEnv<'a> {
     tap_client: Option<ClientId>,
 }
 
+/// 通讯数据测试在本端的运行时状态：收到探测包就写文件，停止 2 s 后自动收尾。
+struct LinkTestState {
+    dir: PathBuf,
+    receiver: serde_json::Value,
+    recorder: Option<LinkTestRecorder>,
+    summary: Option<LinkTestSummary>,
+}
+
+impl LinkTestState {
+    fn new(dir: PathBuf, receiver: serde_json::Value) -> Self {
+        Self {
+            dir,
+            receiver,
+            recorder: None,
+            summary: None,
+        }
+    }
+
+    /// 处理一个探测包：必要时先建文件（第一次收到才开始记录）。
+    fn handle(&mut self, pkt: &InboundPacket) {
+        let Some(probe) = decode_probe(&pkt.payload) else {
+            return;
+        };
+        if self.recorder.is_none() {
+            match LinkTestRecorder::open(&self.dir, self.receiver.clone(), Instant::now()) {
+                Ok(recorder) => {
+                    tracing::info!(path = %recorder.path().display(), "link test recording started");
+                    self.recorder = Some(recorder);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot start link-test recording");
+                    return;
+                }
+            }
+        }
+        if let Some(recorder) = self.recorder.as_mut() {
+            if let Err(e) = recorder.record(&probe, crate::linktest::now_unix_us() as i64) {
+                tracing::warn!(error = %e, "link-test recording failed");
+            }
+        }
+    }
+
+    /// 对端停止发送 2 s 后收尾（写汇总行并关闭文件）。
+    fn poll_idle(&mut self) {
+        let Some(recorder) = self.recorder.as_ref() else {
+            return;
+        };
+        if recorder.last_rx().elapsed() < Duration::from_secs(2) || recorder.packets() == 0 {
+            return;
+        }
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        let Some(mut recorder) = self.recorder.take() else {
+            return;
+        };
+        match recorder.finish() {
+            Ok(summary) => {
+                tracing::info!(
+                    path = %summary.path,
+                    received = summary.received,
+                    lost = summary.lost,
+                    "link test finished"
+                );
+                self.summary = Some(summary);
+            }
+            Err(e) => tracing::warn!(error = %e, "link-test summary failed"),
+        }
+    }
+
+    fn status(&self, sender: Option<&LinkTestSender>) -> Option<LinkTestStatus> {
+        let path = self
+            .recorder
+            .as_ref()
+            .map(|r| r.path().display().to_string())
+            .or_else(|| self.summary.as_ref().map(|s| s.path.clone()));
+        let packets = self.recorder.as_ref().map(|r| r.packets()).unwrap_or(0);
+        if path.is_none() && sender.is_none() && self.summary.is_none() {
+            return None;
+        }
+        Some(LinkTestStatus {
+            path,
+            packets,
+            sending: sender.map(|s| !s.is_done()).unwrap_or(false),
+            sent: sender.map(|s| s.sent()).unwrap_or(0),
+            planned: sender.map(|s| s.planned()).unwrap_or(0),
+            summary: self.summary.clone(),
+        })
+    }
+}
+
 struct Graph {
     sources: Vec<SourceNode>,
     sinks: Vec<SinkNode>,
@@ -594,12 +710,16 @@ fn rms_dbfs(buf: &[f32]) -> f32 {
 }
 
 impl Graph {
-    fn tick(&mut self, env: &TickEnv) -> Result<()> {
+    fn tick(&mut self, env: &TickEnv, link: &mut LinkTestState) -> Result<()> {
         let fs = env.frame_samples;
         // ---- 1. 入站包：按 (客户端, 流) 分发到各自的抖动缓冲 ----
         if let Some(inbound) = env.inbound {
             while let Ok(pkt) = inbound.try_recv() {
                 match pkt.frame_type {
+                    FrameType::Test => {
+                        link.handle(&pkt);
+                        continue;
+                    }
                     FrameType::Hello => {
                         // 复位标记：该客户端重新握手或离开，丢弃旧的解码状态。
                         if pkt.stream == 0 {
@@ -1574,8 +1694,36 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     let mut routing = Routing::default();
     let mut routing_version = u64::MAX;
     let mut routing_clients: Vec<ClientId> = Vec::new();
+    // 通讯数据测试：文件落在程序运行目录，方便用户直接取走分析。
+    let mut link_state = LinkTestState::new(
+        link_test_dir(),
+        link_test_receiver_meta(cfg, bridge.as_ref()),
+    );
+    let mut link_sender: Option<LinkTestSender> = None;
 
     loop {
+        if let Some(opts) = control.take_link_test() {
+            tracing::info!(
+                packets = opts.packets,
+                pps = opts.packets_per_sec,
+                bytes = opts.payload_bytes,
+                "starting link test"
+            );
+            link_sender = Some(LinkTestSender::new(&opts, Instant::now()));
+            link_state.summary = None;
+        }
+        if let Some(payload) = link_sender.as_mut().and_then(|s| s.poll(Instant::now())) {
+            if let Some(bridge) = bridge.as_ref() {
+                let _ = bridge.outbound.send(OutboundAudio {
+                    target: None,
+                    stream_id: 0,
+                    seq: 0,
+                    timestamp: 0,
+                    frame_type: FrameType::Test,
+                    payload,
+                });
+            }
+        }
         // 路由表只在开关或客户端集合变化时重建。
         let clients: Vec<ClientId> = bridge
             .as_ref()
@@ -1679,7 +1827,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             tap: opts.inbound_tap.as_ref(),
             tap_client: control.tap_client(),
         };
-        graph.tick(&env)?;
+        graph.tick(&env, &mut link_state)?;
+        link_state.poll_idle();
         probe_devices(&mut graph, cfg, opts.synthetic);
         tracker.push(tick_started.elapsed().as_secs_f64() * 1000.0);
 
@@ -1703,6 +1852,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 true,
                 rates,
                 &build_aec_status(),
+                link_state.status(link_sender.as_ref()),
             );
             publish_status(&status_path, opts.status_sink.as_ref(), &status);
         }
@@ -1712,6 +1862,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         }
     }
 
+    // 会话结束时把还没收尾的测试文件补上汇总行，用户拿到的文件总是完整的。
+    link_state.finish();
     let elapsed = session_start.elapsed();
     let tick_latency = tracker.stats();
     let final_rates = rate_sampler.sample(bridge.as_ref());
@@ -1727,10 +1879,60 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         false,
         final_rates,
         &build_aec_status(),
+        link_state.status(link_sender.as_ref()),
     );
     publish_status(&opts.status_path, opts.status_sink.as_ref(), &final_status);
     let _ = tick_latency;
     Ok(report)
+}
+
+/// 通讯数据测试文件放在程序运行目录；`MICWEAVE_LINKTEST_DIR` 可以指定到别处（测试与
+/// 便携用法），文件里仍然记录绝对路径。
+fn link_test_dir() -> PathBuf {
+    std::env::var_os("MICWEAVE_LINKTEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// 通讯数据测试文件里记录的「接收端信息」：平台、版本、网络与会话配置、设备列表。
+fn link_test_receiver_meta(cfg: &Config, bridge: Option<&NetworkBridge>) -> serde_json::Value {
+    let input_devices: Vec<String> = list_input_devices()
+        .map(|devices| devices.into_iter().map(|d| d.name).collect())
+        .unwrap_or_default();
+    let output_devices: Vec<String> = list_output_devices()
+        .map(|devices| devices.into_iter().map(|d| d.name).collect())
+        .unwrap_or_default();
+    serde_json::json!({
+        "app": "micweave",
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "pid": std::process::id(),
+        "role": bridge.map(|b| b.role).unwrap_or("local"),
+        "local_addr": bridge.map(|b| b.local_addr.to_string()),
+        "peer_addr": bridge.map(|b| b.peer_display()),
+        "session": {
+            "name": cfg.session.name,
+            "sample_rate": cfg.session.sample_rate,
+            "channels": cfg.session.channels,
+            "frame_ms": cfg.session.frame_ms,
+        },
+        "transport": {
+            "bind": cfg.transport.bind,
+            "bitrate_bps": cfg.transport.bitrate_bps,
+            "fec": cfg.transport.fec,
+            "jitter_target_ms": cfg.transport.jitter_target_ms,
+            "keepalive_ms": cfg.transport.keepalive_ms,
+            "shared_key": cfg.transport.shared_key.is_some(),
+        },
+        "routes": cfg.routes.iter().map(|r| serde_json::json!({
+            "name": r.name,
+            "source": format!("{:?}", r.source),
+            "sink": format!("{:?}", r.sink),
+        })).collect::<Vec<_>>(),
+        "input_devices": input_devices,
+        "output_devices": output_devices,
+    })
 }
 
 /// 探测设备丢失 / 默认设备切换，重建受影响的一侧。
@@ -1818,6 +2020,7 @@ fn make_status(
     running: bool,
     totals: (f64, f64),
     aec: &AecStatus,
+    link_test: Option<LinkTestStatus>,
 ) -> (StatusFile, SessionReport) {
     let snapshots = bridge.map(|b| b.clients()).unwrap_or_default();
     let per_client = rates.sample_clients(&snapshots);
@@ -1980,6 +2183,7 @@ fn make_status(
         network: network.clone(),
         aec: aec.clone(),
         forwards: routing.edges.clone(),
+        link_test,
     };
     let report = SessionReport {
         name: cfg.session.name.clone(),
@@ -2065,6 +2269,7 @@ impl SessionHandle {
                 erle_db: None,
             },
             forwards: Vec::new(),
+            link_test: None,
         }));
         opts.status_sink = Some(status.clone());
         let capture = opts.capture.clone();
@@ -2131,6 +2336,16 @@ impl SessionHandle {
             .and_then(|s| s.network.clone())
             .map(|n| n.clients)
             .unwrap_or_default()
+    }
+
+    /// 启动一次通讯数据测试：本端按节奏发包，对端收到后把逐包记录写进运行目录下的文件。
+    pub fn start_link_test(&self, opts: crate::linktest::LinkTestOptions) {
+        self.control.start_link_test(opts);
+    }
+
+    /// 通讯数据测试的当前状态（文件路径、进度、最近一次汇总）。
+    pub fn link_test_status(&self) -> Option<LinkTestStatus> {
+        self.status.lock().ok().and_then(|s| s.link_test.clone())
     }
 
     /// Echo-delay calibration over the live call: play the probe locally, detect it in the audio

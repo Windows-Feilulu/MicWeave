@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -68,6 +69,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var captureButton: Button
     private lateinit var devicesButton: Button
     private lateinit var langButton: Button
+    /// 通讯数据测试：点一下就让本机按固定节奏发探测包，电脑端负责记录成文件。
+    private lateinit var linkTestButton: Button
     /// 客户端面板：每个已连接客户端一行（电平、网速、本机播放 / 推送采集两个开关）。
     private lateinit var clientPanel: LinearLayout
 
@@ -154,6 +157,7 @@ class MainActivity : AppCompatActivity() {
         devicesButton = Button(this).apply {
             setOnClickListener { statusView.text = MicWeaveBridge.devicesJson() }
         }
+        linkTestButton = Button(this).apply { setOnClickListener { startLinkTest() } }
 
         stateView = TextView(this).apply {
             textSize = 16f
@@ -175,6 +179,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(stopButton)
         root.addView(captureButton)
         root.addView(devicesButton)
+        root.addView(linkTestButton)
         root.addView(clientPanel)
         root.addView(stateView)
         root.addView(statusView)
@@ -267,6 +272,7 @@ class MainActivity : AppCompatActivity() {
             if (capturing) "capture_stop" else "capture_start",
         )
         devicesButton.text = Strings.t(lang, "devices")
+        linkTestButton.text = Strings.t(lang, "link_test")
         renderState()
     }
 
@@ -499,6 +505,32 @@ class MainActivity : AppCompatActivity() {
         // 任一端随时都能采集，不再因为对端在采集而禁用按钮。
         captureButton.isEnabled = handle != 0L && connected
         captureButton.text = Strings.t(lang, if (capturing) "capture_stop" else "capture_start")
+        // 没有对端时发探测包没有意义，直接置灰。
+        linkTestButton.isEnabled = handle != 0L && connected
+    }
+
+    /**
+     * 通讯数据测试：按 200 包/秒发 1000 个 1200 字节的探测包（约 5 s）。
+     * 对端（电脑）会在它的程序运行目录写一份逐包记录文件，用于分析丢包/延迟/抖动。
+     */
+    private fun startLinkTest() {
+        if (handle == 0L) return
+        if (lastNetwork?.optBoolean("connected") != true) {
+            statusView.text = Strings.t(lang, "link_test_needs_peer")
+            return
+        }
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+        } catch (_: Exception) {
+            "?"
+        }
+        val label = "Android ${Build.VERSION.RELEASE} ${Build.MODEL} · micweave $version · " +
+            if (clientRadio.isChecked) "client" else "server"
+        if (!MicWeaveBridge.startLinkTest(handle, label, 1000, 200, 1200)) {
+            statusView.text = MicWeaveBridge.lastError(handle)
+            return
+        }
+        statusView.text = Strings.t(lang, "link_test_started")
     }
 
     /** 客户端面板：每个客户端一行，带电平、实时网速和两个转发开关。 */

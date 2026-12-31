@@ -21,6 +21,8 @@ char *micweave_session_last_error(void *session);
 char *micweave_session_status_json(void *session);
 int micweave_session_set_capture(void *session, int enabled);
 int micweave_session_set_forward(void *session, const char *from, const char *to, int enabled);
+int micweave_session_start_link_test(void *session, const char *label, unsigned packets,
+                                     unsigned packets_per_sec, unsigned payload_bytes);
 void micweave_session_stop(void *session);
 void micweave_session_destroy(void *session);
 int micweave_android_init_audio(void *java_vm, void *context);
@@ -144,6 +146,19 @@ Java_dev_micweave_MicWeaveBridge_setForward(JNIEnv *env, jclass, jlong handle, j
     const std::string to_name = from_jstring(env, to);
     return micweave_session_set_forward(reinterpret_cast<void *>(handle), from_name.c_str(),
                                         to_name.c_str(), enabled == JNI_TRUE ? 1 : 0) == 0
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_micweave_MicWeaveBridge_startLinkTest(JNIEnv *env, jclass, jlong handle, jstring label,
+                                               jint packets, jint packets_per_sec,
+                                               jint payload_bytes) {
+    const std::string text = from_jstring(env, label);
+    return micweave_session_start_link_test(reinterpret_cast<void *>(handle), text.c_str(),
+                                            static_cast<unsigned>(packets),
+                                            static_cast<unsigned>(packets_per_sec),
+                                            static_cast<unsigned>(payload_bytes)) == 0
                ? JNI_TRUE
                : JNI_FALSE;
 }

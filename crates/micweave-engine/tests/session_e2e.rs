@@ -458,6 +458,71 @@ fn server_capture_goes_only_to_the_selected_clients() {
 }
 
 #[test]
+fn link_test_writes_a_per_packet_file_on_the_peer() {
+    let port = free_udp_port();
+    let dir = std::env::temp_dir().join(format!("micweave-linktest-e2e-{port}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    // 文件目录可覆盖，避免测试往仓库根目录写东西。
+    std::env::set_var("MICWEAVE_LINKTEST_DIR", &dir);
+    let server = SessionHandle::spawn(synthetic_options(listener_config(
+        port,
+        None,
+        "link-server",
+    )))
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let client =
+        SessionHandle::spawn(synthetic_options(sender_config(port, None, "link-client"))).unwrap();
+    std::thread::sleep(Duration::from_millis(1_200));
+
+    client.start_link_test(micweave_engine::LinkTestOptions {
+        packets: 80,
+        packets_per_sec: 200,
+        payload_bytes: 600,
+        label: "e2e-client".into(),
+        ..micweave_engine::LinkTestOptions::default()
+    });
+    // 0.4 s 发完 + 2 s 空闲收尾 + 状态刷新余量。
+    std::thread::sleep(Duration::from_millis(3_000));
+
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .expect("link test dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().map(|e| e == "jsonl").unwrap_or(false))
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected exactly one link-test file: {entries:?}"
+    );
+    let text = std::fs::read_to_string(&entries[0]).expect("read link-test file");
+    assert!(
+        text.contains("\"type\":\"session\""),
+        "missing session header"
+    );
+    assert!(text.contains("e2e-client"), "sender metadata missing");
+    assert!(text.contains("\"type\":\"summary\""), "missing summary");
+    let packets = text.matches("\"type\":\"packet\"").count();
+    assert!(packets >= 70, "recorded {packets} packets");
+
+    // 接收端状态里给出文件路径与包数，方便界面显示。
+    let status = server.link_test_status().expect("link test status");
+    assert!(status.path.is_some());
+    let summary = status.summary.expect("summary");
+    assert!(
+        summary.received >= 70,
+        "summary received {}",
+        summary.received
+    );
+    assert_eq!(summary.duplicates, 0);
+
+    client.shutdown().unwrap();
+    server.shutdown().unwrap();
+    std::env::remove_var("MICWEAVE_LINKTEST_DIR");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn aec_bypass_keeps_audio_flowing() {
     let cfg = Config {
         aec: AecConfig {

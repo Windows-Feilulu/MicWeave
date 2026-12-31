@@ -6,6 +6,7 @@
 
 pub mod calibrate;
 pub mod io_adapter;
+pub mod linktest;
 pub mod network;
 pub mod session;
 
@@ -14,6 +15,10 @@ pub use calibrate::{
     CalibrationReport, CalibrationRound, InboundTap, CALIBRATION_RATE,
 };
 pub use io_adapter::{ResamplingSink, ResamplingSource};
+pub use linktest::{
+    decode_probe, encode_probe, LinkTestOptions, LinkTestRecorder, LinkTestSender, LinkTestStatus,
+    LinkTestSummary,
+};
 pub use network::{
     spawn_network_bridge, ClientId, ClientSnapshot, InboundPacket, NetworkBridge, OutboundAudio,
     OutboundSender, SERVER_PEER,

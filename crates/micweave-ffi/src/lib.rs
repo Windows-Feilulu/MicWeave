@@ -343,6 +343,51 @@ pub unsafe extern "C" fn micweave_session_set_forward(
     }
 }
 
+/// Start a link test (通讯数据测试) from this session.
+///
+/// 本端按 `packets_per_sec` 的节奏发 `packets` 个 `payload_bytes` 字节的探测包，
+/// 对端收到后会在其程序运行目录写一份逐包记录文件（含丢包/乱序/抖动/时钟偏差汇总）。
+/// `label` 是发送端自述（型号/系统版本），写进对端的文件里。
+///
+/// # Safety
+/// `label` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn micweave_session_start_link_test(
+    session: *mut MicWeaveSession,
+    label: *const c_char,
+    packets: u32,
+    packets_per_sec: u32,
+    payload_bytes: u32,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return -1;
+    };
+    let label = if label.is_null() {
+        String::new()
+    } else {
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        unsafe { CStr::from_ptr(label) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let Ok(guard) = session.handle.lock() else {
+        return -1;
+    };
+    match guard.as_ref() {
+        Some(handle) => {
+            handle.start_link_test(micweave_engine::LinkTestOptions {
+                packets,
+                packets_per_sec: packets_per_sec.max(1),
+                payload_bytes: payload_bytes as usize,
+                label,
+                ..micweave_engine::LinkTestOptions::default()
+            });
+            0
+        }
+        None => -1,
+    }
+}
+
 /// Ask the session to stop; the final status remains readable until [`micweave_session_destroy`].
 ///
 /// # Safety

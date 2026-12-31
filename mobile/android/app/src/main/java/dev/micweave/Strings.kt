@@ -61,6 +61,13 @@ object Strings {
         Triple("st_clients", "客户端数", "clients"),
         Triple("client_play_local", "本机播放", "play locally"),
         Triple("client_push_capture", "推送本机采集", "send my capture"),
+        Triple("link_test", "通讯数据测试", "Link test"),
+        Triple(
+            "link_test_started",
+            "已开始发送测试数据，电脑端会在其程序运行目录生成记录文件。",
+            "Test data is being sent; the PC writes a record file into its run directory.",
+        ),
+        Triple("link_test_needs_peer", "未连接对端，无法发送测试数据。", "No peer connected; cannot run the link test."),
         Triple(
             "audio_init_failed",
             "音频后端初始化失败：无法创建 AAudio 流",
