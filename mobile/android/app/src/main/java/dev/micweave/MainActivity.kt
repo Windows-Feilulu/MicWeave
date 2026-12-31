@@ -280,8 +280,7 @@ class MainActivity : AppCompatActivity() {
      * 是否真的发送由 `micweave_session_set_capture` 这个开关控制（对应「开始采集」）。
      */
     private fun buildConfig(): String {
-        // 客户端用临时端口（0）：和「对端端口」相同会导致模拟器 NAT / 端口映射产生自环，
-        // 服务端仍然固定监听 LISTEN_PORT。
+        // 客户端绑定临时端口：若与服务端口相同（源端口 == 目的端口），MuMu 的 NAT 会丢弃报文。
         val bind = if (clientRadio.isChecked) "0.0.0.0:0" else "0.0.0.0:$LISTEN_PORT"
         val transport = StringBuilder(
             """

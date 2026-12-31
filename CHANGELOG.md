@@ -115,6 +115,8 @@
   FFI `micweave_session_set_capture()`，GUI/Android 都改用它。
 - **对端采集状态**：`NetworkStatus` 新增 `rx_frames`、`last_packet_ms`、`peer_active`，
   对端开始采集时本机禁用「开始采集」并提示正在输出。
+- **无界面也能做真实链路校准**：新增 `micweave calibrate-peer`（`--bind` / `--peer` / `--rounds`），
+  作为服务端或客户端起会话，等对端连接并开始采集后自动完成 3 轮「外放 → 对端录音 → 回传 → 检测」。
 - **一眼可见的连接状态**：GUI 顶部彩色横幅（未连接/监听中/连接中/已连接/失败），
   Android 使用大号状态行；会话线程里的致命错误（如握手超时）通过
   `SessionHandle::last_error()` → `micweave_session_last_error` 暴露到界面，

@@ -133,6 +133,33 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Measure echo delay over a live call: play the probe locally, detect it in the audio the
+    /// peer sends back (needs the peer to be capturing).
+    CalibratePeer {
+        /// Address to listen on when acting as the server.
+        #[arg(long, default_value = "0.0.0.0:47777")]
+        bind: String,
+        /// Connect to this peer instead of listening (client role).
+        #[arg(long)]
+        peer: Option<String>,
+        /// Playback device used for the probe; default device when omitted.
+        #[arg(long)]
+        output_device: Option<String>,
+        /// Chirp playback duration in seconds.
+        #[arg(long, default_value_t = 2.0)]
+        seconds: f64,
+        /// Upper bound of the delay search in milliseconds.
+        #[arg(long, default_value_t = 1000.0)]
+        max_delay_ms: f64,
+        /// Independent measurements averaged into the reported delay.
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        /// How long to wait for the peer to connect and start capturing.
+        #[arg(long, default_value_t = 30)]
+        wait_secs: u64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Measure end-to-end pipeline latency over a simulated network.
     Latency {
         #[arg(long, default_value_t = 5)]
@@ -476,6 +503,119 @@ fn cmd_start(args: StartArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+/// 真实链路的回声延迟测量：开一个只收不放的通话会话，等对端开始采集后，
+/// 本机外放校准音并从对端回传的音频里做互相关。
+fn cmd_calibrate_peer(
+    bind: String,
+    peer: Option<String>,
+    output_device: Option<String>,
+    seconds: f64,
+    max_delay_ms: f64,
+    rounds: usize,
+    wait_secs: u64,
+    json_out: bool,
+) -> anyhow::Result<()> {
+    let role_line = match &peer {
+        Some(p) => format!("role = \"connect\"\npeer = \"{p}\""),
+        None => "role = \"listen\"".to_string(),
+    };
+    let toml = format!(
+        r#"
+[session]
+name = "calibrate-peer"
+sample_rate = 48000
+channels = 1
+frame_ms = 20
+
+[aec]
+enabled = false
+
+[transport]
+bind = "{bind}"
+{role_line}
+
+[[routes]]
+name = "peer-to-null"
+source = {{ kind = "network" }}
+sink = {{ kind = "null" }}
+"#
+    );
+    let cfg = micweave_core::Config::from_toml_str(&toml)?;
+    let status_path = std::env::temp_dir().join("micweave-calibrate-peer-status.json");
+    let mut opts = SessionOptions::new(cfg, status_path);
+    opts.capture = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handle = micweave_engine::SessionHandle::spawn(opts)?;
+    println!("waiting for peer to connect and start capturing (max {wait_secs}s) …");
+    let deadline = Instant::now() + Duration::from_secs(wait_secs.max(1));
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Some(status) = handle.status() {
+            if let Some(net) = status.network {
+                if net.connected && net.peer_active {
+                    println!(
+                        "peer connected: {} (rx_frames={}, role={})",
+                        net.peer_addr, net.rx_frames, net.role
+                    );
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        if let Some(err) = handle.last_error() {
+            anyhow::bail!("session failed: {err}");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    if !ready {
+        handle.stop();
+        anyhow::bail!("对端没有在 {wait_secs}s 内连接并开始采集，无法测量");
+    }
+    let calib = micweave_engine::CalibrationOptions {
+        input_device: None,
+        output_device,
+        probe: Duration::from_secs_f64(seconds.max(0.2)),
+        max_delay_ms,
+        rounds: rounds.max(1),
+        synthetic: false,
+        simulated_delay_ms: 0.0,
+        ..micweave_engine::CalibrationOptions::default()
+    };
+    let result = handle.calibrate_via_peer(&calib);
+    handle.stop();
+    let report = result?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "output: {}  input: {}",
+        report.output_device.as_deref().unwrap_or("(default)"),
+        report.input_device.as_deref().unwrap_or("(peer)")
+    );
+    for round in &report.rounds {
+        println!(
+            "round {}: {:.2} ms ({} samples), confidence {:.2}",
+            round.round, round.delay_ms, round.delay_samples, round.confidence
+        );
+    }
+    println!(
+        "echo delay: {:.2} ms (average of {} round(s), spread {:.2} ms), {} samples @ {} Hz, confidence {:.2}",
+        report.delay_ms,
+        report.rounds_taken,
+        report.delay_spread_ms,
+        report.delay_samples,
+        report.sample_rate,
+        report.confidence
+    );
+    println!(
+        "recommended: aec.delay_ms = {:.1}\nnote: {}",
+        report.recommended_aec_delay_ms, report.note
+    );
+    Ok(())
+}
+
+// CLI 分发函数，参数直接来自 clap 字段，拆成结构体只会增加噪音。
 #[allow(clippy::too_many_arguments)]
 fn cmd_calibrate(
     input_device: Option<String>,
@@ -1251,6 +1391,25 @@ fn run() -> anyhow::Result<()> {
             rounds,
             synthetic,
             simulated_delay_ms,
+            json,
+        ),
+        Commands::CalibratePeer {
+            bind,
+            peer,
+            output_device,
+            seconds,
+            max_delay_ms,
+            rounds,
+            wait_secs,
+            json,
+        } => cmd_calibrate_peer(
+            bind,
+            peer,
+            output_device,
+            seconds,
+            max_delay_ms,
+            rounds,
+            wait_secs,
             json,
         ),
         Commands::Aec { command } => match command {
