@@ -1303,37 +1303,61 @@ extern "system" {
 }
 
 /// 由配置 + 当前客户端 + 运行时开关算出每条边的最终去留。
-fn build_routing(
+fn effective_edges(
     routes: &[RouteView],
-    sinks_by_name: &HashMap<String, usize>,
     clients: &[ClientId],
-    edges: &BTreeMap<(String, String), bool>,
-) -> Routing {
+    overrides: &BTreeMap<(String, String), bool>,
+) -> BTreeMap<(String, String), bool> {
     let mut effective: BTreeMap<(String, String), bool> = BTreeMap::new();
     for view in routes {
-        match (view.mode, view.source.is_some()) {
-            (RouteMode::NetworkOut, _) => {
+        match view.mode {
+            RouteMode::NetworkOut => {
                 // 本机采集 → 默认推给所有客户端。
                 for c in clients {
                     effective.insert((view.name.clone(), remote_key(*c)), true);
                 }
             }
-            (RouteMode::NetworkIn, _) => {
+            RouteMode::NetworkIn => {
                 // 客户端声音 → 默认写到本机目的地。
                 for c in clients {
                     effective.insert((remote_key(*c), view.name.clone()), true);
                 }
             }
-            (RouteMode::Local, _) => {
+            RouteMode::Local => {
                 // local→local 路由：源和目的地同名，固定直连。
                 effective.insert((view.name.clone(), view.name.clone()), true);
             }
         }
     }
-    for (key, enabled) in edges {
+    for (key, enabled) in overrides {
         effective.insert(key.clone(), *enabled);
     }
+    effective
+}
 
+/// `sink:speaker|设备名` / `sink:virtual_mic|设备名` → 本机端点配置。
+///
+/// 服务端要「为每个客户端单独选播放设备」时，目的地就是这种临时设备名，
+/// 会话会按需打开对应设备（不存在时忽略这条边，不会打断会话）。
+fn parse_sink_spec(spec: &str) -> Option<EndpointConfig> {
+    let rest = spec.strip_prefix("sink:")?;
+    let (kind, device) = rest.split_once('|')?;
+    let device = if device.is_empty() {
+        None
+    } else {
+        Some(device.to_string())
+    };
+    match kind {
+        "speaker" => Some(EndpointConfig::Speaker { device }),
+        "virtual_mic" => Some(EndpointConfig::VirtualMic { device }),
+        _ => None,
+    }
+}
+
+fn build_routing(
+    sinks_by_name: &HashMap<String, usize>,
+    effective: BTreeMap<(String, String), bool>,
+) -> Routing {
     let mut routing = Routing::default();
     for ((from, to), enabled) in &effective {
         routing.edges.push(ForwardEdge {
@@ -1559,12 +1583,48 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             .unwrap_or_default();
         let version = control.version();
         if version != routing_version || clients != routing_clients {
-            let edges: BTreeMap<(String, String), bool> = control
+            let overrides: BTreeMap<(String, String), bool> = control
                 .forwards()
                 .into_iter()
                 .map(|e| ((e.from, e.to), e.enabled))
                 .collect();
-            routing = build_routing(&graph.routes, &sinks_by_name, &clients, &edges);
+            let effective = effective_edges(&graph.routes, &clients, &overrides);
+            // 「按客户端选播放设备」的目的地是临时的 `sink:<kind>|<device>`：
+            // 第一次出现时才打开设备，打不开就跳过这条边（不影响会话）。
+            for ((_, to), enabled) in &effective {
+                if !enabled || sinks_by_name.contains_key(to) {
+                    continue;
+                }
+                let Some(ep) = parse_sink_spec(to) else {
+                    continue;
+                };
+                match build_sink(&ep, format, opts.synthetic, to) {
+                    Ok(opened) => {
+                        let (stages, _) = build_stages(cfg, to, &[])?;
+                        sinks_by_name.insert(to.clone(), graph.sinks.len());
+                        graph.sinks.push(SinkNode {
+                            name: to.clone(),
+                            ep,
+                            sink: opened.sink,
+                            stages,
+                            mix: Vec::with_capacity(frame_samples * 8),
+                            frame_buf: vec![0.0; frame_samples],
+                            frames: 0,
+                            samples: 0,
+                            device: opened.device,
+                            is_default: opened.is_default,
+                            state: DeviceState::Ok,
+                            hotplug_events: 0,
+                            last_device_probe: Instant::now(),
+                            level_db: -100.0,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(destination = %to, error = %e, "cannot open requested output device; edge ignored");
+                    }
+                }
+            }
+            routing = build_routing(&sinks_by_name, effective);
             routing_version = version;
             routing_clients = clients.clone();
             // 每条需要发往客户端的源都要有自己的编码器（独立流）。
@@ -1825,6 +1885,27 @@ fn make_status(
             }
         }
         routes.push(report);
+    }
+
+    // 按客户端临时打开的设备（`sink:<kind>|<device>`）也出现在报告里，
+    // 这样「客户 X 的声音到底进了哪个设备」可以核对帧数与电平。
+    let referenced: BTreeSet<usize> = graph.routes.iter().filter_map(|v| v.sink).collect();
+    for (idx, sink) in graph.sinks.iter().enumerate() {
+        if referenced.contains(&idx) {
+            continue;
+        }
+        routes.push(RouteReport {
+            name: sink.name.clone(),
+            mode: RouteMode::Local.as_str().to_string(),
+            frames: sink.frames,
+            samples: sink.samples,
+            underruns: 0,
+            concealed_frames: 0,
+            device: sink.device.clone(),
+            device_state: sink.state.as_str().to_string(),
+            hotplug_events: sink.hotplug_events,
+            level_db: sink.level_db,
+        });
     }
 
     let network = bridge.map(|b| {
@@ -2188,6 +2269,28 @@ mod tests {
         assert_eq!(saved.routes[0].device_state, "ok");
         assert_eq!(saved.routes[0].hotplug_events, 0);
         let _ = std::fs::remove_file(status);
+    }
+
+    #[test]
+    fn sink_specs_resolve_to_local_endpoints() {
+        // 「按客户端选播放设备」用的目的地写法：`sink:<kind>|<device>`。
+        assert!(matches!(
+            parse_sink_spec("sink:speaker|Headphones"),
+            Some(EndpointConfig::Speaker { device: Some(_) })
+        ));
+        assert!(matches!(
+            parse_sink_spec("sink:virtual_mic|CABLE Input"),
+            Some(EndpointConfig::VirtualMic { device: Some(_) })
+        ));
+        // 空设备名 = 系统默认设备。
+        assert!(matches!(
+            parse_sink_spec("sink:speaker|"),
+            Some(EndpointConfig::Speaker { device: None })
+        ));
+        // 不是目的地写法的一律忽略（路由名、客户端、未知种类）。
+        assert!(parse_sink_spec("playback").is_none());
+        assert!(parse_sink_spec("remote:2").is_none());
+        assert!(parse_sink_spec("sink:usb|X").is_none());
     }
 
     #[test]

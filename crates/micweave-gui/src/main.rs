@@ -101,6 +101,33 @@ fn level_meter(ui: &mut egui::Ui, db: f32) {
     );
 }
 
+/// 一个客户端声音的去向（每个客户端单选）。
+#[derive(Clone, PartialEq, Eq)]
+enum DestChoice {
+    /// 不转发（丢弃）。
+    None,
+    /// 界面里选的本机输出设备（`playback` 路由）。
+    Playback,
+    /// 指定输出设备：`sink:speaker|<device>`。
+    Speaker(String),
+    /// 写入指定虚拟麦克风：`sink:virtual_mic|<device>`。
+    VirtualMic(String),
+    /// 转发给另一个客户端：`remote:<id>`。
+    Client(ClientId),
+}
+
+impl DestChoice {
+    fn target(&self) -> Option<String> {
+        match self {
+            DestChoice::None => None,
+            DestChoice::Playback => Some(PLAYBACK_ROUTE.to_string()),
+            DestChoice::Speaker(device) => Some(format!("sink:speaker|{device}")),
+            DestChoice::VirtualMic(device) => Some(format!("sink:virtual_mic|{device}")),
+            DestChoice::Client(id) => Some(format!("remote:{id}")),
+        }
+    }
+}
+
 /// 采集源类型：麦克风还是系统回放。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
@@ -522,6 +549,92 @@ impl App {
         }
     }
 
+    /// 某个源当前生效的去向。
+    fn current_destination(&self, edges: &[ForwardEdge], from: &str) -> DestChoice {
+        let enabled: Vec<&ForwardEdge> = edges
+            .iter()
+            .filter(|e| e.from == from && e.enabled)
+            .collect();
+        if enabled.iter().any(|e| e.to == PLAYBACK_ROUTE) {
+            return DestChoice::Playback;
+        }
+        if let Some(edge) = enabled
+            .iter()
+            .find(|e| e.to.starts_with("sink:virtual_mic|"))
+        {
+            return DestChoice::VirtualMic(
+                edge.to.trim_start_matches("sink:virtual_mic|").to_string(),
+            );
+        }
+        if let Some(edge) = enabled.iter().find(|e| e.to.starts_with("sink:speaker|")) {
+            return DestChoice::Speaker(edge.to.trim_start_matches("sink:speaker|").to_string());
+        }
+        if let Some(edge) = enabled.iter().find(|e| e.to.starts_with("remote:")) {
+            if let Ok(id) = edge.to.trim_start_matches("remote:").parse() {
+                return DestChoice::Client(id);
+            }
+        }
+        DestChoice::None
+    }
+
+    /// 切换某个源的去向：先关掉它现有全部目的地，再打开新目的地。
+    fn apply_destination(&self, edges: &[ForwardEdge], from: &str, choice: &DestChoice) {
+        let Some(handle) = self.session.as_ref() else {
+            return;
+        };
+        for edge in edges.iter().filter(|e| e.from == from && e.enabled) {
+            handle.set_forward(from, &edge.to, false);
+        }
+        if let Some(target) = choice.target() {
+            handle.set_forward(from, target.as_str(), true);
+        }
+    }
+
+    fn dest_label(&self, choice: &DestChoice) -> String {
+        match choice {
+            DestChoice::None => self.s("dest_none"),
+            DestChoice::Playback => {
+                format!("{} ({})", self.s("dest_local_output"), self.output_label())
+            }
+            DestChoice::Speaker(device) => format!("{} {}", self.s("dest_device"), device),
+            DestChoice::VirtualMic(device) => format!("{} {}", self.s("dest_virtual_mic"), device),
+            DestChoice::Client(id) => format!("{} #{}", self.s("dest_forward_to"), id),
+        }
+    }
+
+    /// 客户端「去向」的全部候选（含设备列表与转发目标）。
+    fn dest_choices(&self, clients: &[ClientStatus], owner: ClientId) -> Vec<(DestChoice, String)> {
+        let mut choices = vec![
+            (DestChoice::None, self.s("dest_none")),
+            (
+                DestChoice::Playback,
+                format!("{} ({})", self.s("dest_local_output"), self.output_label()),
+            ),
+        ];
+        for device in &self.outputs {
+            choices.push((
+                DestChoice::Speaker(device.name.clone()),
+                format!("{} {}", self.s("dest_device"), device.name),
+            ));
+        }
+        for device in &self.outputs {
+            choices.push((
+                DestChoice::VirtualMic(device.name.clone()),
+                format!("{} {}", self.s("dest_virtual_mic"), device.name),
+            ));
+        }
+        for other in clients {
+            if other.id == owner {
+                continue;
+            }
+            choices.push((
+                DestChoice::Client(other.id),
+                format!("{} {}", self.s("dest_forward_to"), client_label(other)),
+            ));
+        }
+        choices
+    }
+
     /// 在后台线程走「本机外放 → 指定客户端麦克风 → 网络回传 → 本机检测」测回声延迟，
     /// 结果写回 `aec.delay_ms`；失败时原样显示引擎的中文原因（不是 0 ms）。
     fn start_calibration(&mut self) {
@@ -842,8 +955,7 @@ impl App {
             ui.colored_label(COLOR_HINT, self.s("no_clients"));
             return;
         }
-        let server_view = !self.is_client_session();
-        let mut pending: Vec<(String, String, bool)> = Vec::new();
+        let mut pending: Vec<(String, DestChoice)> = Vec::new();
         for client in clients {
             let from = format!("remote:{}", client.id);
             egui::Grid::new(format!("client-{from}"))
@@ -858,35 +970,29 @@ impl App {
                     ));
                     ui.end_row();
                 });
-            ui.horizontal_wrapped(|ui| {
+            // 每个客户端单独选去向：本机某个输出设备 / 虚拟麦克风 / 转发给另一个客户端。
+            let current = self.current_destination(edges, &from);
+            let mut chosen = current.clone();
+            let choices = self.dest_choices(clients, client.id);
+            ui.horizontal(|ui| {
                 ui.label(self.s("client_destination"));
-                // 本机播放（扬声器 / 虚拟麦克风）
-                let mut play = self.edge_enabled(edges, &from, PLAYBACK_ROUTE);
-                let play_label = self.s("dest_local_output");
-                if ui.checkbox(&mut play, play_label).changed() {
-                    pending.push((from.clone(), PLAYBACK_ROUTE.to_string(), play));
-                }
-                // 服务端还可以把这份声音转给其他客户端（独立流）。
-                if server_view {
-                    for other in clients {
-                        if other.id == client.id {
-                            continue;
+                egui::ComboBox::from_id_salt(format!("dest-{from}"))
+                    .selected_text(self.dest_label(&current))
+                    .show_ui(ui, |ui| {
+                        for (choice, label) in &choices {
+                            ui.selectable_value(&mut chosen, choice.clone(), label);
                         }
-                        let to = format!("remote:{}", other.id);
-                        let mut on = self.edge_enabled(edges, &from, &to);
-                        let label =
-                            format!("{} {}", self.s("dest_forward_to"), client_label(other));
-                        if ui.checkbox(&mut on, label).changed() {
-                            pending.push((from.clone(), to, on));
-                        }
-                    }
-                }
+                    });
             });
+            if chosen != current {
+                pending.push((from, chosen));
+            }
             ui.add_space(4.0);
         }
-        for (from, to, on) in pending {
-            self.set_edge(&from, &to, on);
+        for (from, choice) in pending {
+            self.apply_destination(edges, &from, &choice);
         }
+        ui.add(egui::Label::new(egui::RichText::new(self.s("client_dest_hint")).small()).wrap());
 
         // 回声测试目标客户端
         ui.add_space(6.0);
