@@ -14,6 +14,12 @@ use std::sync::Arc;
 const OUT_FIFO_CAPACITY: usize = 48_000; // 1 s of 48 kHz mono
 /// Upper bound of the configurable reference delay (1 s at 16 kHz).
 const MAX_REFERENCE_DELAY_SAMPLES: usize = AEC_SAMPLE_RATE as usize;
+/// 判定「远端参考里有声音」的幅度阈值（约 -80 dBFS）。
+///
+/// 参考信号全是 0 时 NLMS 什么也抵消不了（滤波器输出恒为 0），却仍要付
+/// 2–19 ms/帧的算力——手机实测 `processing_ms` p50 2.42 ms、p95 12.65 ms、max 18.66 ms，
+/// 而一帧只有 20 ms，直接把采集与发包节奏挤成突发。这种场景下原样透传。
+const REFERENCE_SILENCE: f32 = 1e-4;
 
 /// Live counters published by the AEC stage and read by the session status writer.
 ///
@@ -67,6 +73,10 @@ pub struct AecStage {
     telemetry: Arc<AecTelemetry>,
     out_fifo: VecDeque<f32>,
     bypassed: bool,
+    /// 是否真的收到过「有声音」的远端参考（见 [`REFERENCE_SILENCE`]）。
+    reference_seen: bool,
+    /// 是否已经切到「真正跑 AEC」的处理路径（false = 透传）。
+    processing: bool,
 }
 
 impl AecStage {
@@ -131,6 +141,8 @@ impl AecStage {
             telemetry,
             out_fifo,
             bypassed,
+            reference_seen: false,
+            processing: false,
         })
     }
 
@@ -191,6 +203,9 @@ impl AecStage {
                 "far-end reference is not frame aligned".into(),
             ));
         }
+        if !self.reference_seen && far_end.iter().any(|v| v.abs() > REFERENCE_SILENCE) {
+            self.reference_seen = true;
+        }
         if let Some(down) = &mut self.down {
             self.down_buf.clear();
             self.down_buf.resize(4096, 0.0);
@@ -248,10 +263,20 @@ impl ProcessingStage for AecStage {
     }
 
     fn process(&mut self, buf: &mut [f32], _format: &AudioFormat) -> Result<()> {
-        if self.bypassed {
+        if self.bypassed || !self.reference_seen {
+            // 没收到过远端参考（对方没说话 / 本端没在放音）时整条 AEC 无事可做：
+            // 原样透传，省掉重采样与 NLMS 的 2–19 ms/帧 算力。
             return Ok(());
         }
         let n_out = buf.len();
+        if !self.processing {
+            // 从「透传」切回「处理」的第一帧：用当前帧给输出 FIFO 打底，
+            // 否则会先把 FIFO 里预置的两帧静音吐出去（听感是一次 40 ms 的断点）。
+            self.processing = true;
+            self.out_fifo.clear();
+            self.out_fifo.extend(buf.iter().copied());
+            self.out_fifo.extend(buf.iter().copied());
+        }
         if let Some(down) = &mut self.down {
             self.down_buf.clear();
             self.down_buf.resize(down.max_out_samples(buf.len()), 0.0);
@@ -292,6 +317,8 @@ impl ProcessingStage for AecStage {
         self.out_fifo.clear();
         let prime = self.format.samples_for_ms(micweave_core::FRAME_MS) * 2;
         self.out_fifo.extend(std::iter::repeat_n(0.0, prime));
+        // 下一次真正处理时用输入帧重新打底（见 `process`）。
+        self.processing = false;
     }
 
     fn is_bypassed(&self) -> bool {
@@ -404,6 +431,8 @@ mod tests {
     fn steady_state_frames_have_no_zero_tail() {
         let format = AudioFormat::mono(48_000);
         let mut stage = make_stage(48_000);
+        // 这里要验证的是「AEC 处理路径」的帧对齐，所以显式进入处理路径（参考为静音）。
+        stage.reference_seen = true;
         let block_in: Vec<f32> = vec![0.3; 960];
         let reference = vec![0.0f32; 960];
         // 前几帧是打底淡入，从第 12 帧开始检查稳态。
@@ -420,6 +449,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 没有远端参考时（对端没说话 / 本端没放音）AEC 必须原样透传。
+    ///
+    /// NLMS 用全零参考什么也抵消不了，却仍要花 2–19 ms/帧：手机实测
+    /// `processing_ms` p50 2.42 ms / p95 12.65 ms / max 18.66 ms，而一帧只有 20 ms，
+    /// 采集与发包节奏因此被挤成突发，接收端抖动缓冲只能靠丢包维持。
+    #[test]
+    fn passes_mic_through_when_no_reference_is_fed() {
+        let format = AudioFormat::mono(48_000);
+        let mut stage = make_stage(48_000);
+        let block_in: Vec<f32> = (0..960).map(|i| (i as f32 * 0.01).sin() * 0.3).collect();
+        for _ in 0..8 {
+            let mut block = block_in.clone();
+            stage.feed_reference(&vec![0.0f32; 960]).unwrap();
+            stage.process(&mut block, &format).unwrap();
+            assert_eq!(block, block_in, "无参考时必须逐样本原样透传");
+        }
+        assert!(!stage.processing);
+        assert_eq!(stage.erle_db(), None, "透传时不应报告 ERLE");
+        // 有声音的参考一出现，就必须切回真正的处理路径。
+        let reference: Vec<f32> = (0..960).map(|i| (i as f32 * 0.02).sin() * 0.25).collect();
+        for _ in 0..40 {
+            let mut block = block_in.clone();
+            stage.feed_reference(&reference).unwrap();
+            stage.process(&mut block, &format).unwrap();
+            assert!(block.iter().all(|x| x.is_finite()));
+        }
+        assert!(stage.processing, "有参考时必须切回 AEC 处理路径");
+        assert!(stage.telemetry().hops() > 0);
     }
 
     #[test]

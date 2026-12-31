@@ -67,9 +67,11 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 | `receive.gaps_gt_500ms > 0` / `max_gap_ms` 很大 | 传输断流（对端停了或链路丢包） | 查 Wi-Fi 与防火墙；用「通讯数据测试」量丢包 |
 | `decode.conceal_ratio > 0.3` | 三成以上帧靠 FEC/PLC 补出来 | 看下面「抖动缓冲明细」定位；必要时增大 `jitter_target_ms` |
 | `decode.jitter_late` / `jitter_stale` 增长 | 播放头跑在包前面：包到晚了被判过期，或队首包已被播放头越过 | 增大 `jitter_target_ms`；检查对端发包节奏 |
-| `decode.jitter_overflows` 增长且 `jitter_pending_packets` 长期等于容量 | 队列被过期包占满，新包全被丢掉 | 0.1.0 起会自动丢弃过期队首；若仍增长说明网络抖动超出缓冲能力 |
+| `decode.jitter_overflows` 增长且 `jitter_pending_packets` 长期等于容量 | 队列被撑到容量上限，新包全被丢掉 | 0.1.0 起超过「目标深度 + 2 帧」就裁掉最旧的包（计入 `jitter_trimmed`）；若 `overflows` 仍增长说明连容量上限都装不下 |
+| `decode.jitter_trimmed` 增长 | 队列被主动裁到目标深度（丢最旧、保最新） | 正常现象；持续高速增长说明对端发包节奏不匀，看 `receive.inter_arrival_ms` |
 | `decode.jitter_resyncs` 频繁增长 | 播放头反复与队列脱节 | 增大 `jitter_target_ms`；查 Wi-Fi 丢包与突发 |
-| `playback.underruns` 增长 或 `playback.ring_depth_ms ≈ 0` | 播放侧欠载 | 提高设备缓冲（默认垫底 45 ms）；关闭抢占声卡的程序 |
+| `playback.frames_per_sec` 明显低于 50 且 `playback.underruns` 增长 | 播放侧欠载 | 提高设备缓冲（默认垫底 45 ms）；关闭抢占声卡的程序 |
+| `playback.frames = 0` 且 `playback.underruns = 0`，但路由里播放设备是 `ok` | 设备开着但没有任何源往里写（空闲） | 正常状态；空闲期的回调读空不计欠载 |
 | `loop_stats.slow_ticks > 0` 且 `longest_stall_ms > 200` | 会话线程被拖慢（这一级就是根因） | 报告里 `longest_stall_stage` 指出是哪一级；移动端已不再周期性枚举设备、状态写盘也已移出音频线程 |
 
 报告里的「采集帧率」正常应等于 `1000 / frame_ms`（20 ms 帧 = 50 帧/秒）；「播放帧率」「解码
@@ -102,6 +104,36 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 是否收敛、`playback.underruns` 是否归零、`send.packets_per_sec`（对端）与
 `clients[].seq_jumps`（对端序号是否连续）。
 
+### 3.3 实测案例：每 200 ms 一次约 50 ms 停顿（2026-12-31）
+
+上一轮的修复解决了「永久 PLC」，音质已经能听清，但听感变成明显的周期性停顿。同一批两份报告：
+
+| 指标 | 电脑端（69.1 s） | 手机端（42.2 s） |
+|---|---|---|
+| `decode.jitter_overflows` | **1337**（收到 2795 包，48%） | — |
+| `decode.jitter_missing` | 1324 | — |
+| `decode.jitter_pending_packets` | 13（容量 16 = 320 ms） | — |
+| `decode.conceal_ratio` | 47.8%（正常 1445 / FEC 398 / PLC 926） | 0% |
+| `playback.frames_per_sec` | **40.0**（设备需要 50） | 0 |
+| `playback.underruns` | 1363（≈ 20 次/秒） | 2344（但 `frames = 0`） |
+| `capture.processing_ms` p50/p95/max | — | 2.42 / 12.65 / **18.66** ms |
+
+两条独立线索拼出同一个 200 ms 周期：
+
+1. **溢出丢的是最新包**：容量满时 `pop_back()` 扔掉刚到的包，等于在播放头正前方挖洞，
+   下一个帧周期必然 PLC。1337 次溢出 ≈ 1324 次缺包，一比一。Wi-Fi 省电把包攒成
+   2–3 个一组（`inter_arrival_ms` min ≈ 0、p95 39 ms）后，每个突发就变成 20–60 ms 静音。
+2. **缓冲一空播放时钟就停**：栈一空 `pop` 返回 `None`，一帧都不产出 → 播放侧只有
+   40 帧/秒，声卡回调读空后把 45 ms 垫底静音插进播放流——这正是「一次约 50 ms」的停顿。
+
+手机端另有独立的放大器：AEC 在没有远端参考（`aec.delay_ms = 0`、`erle_db = 0`）时仍在跑
+NLMS，`processing_ms` 最高 18.66 ms / 帧（一帧只有 20 ms），把采集与发包节奏挤成突发。
+
+对应修复：队列超过「目标深度 + 2 帧」裁掉最旧的包（`jitter_trimmed`）；缓冲空时播放时钟
+照常推进并输出补偿帧（对端静默 > 400 ms 才停表）；空闲播放设备不再计入欠载；AEC 没有
+远端参考时原样透传。修复后应看：`playback.frames_per_sec ≈ 50`、`playback.underruns`
+不增长、`jitter_overflows` 停止增长、`jitter_pending_packets` 稳定在 2–6 包。
+
 
 ## 4. 网络问题
 
@@ -121,6 +153,8 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 | `aec bench` p95 超过 16 ms | 换轻量模型（`v1.4-AEC 2.7K`）或关闭 AEC；`--gpu` 仅在 CUDA 可用时有帮助 |
 | `--gpu` 但后端仍是 cpu | 无 NVIDIA/CUDA 运行时，自动回退属预期行为 |
 | 启动即报设备忙 | 其他程序独占设备；改用共享模式或换设备 |
+| `aec.enabled = true` 但 `aec.erle_db` 为 `null` | 远端参考里一直没有声音，AEC 处于透传（不消耗算力）；有参考后自动切回处理 |
+| `capture.processing_ms` p95 接近 20 ms | 处理链吃掉了整帧预算：AEC 后端太重，换轻量模型或关闭 AEC |
 
 ## 6. 日志与提交问题
 

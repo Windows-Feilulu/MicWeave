@@ -213,32 +213,58 @@ mod tests {
         (format, packets)
     }
 
+    /// 按 20 ms 节拍喂包并按帧收口拉取。
+    ///
+    /// 真实会话里包是陆续到达的；一次性推 10 个包等于 200 ms 的突发，会被「超目标深度裁剪」
+    /// 当成网络积压丢掉最旧的一段。这里模拟正常的到达节奏，`lost` 里的序号不发。
+    fn run_stream(
+        rx: &mut ReceiverPipeline,
+        packets: &[Vec<u8>],
+        lost: &[usize],
+        count: usize,
+    ) -> Vec<PullResult> {
+        let mut out = [0.0f32; 960];
+        let mut results = Vec::new();
+        let mut sent = 0usize;
+        let mut now = 0.0;
+        while results.len() < count && now < 2_000.0 {
+            while sent < packets.len() && now >= sent as f64 * 20.0 {
+                if !lost.contains(&sent) {
+                    rx.push(
+                        sent as u32,
+                        sent as u64 * 960,
+                        FrameType::Opus,
+                        packets[sent].clone(),
+                        now,
+                    );
+                }
+                sent += 1;
+            }
+            if let Some(r) = rx.pull(now, &mut out) {
+                if r.kind != DecodeKind::Normal {
+                    assert!(
+                        power_db(&out) > -70.0,
+                        "concealed frame should not be silent"
+                    );
+                }
+                assert!(out.iter().all(|x| x.is_finite()));
+                results.push(r);
+            }
+            now += 1.0;
+        }
+        results
+    }
+
     #[test]
     fn decodes_clean_stream_in_order() {
         let (format, packets) = encode_stream(10);
         let mut rx = ReceiverPipeline::new(format, 20, 60, 40, 80, true).unwrap();
-        for (i, p) in packets.iter().enumerate() {
-            rx.push(
-                i as u32,
-                i as u64 * 960,
-                FrameType::Opus,
-                p.clone(),
-                i as f64 * 20.0,
-            );
-        }
-        let mut out = [0.0f32; 960];
-        let mut total = 0usize;
-        let mut normal = 0;
-        let mut now = 0.0;
-        while now < 400.0 {
-            if let Some(r) = rx.pull(now, &mut out) {
-                total += r.samples;
-                if r.kind == DecodeKind::Normal {
-                    normal += 1;
-                }
-            }
-            now += 1.0;
-        }
+        let results = run_stream(&mut rx, &packets, &[], 10);
+        let normal = results
+            .iter()
+            .filter(|r| r.kind == DecodeKind::Normal)
+            .count();
+        let total: usize = results.iter().map(|r| r.samples).sum();
         assert_eq!(normal, 10);
         assert_eq!(total, 9600);
         assert_eq!(rx.stats().plc, 0);
@@ -248,36 +274,9 @@ mod tests {
     fn missing_frame_is_concealed_or_recovered() {
         let (format, packets) = encode_stream(10);
         let mut rx = ReceiverPipeline::new(format, 20, 60, 40, 80, true).unwrap();
-        for (i, p) in packets.iter().enumerate() {
-            if i == 5 {
-                continue; // simulate loss of seq 5
-            }
-            rx.push(
-                i as u32,
-                i as u64 * 960,
-                FrameType::Opus,
-                p.clone(),
-                i as f64 * 20.0,
-            );
-        }
-        let mut out = [0.0f32; 960];
-        let mut frames = 0usize;
-        let mut kinds = Vec::new();
-        let mut now = 0.0;
-        while now < 450.0 {
-            if let Some(r) = rx.pull(now, &mut out) {
-                frames += 1;
-                kinds.push(r.kind);
-                assert_eq!(r.samples, 960);
-                assert!(out.iter().all(|x| x.is_finite()));
-                assert!(
-                    power_db(&out) > -70.0,
-                    "concealed frame should not be silent"
-                );
-            }
-            now += 1.0;
-        }
-        assert_eq!(frames, 10, "kinds={kinds:?}");
+        let results = run_stream(&mut rx, &packets, &[5], 10);
+        let kinds: Vec<DecodeKind> = results.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds.len(), 10, "kinds={kinds:?}");
         assert!(
             kinds[5] == DecodeKind::Fec || kinds[5] == DecodeKind::Plc,
             "expected FEC/PLC for lost frame, got {:?}",
@@ -291,27 +290,8 @@ mod tests {
     fn plc_only_when_fec_disabled() {
         let (format, packets) = encode_stream(6);
         let mut rx = ReceiverPipeline::new(format, 20, 60, 40, 80, false).unwrap();
-        for (i, p) in packets.iter().enumerate() {
-            if i == 3 {
-                continue;
-            }
-            rx.push(
-                i as u32,
-                i as u64 * 960,
-                FrameType::Opus,
-                p.clone(),
-                i as f64 * 20.0,
-            );
-        }
-        let mut out = [0.0f32; 960];
-        let mut kinds = Vec::new();
-        let mut now = 0.0;
-        while now < 300.0 {
-            if let Some(r) = rx.pull(now, &mut out) {
-                kinds.push(r.kind);
-            }
-            now += 1.0;
-        }
+        let results = run_stream(&mut rx, &packets, &[3], 6);
+        let kinds: Vec<DecodeKind> = results.iter().map(|r| r.kind).collect();
         assert_eq!(kinds.len(), 6);
         assert_eq!(kinds[3], DecodeKind::Plc);
         assert_eq!(rx.stats().plc, 1);

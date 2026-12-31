@@ -5,6 +5,11 @@
 # 若 job 长时间停在 "Waiting for a runner to pick up this job..."，那不是这里标签的问题
 # （所有标签会同时排队），请检查账户侧：Billing/spending limit、账号 Actions 限制、
 # 或为该仓库配置 self-hosted runner。
+#
+# Action 版本（2026-12-31 核对，全部以 Node 24 运行，消除 "Node.js 20 is deprecated" 警告）：
+#   actions/checkout@v7、actions/setup-java@v6、actions/upload-artifact@v6、
+#   android-actions/setup-android@v4、gradle/actions/setup-gradle@v6。
+# 三份工作流（ci.yml / android.yml / release.yml）统一使用同一批版本，升级时请一起改。
 name: CI
 
 on:
@@ -27,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -38,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -66,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install audio and GUI build dependencies

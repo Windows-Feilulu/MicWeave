@@ -11,6 +11,10 @@
 #
 # 签名：仓库不存放任何密钥。要出签名 release 包，请把 keystore 放进 CI secret 并以
 # `MICWEAVE_KEYSTORE` 等四个环境变量注入（见 docs/platform-matrix.md 5.4）。
+#
+# Action 版本（2026-12-31 核对，全部以 Node 24 运行）：checkout@v7、setup-java@v6、
+# setup-android@v4、setup-gradle@v6、upload-artifact@v6。各 action 的输入名未变
+# （java-version/distribution、packages、gradle-version、name/path/if-no-files-found）。
 
 on:
   workflow_call:
@@ -29,7 +33,7 @@ jobs:
     # SDK/NDK 下载 + opus 交叉编译 + Gradle 打包，留足余量；异常时不要挂太久。
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,7 +43,7 @@ jobs:
         with:
           key: android
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -47,7 +51,7 @@ jobs:
       # setup-android 默认会尝试安装已下线的 "tools" 包，sdkmanager 会报
       # `Warning: Failed to find package 'tools'` 并以退出码 1 结束整个 job。
       # 显式只装 platform-tools，其余包在下一步按版本安装。
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           packages: "platform-tools"
 
@@ -92,7 +96,7 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.7"
 
@@ -110,7 +114,7 @@ jobs:
                 app/build/outputs/bundle/release/*.aab
           "$aapt2" dump badging app/build/outputs/apk/debug/*.apk | head -n 3
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: micweave-android
           path: |

@@ -1,4 +1,4 @@
-//! 管线诊断：把「采集 → 处理 → 编码 → 发送 → 接收 → 解码 → 播放」每一级的实时指标
+﻿//! 管线诊断：把「采集 → 处理 → 编码 → 发送 → 接收 → 解码 → 播放」每一级的实时指标
 //! 聚合成一份结构化的快照。
 //!
 //! 存在的理由很具体：手机作为客户端时听感断断续续，仅凭「有声音 / 没声音」无法判断
@@ -94,6 +94,7 @@ pub fn empty_diagnostics(frame_ms: usize) -> PipelineDiagnostics {
             jitter_late: 0,
             jitter_stale: 0,
             jitter_resyncs: 0,
+            jitter_trimmed: 0,
             jitter_pending_packets: 0,
             jitter_head_offset_frames: None,
         },
@@ -207,6 +208,8 @@ pub struct DecodeDiag {
     pub jitter_late: u64,
     pub jitter_stale: u64,
     pub jitter_resyncs: u64,
+    /// 队列深度超过目标后被主动裁掉的「最旧」包数（播放头直接跳过，不计缺包）。
+    pub jitter_trimmed: u64,
     /// 队列里待播的包数与队首相对播放头的偏移（帧）。
     pub jitter_pending_packets: usize,
     pub jitter_head_offset_frames: Option<i32>,
@@ -317,6 +320,7 @@ pub struct PipelineProbe {
     jitter_late: u64,
     jitter_stale: u64,
     jitter_resyncs: u64,
+    jitter_trimmed: u64,
     jitter_pending: usize,
     jitter_head_offset: Option<i32>,
     // ---- 播放 ----
@@ -394,6 +398,7 @@ impl PipelineProbe {
             jitter_late: 0,
             jitter_stale: 0,
             jitter_resyncs: 0,
+            jitter_trimmed: 0,
             jitter_pending: 0,
             jitter_head_offset: None,
             play_frames: 0,
@@ -546,6 +551,7 @@ impl PipelineProbe {
         self.jitter_late = stats.late;
         self.jitter_stale = stats.stale;
         self.jitter_resyncs = stats.resyncs;
+        self.jitter_trimmed = stats.trimmed;
         self.jitter_pending = pending;
         self.jitter_head_offset = head_offset;
     }
@@ -659,6 +665,7 @@ impl PipelineProbe {
             jitter_late: self.jitter_late,
             jitter_stale: self.jitter_stale,
             jitter_resyncs: self.jitter_resyncs,
+            jitter_trimmed: self.jitter_trimmed,
             jitter_pending_packets: self.jitter_pending,
             jitter_head_offset_frames: self.jitter_head_offset,
         };
@@ -688,6 +695,7 @@ impl PipelineProbe {
             &decode_diag,
             &playback_diag,
             &loop_diag,
+            self.frame_ms as f64,
         );
 
         self.last_snapshot = now;
@@ -720,6 +728,7 @@ fn verdict(
     decode: &DecodeDiag,
     playback: &PlaybackDiag,
     loop_stats: &LoopDiag,
+    frame_ms: f64,
 ) -> String {
     if capture.enabled && capture.frames > 0 {
         if capture.realtime_ratio > 0.0 && capture.realtime_ratio < 0.85 {
@@ -762,7 +771,7 @@ fn verdict(
     }
     if receive.packets > 0 && decode.conceal_ratio > 0.3 {
         return format!(
-            "传输丢包/播放头脱节：解码 {:.0}% 的帧靠 FEC/PLC 补出来（正常 {} / FEC {} / PLC {}）；抖动缓冲：入队 {}、重复 {}、过期 {}、队首过期 {}、溢出 {}、重对齐 {}，当前队列 {} 包、队首偏移 {} 帧",
+            "传输丢包/播放头脱节：解码 {:.0}% 的帧靠 FEC/PLC 补出来（正常 {} / FEC {} / PLC {}）；抖动缓冲：入队 {}、重复 {}、过期 {}、队首过期 {}、溢出 {}、裁剪 {}、重对齐 {}，当前队列 {} 包（{:.0} ms）、队首偏移 {} 帧",
             decode.conceal_ratio * 100.0,
             decode.normal,
             decode.fec,
@@ -772,15 +781,18 @@ fn verdict(
             decode.jitter_late,
             decode.jitter_stale,
             decode.jitter_overflows,
+            decode.jitter_trimmed,
             decode.jitter_resyncs,
             decode.jitter_pending_packets,
+            decode.jitter_pending_packets as f64 * frame_ms,
             decode
                 .jitter_head_offset_frames
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into()),
         );
     }
-    if playback.underruns > 0 && (playback.frames > 0 || playback.underruns > 2) {
+    // 播放设备只是「开着但没人往里写」时，回调读空是正常空闲，不是欠载。
+    if playback.underruns > 0 {
         return format!(
             "播放侧欠载：硬件回调读空 {} 次，播放缓冲深度 {:.0} ms（{:.2} 帧/秒）",
             playback.underruns, playback.ring_depth_ms, playback.frames_per_sec
@@ -895,6 +907,21 @@ mod tests {
         let snap = p.snapshot(true);
         assert!(snap.verdict.contains("播放侧欠载"), "{}", snap.verdict);
         assert!((snap.playback.ring_depth_ms - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn idle_sink_is_not_reported_as_underrun() {
+        let mut p = probe();
+        // 设备开着但没有任何源往里写：帧数 0、欠载也不再累计 → 不应把结论指向播放侧。
+        p.playback_health(0, 0);
+        p.played(0, Duration::from_micros(0), 0);
+        p.capture_enabled_secs = 1.0;
+        for _ in 0..50 {
+            p.capture_frame(Instant::now());
+            p.capture_samples(960);
+        }
+        let snap = p.snapshot(true);
+        assert!(!snap.verdict.contains("播放侧欠载"), "{}", snap.verdict);
     }
 
     #[test]

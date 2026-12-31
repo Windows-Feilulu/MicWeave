@@ -23,6 +23,16 @@ const LATE_GRACE_MS: f64 = 15.0;
 /// 这里给它一个上限：连续补偿 10 帧（200 ms）就把头对齐到队首，宁可丢一段也不再永久走 PLC。
 const RESYNC_AFTER_MISSING: u32 = 10;
 
+/// 队列已经空了（包还没到）时，最多继续补偿多久。
+///
+/// 播放时钟**不能**因为缓冲空就停：下游是「弹出一帧就写一帧给设备」，时钟一停，写入速率
+/// 就低于设备消耗速率，声卡回调读空 → 垫底静音被插入，听感是周期性停顿。实测报告里
+/// 播放 2769 帧 / 69.1 s = 40 帧/秒（设备需要 50 帧/秒）、欠载 1363 次、一次听感
+/// 「约 50 ms 停顿」正好是垫底静音的深度——这就是 200 ms 周期的直接来源。
+///
+/// 但对端真的走了之后不能无限补偿（Opus PLC 会一直跑），超过这个时间就停表等新包重新锚定。
+const CONCEAL_WHILE_STARVED_MS: f64 = 400.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct JitterPacket {
     pub seq: u32,
@@ -63,6 +73,8 @@ pub struct JitterStats {
     pub stale: u64,
     /// 连续补偿过多后强制重新对齐播放头的次数。
     pub resyncs: u64,
+    /// 队列深度超过目标后被主动裁掉的「最旧」包数（播放头直接跳过，不计缺包）。
+    pub trimmed: u64,
     pub jitter_ms: f64,
     pub target_delay_ms: f64,
     pub current_depth_ms: f64,
@@ -76,7 +88,6 @@ pub struct JitterBuffer {
     max_packets: usize,
     queue: VecDeque<JitterPacket>,
     next_seq: Option<u32>,
-    playout_started_at_ms: Option<f64>,
     scheduled_at_ms: Option<f64>,
     last_transit: Option<f64>,
     jitter_ms: f64,
@@ -86,6 +97,8 @@ pub struct JitterBuffer {
     highest_seq: Option<u32>,
     /// 连续补偿（PLC）的帧数，用于触发 [`RESYNC_AFTER_MISSING`]。
     missing_streak: u32,
+    /// 最近一次收到包的时刻，用于判断「缓冲空是暂时缺包还是对端已经走了」。
+    last_packet_at_ms: Option<f64>,
 }
 
 impl JitterBuffer {
@@ -109,7 +122,6 @@ impl JitterBuffer {
             max_packets: ((max / frame_ms).ceil() as usize + 8).max(16),
             queue: VecDeque::with_capacity(64),
             next_seq: None,
-            playout_started_at_ms: None,
             scheduled_at_ms: None,
             last_transit: None,
             jitter_ms: 0.0,
@@ -117,6 +129,7 @@ impl JitterBuffer {
             stats: JitterStats::default(),
             highest_seq: None,
             missing_streak: 0,
+            last_packet_at_ms: None,
         }
     }
 
@@ -128,13 +141,20 @@ impl JitterBuffer {
         self.target_delay_ms
     }
 
-    /// Current adaptive buffering depth in milliseconds (target + observed queue latency).
+    /// 队列里真实排队的时长（毫秒）。
+    ///
+    /// 这是「还没播出去的包一共多少毫秒」，也是端到端延迟里能优化的那部分。
+    /// 旧实现返回的是「播放时刻减去当前时刻再加目标深度」，恒等于目标深度，
+    /// 看不出队列是不是已经顶到容量上限。
     pub fn current_depth_ms(&self) -> f64 {
-        self.stats.current_depth_ms
+        self.queue.len() as f64 * self.frame_ms
     }
 
     pub fn stats(&self) -> JitterStats {
-        self.stats
+        let mut stats = self.stats;
+        stats.current_depth_ms = self.current_depth_ms();
+        stats.target_delay_ms = self.target_delay_ms;
+        stats
     }
 
     pub fn len(&self) -> usize {
@@ -162,7 +182,6 @@ impl JitterBuffer {
     pub fn reset(&mut self) {
         self.queue.clear();
         self.next_seq = None;
-        self.playout_started_at_ms = None;
         self.scheduled_at_ms = None;
         self.last_transit = None;
         self.jitter_ms = 0.0;
@@ -170,6 +189,7 @@ impl JitterBuffer {
         self.highest_seq = None;
         self.stats = JitterStats::default();
         self.missing_streak = 0;
+        self.last_packet_at_ms = None;
     }
 
     /// 丢掉播放头已经越过的包。
@@ -198,6 +218,38 @@ impl JitterBuffer {
         (self.target_delay_ms * 0.5).clamp(LATE_GRACE_MS, 60.0)
     }
 
+    /// 队列深度上限（包数）：目标深度向上取整，再加 2 帧余量吸收突发。
+    ///
+    /// 目标 56 ms + 2 帧 = 5 包（100 ms）。余量是为了吸收 Wi-Fi 省电、调度抖动造成的
+    /// 「一次来 2–3 个包」，再多就没有意义了——那只是延迟，不是缓冲能力。
+    fn max_depth_packets(&self) -> usize {
+        let target = (self.target_delay_ms / self.frame_ms).ceil() as usize;
+        (target + 2).clamp(3, self.max_packets)
+    }
+
+    /// 队列超深时裁掉**最旧**的包，并让播放头直接跳过它们。
+    ///
+    /// 旧实现在容量上限处用 `pop_back()` 丢**最新**的包：刚排到时序的包被扔掉，立刻在
+    /// 播放头正前方挖出一个洞，随后必然以一帧 PLC 补上——实测报告里 1337 次溢出几乎
+    /// 一比一对应 1324 次缺包，48% 的帧因此走 FEC/PLC。同时队列长期顶在 320 ms 上限，
+    /// 端到端延迟也永远降不下来。裁最旧的包则只是丢掉「已经过时的一段」，播放头照常前进。
+    fn trim_to_target(&mut self) {
+        let limit = self.max_depth_packets();
+        while self.queue.len() + 1 > limit {
+            let Some(dropped) = self.queue.pop_front() else {
+                break;
+            };
+            self.stats.trimmed += 1;
+            // 播放头跳过被裁掉的包：这是主动裁延迟，不是缺包，不计 missing / PLC。
+            if let Some(next) = self.next_seq {
+                if dropped.seq.wrapping_sub(next) as i32 >= 0 {
+                    self.next_seq = Some(dropped.seq.wrapping_add(1));
+                    self.missing_streak = 0;
+                }
+            }
+        }
+    }
+
     fn update_jitter(&mut self, timestamp: u64, arrival_ms: f64) {
         // Transit time in the sender's media clock domain (ms).
         let media_ms = timestamp as f64 / 48.0; // 48 kHz clock → ms
@@ -217,6 +269,7 @@ impl JitterBuffer {
     /// Insert a packet that arrived at `arrival_ms` (monotonic clock in milliseconds).
     pub fn push(&mut self, packet: JitterPacket, arrival_ms: f64) -> PushOutcome {
         self.stats.packets_received += 1;
+        self.last_packet_at_ms = Some(arrival_ms);
         self.update_jitter(packet.timestamp, arrival_ms);
 
         if let Some(next) = self.next_seq {
@@ -245,7 +298,6 @@ impl JitterBuffer {
                 if gap > 2 {
                     self.next_seq = None;
                     self.scheduled_at_ms = None;
-                    self.playout_started_at_ms = None;
                 }
             }
         }
@@ -253,9 +305,11 @@ impl JitterBuffer {
         // 先清掉永远播不出去的队头，再判断容量：否则队列会被过期包占满，
         // 新的正常包全部记成溢出（实测单次会话 8168 次溢出里绝大部分都是这种假溢出）。
         self.drop_stale_head();
+        // 深度超过目标就裁最旧的包（而不是丢最新包），见 `trim_to_target`。
+        self.trim_to_target();
         let overflow = self.queue.len() >= self.max_packets;
         if overflow {
-            self.queue.pop_back();
+            self.queue.pop_front();
             self.stats.overflows += 1;
         }
         // Ordered insertion by sequence number (after making room).
@@ -266,9 +320,6 @@ impl JitterBuffer {
             .unwrap_or(self.queue.len())
             .min(self.queue.len());
         self.queue.insert(pos, packet);
-        if self.queue.len() > self.max_packets {
-            self.queue.pop_back();
-        }
         if !overflow {
             PushOutcome::Accepted
         } else {
@@ -283,43 +334,40 @@ impl JitterBuffer {
 
     /// Release the next packet if the playout schedule allows it.
     ///
-    /// Returns `None` while waiting for the initial playout delay or when the buffer is empty.
+    /// Returns `None` while waiting for the initial playout delay. **缓冲空不是「不产出」**：
+    /// 只要还在播放（已经锚定过）且对端没走，每个帧周期都会给出一帧（`Ready` 或 `Missing`），
+    /// 这样下游才能稳定地拿到 50 帧/秒。
     pub fn pop(&mut self, now_ms: f64) -> Option<PopEvent> {
-        if self.queue.is_empty() {
-            // Reset playout scheduling so a new burst starts with a full delay margin.
-            self.playout_started_at_ms = None;
-            if self.next_seq.is_some() && self.scheduled_at_ms.is_none() {
-                // Keep next_seq to detect late duplicates across short gaps.
-            }
-            return None;
-        }
-
         if self.next_seq.is_none() {
             // First packet after reset: anchor the schedule.
-            let first = self.queue.front().unwrap().seq;
+            let first = self.queue.front()?.seq;
             self.next_seq = Some(first);
-            self.playout_started_at_ms = Some(now_ms);
             self.scheduled_at_ms = Some(now_ms + self.target_delay_ms);
             self.stats.target_delay_ms = self.target_delay_ms;
-        }
-        // 队头已经在播放头之前：这些包永远播不出来，直接丢弃，
-        // 不能留在这里占满容量（否则整场会话都会走 PLC）。
-        self.drop_stale_head();
-        if self.queue.is_empty() {
-            self.playout_started_at_ms = None;
-            return None;
         }
         let scheduled = self.scheduled_at_ms?;
         if now_ms < scheduled {
             return None;
         }
+        // 队头已经在播放头之前：这些包永远播不出来，直接丢弃，
+        // 不能留在这里占满容量（否则整场会话都会走 PLC）。
+        self.drop_stale_head();
         let next = self.next_seq.unwrap();
-        if self.queue.front().map(|p| p.seq) != Some(next) && now_ms < scheduled + self.grace_ms() {
+        if self.queue.is_empty() {
+            // 缓冲被掏空：包还没到。播放时钟照常推进并给出补偿帧，否则声卡回调读空、
+            // 垫底静音被插入，就成了周期性停顿；对端真的走了才停表（见常量注释）。
+            let idle = now_ms - self.last_packet_at_ms.unwrap_or(now_ms);
+            if idle > CONCEAL_WHILE_STARVED_MS {
+                self.stop_playout();
+                return None;
+            }
+        } else if self.queue.front().map(|p| p.seq) != Some(next)
+            && now_ms < scheduled + self.grace_ms()
+        {
             // The expected packet is missing from the head but may still be in flight:
             // wait out the grace window before emitting a concealment event.
             return None;
         }
-        self.stats.current_depth_ms = (scheduled - now_ms).max(0.0) + self.target_delay_ms;
 
         let event = if self.queue.front().map(|p| p.seq) == Some(next) {
             let pkt = self.queue.pop_front().unwrap();
@@ -335,9 +383,12 @@ impl JitterBuffer {
             if self.missing_streak >= RESYNC_AFTER_MISSING {
                 // 连续补偿太多，说明播放头已经和队列脱节：对齐到队首，
                 // 让下一个 tick 直接把真实音频播出去，而不是继续无限补偿。
-                self.next_seq = self.queue.front().map(|p| p.seq);
+                // 队列本身就是空的（对端断流）时没有「队首」可对齐，保持推进即可。
+                if let Some(head) = self.queue.front().map(|p| p.seq) {
+                    self.next_seq = Some(head);
+                    self.stats.resyncs += 1;
+                }
                 self.missing_streak = 0;
-                self.stats.resyncs += 1;
             }
             PopEvent::Missing { seq: next }
         };
@@ -347,10 +398,16 @@ impl JitterBuffer {
         let mut next_time = scheduled + self.frame_ms;
         if next_time < now_ms - self.target_delay_ms {
             next_time = now_ms + self.frame_ms;
-            self.stats.current_depth_ms = self.target_delay_ms;
         }
         self.scheduled_at_ms = Some(next_time);
         Some(event)
+    }
+
+    /// 停止播放时钟（对端已经不再发数据）。
+    fn stop_playout(&mut self) {
+        self.scheduled_at_ms = None;
+        self.next_seq = None;
+        self.missing_streak = 0;
     }
 }
 
@@ -374,15 +431,11 @@ mod tests {
         for seq in 0..5 {
             jb.push(pkt(seq), seq as f64 * 20.0);
         }
-        let mut released = Vec::new();
-        let mut now = 0.0;
-        while now < 300.0 {
-            if let Some(PopEvent::Ready(p)) = jb.pop(now) {
-                released.push(p.seq);
-            }
-            now += 1.0;
-        }
-        assert_eq!(released, vec![0, 1, 2, 3, 4]);
+        let events = collect(&mut jb, 5);
+        assert_eq!(
+            events,
+            vec!["ready0", "ready1", "ready2", "ready3", "ready4"]
+        );
         assert_eq!(jb.stats().missing, 0);
         assert_eq!(jb.stats().released, 5);
     }
@@ -394,19 +447,25 @@ mod tests {
         jb.push(pkt(2), 21.0);
         jb.push(pkt(1), 25.0); // arrives late but before playout
         assert!(jb.stats().reordered >= 1);
-        let mut released = Vec::new();
-        let mut missing = 0;
-        let mut now = 0.0;
-        while now < 200.0 {
-            match jb.pop(now) {
-                Some(PopEvent::Ready(p)) => released.push(p.seq),
-                Some(PopEvent::Missing { .. }) => missing += 1,
+        let events = collect(&mut jb, 3);
+        assert_eq!(events, vec!["ready0", "ready1", "ready2"]);
+        assert_eq!(jb.stats().missing, 0);
+    }
+
+    /// 逐步推进播放时钟直到收集到 `count` 个事件（自适应目标深度会改变具体毫秒数，
+    /// 因此不能按固定的毫秒边界断言）。
+    fn collect(jb: &mut JitterBuffer, count: usize) -> Vec<String> {
+        let mut events = Vec::new();
+        let mut now = 0u32;
+        while events.len() < count && now < 400 {
+            match jb.pop(now as f64) {
+                Some(PopEvent::Ready(p)) => events.push(format!("ready{}", p.seq)),
+                Some(PopEvent::Missing { seq }) => events.push(format!("missing{seq}")),
                 None => {}
             }
-            now += 1.0;
+            now += 1;
         }
-        assert_eq!(released, vec![0, 1, 2]);
-        assert_eq!(missing, 0);
+        events
     }
 
     #[test]
@@ -415,44 +474,16 @@ mod tests {
         jb.push(pkt(0), 0.0);
         jb.push(pkt(2), 40.0);
         jb.push(pkt(3), 60.0);
-        let mut events = Vec::new();
-        let mut now = 0.0;
-        while now < 250.0 {
-            match jb.pop(now) {
-                Some(PopEvent::Ready(p)) => events.push(format!("ready{}", p.seq)),
-                Some(PopEvent::Missing { seq }) => events.push(format!("missing{seq}")),
-                None => {}
-            }
-            now += 1.0;
-        }
+        let events = collect(&mut jb, 4);
         assert_eq!(events, vec!["ready0", "missing1", "ready2", "ready3"]);
         // Sequence 1 never arrived: it must be reported exactly once as missing.
         let mut jb2 = JitterBuffer::new(20, 40, 40, 80);
         jb2.push(pkt(0), 0.0);
         jb2.push(pkt(1), 20.0);
         jb2.push(pkt(3), 60.0);
-        let mut ev2 = Vec::new();
-        let mut now = 0.0;
-        while now < 250.0 {
-            match jb2.pop(now) {
-                Some(PopEvent::Ready(p)) => ev2.push(format!("ready{}", p.seq)),
-                Some(PopEvent::Missing { seq }) => ev2.push(format!("missing{seq}")),
-                None => {}
-            }
-            now += 1.0;
-        }
+        let ev2 = collect(&mut jb2, 4);
         assert_eq!(ev2, vec!["ready0", "ready1", "missing2", "ready3"]);
         assert_eq!(jb2.stats().missing, 1);
-    }
-
-    fn drain(jb: &mut JitterBuffer, from: u32, to: u32, events: &mut Vec<String>) {
-        for now in from..=to {
-            match jb.pop(now as f64) {
-                Some(PopEvent::Ready(p)) => events.push(format!("ready{}", p.seq)),
-                Some(PopEvent::Missing { seq }) => events.push(format!("missing{seq}")),
-                None => {}
-            }
-        }
     }
 
     #[test]
@@ -461,10 +492,22 @@ mod tests {
         jb.push(pkt(0), 0.0);
         jb.push(pkt(2), 21.0); // seq 1 is still in flight
         let mut events = Vec::new();
-        drain(&mut jb, 0, 70, &mut events);
-        // 8 ms after its 60 ms deadline: inside the grace window, so it must still play.
-        jb.push(pkt(1), 68.0);
-        drain(&mut jb, 71, 200, &mut events);
+        let mut now = 0u32;
+        let mut pushed = false;
+        while events.len() < 3 && now < 400 {
+            // 8 ms after its deadline: inside the grace window, so it must still play.
+            if !pushed && now == 68 {
+                jb.push(pkt(1), 68.0);
+                pushed = true;
+            }
+            if let Some(ev) = jb.pop(now as f64) {
+                events.push(match ev {
+                    PopEvent::Ready(p) => format!("ready{}", p.seq),
+                    PopEvent::Missing { seq } => format!("missing{seq}"),
+                });
+            }
+            now += 1;
+        }
         assert_eq!(events, vec!["ready0", "ready1", "ready2"]);
         assert_eq!(jb.stats().missing, 0);
     }
@@ -552,16 +595,21 @@ mod tests {
     #[test]
     fn long_missing_streak_resyncs_to_the_head() {
         let mut jb = JitterBuffer::new(20, 40, 40, 80);
-        // 队列里先有 0..2，紧接着又来了 100..109：队列非空，所以不会触发「空队列重锚」，
-        // 播放头只能在补了 3..12 之后靠 RESYNC 追上队首。
-        for seq in 0..3 {
-            jb.push(pkt(seq), 0.0);
-        }
-        for seq in 100..110 {
-            jb.push(pkt(seq), 0.0);
-        }
-        let mut kinds = Vec::new();
+        // 先锚定并播出 seq 0，让播放头走到 1。
+        jb.push(pkt(0), 0.0);
         let mut now = 0.0;
+        while now < 200.0 {
+            match jb.pop(now) {
+                Some(PopEvent::Ready(p)) if p.seq == 0 => break,
+                _ => {}
+            }
+            now += 1.0;
+        }
+        // 队列里还有一个 2（队列非空，所以 100 到来时不会触发「空队列重锚」），
+        // 之后 100 远在播放头之外：只能在连补 3..12 之后靠 RESYNC 追上队首。
+        jb.push(pkt(2), now);
+        jb.push(pkt(100), now);
+        let mut kinds = Vec::new();
         for _ in 0..30 {
             now += 20.0;
             if let Some(ev) = jb.pop(now) {
@@ -571,25 +619,106 @@ mod tests {
                 });
             }
         }
-        let first_missing = kinds.iter().position(|k| k.starts_with("missing"));
-        let missing_run = first_missing
-            .and_then(|i| kinds.iter().skip(i).position(|k| k.starts_with("ready")))
-            .unwrap_or(usize::MAX);
+        let mut run = 0usize;
+        let mut longest = 0usize;
+        for kind in &kinds {
+            if kind.starts_with("missing") {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
         assert!(
-            missing_run <= RESYNC_AFTER_MISSING as usize,
-            "no resync after {missing_run} concealment frames: {kinds:?}"
+            longest <= RESYNC_AFTER_MISSING as usize,
+            "{longest} concealment frames in a row without resync: {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|k| k == "ready100"),
+            "播放头没有对齐到队首: {kinds:?}"
         );
         assert!(jb.stats().resyncs >= 1, "kinds={kinds:?}");
     }
 
+    /// 队列深度必须被裁回目标附近，而不是顶在容量上限（320 ms）后靠「丢最新包」维持。
     #[test]
-    fn capacity_overflow_drops_oldest() {
+    fn deep_buffer_is_trimmed_to_target_depth() {
         let mut jb = JitterBuffer::new(20, 40, 40, 40);
         for seq in 0..200u32 {
             jb.push(pkt(seq), seq as f64);
         }
-        // capacity = ceil(max_delay/frame) + 8, minimum 16
-        assert!(jb.len() <= 16, "len {}", jb.len());
-        assert!(jb.stats().overflows > 0);
+        // 目标 40 ms = 2 包，上限 = 目标 + 2 帧 = 4 包（80 ms）。
+        assert!(jb.len() <= 4, "len {}", jb.len());
+        assert_eq!(jb.stats().overflows, 0, "不该再靠容量溢出丢包");
+        assert!(jb.stats().trimmed >= 190, "trimmed {}", jb.stats().trimmed);
+    }
+
+    /// 回归：队列很深的时候来一批突发包，必须丢「最旧」的。
+    ///
+    /// 旧实现（`pop_back`）丢的是刚到的包，每丢一个就在播放头正前方挖一个洞，
+    /// 随后必然以一帧 PLC 补上——实测报告里 1337 次溢出对应 1324 次缺包、48% 的帧
+    /// 靠 FEC/PLC 补出来。裁最旧的包之后，剩下的包序号必须是连号的。
+    #[test]
+    fn burst_while_deep_does_not_punch_holes_in_the_playhead() {
+        let mut jb = JitterBuffer::new(20, 40, 40, 160);
+        jb.push(pkt(0), 0.0);
+        let mut now = 0.0;
+        while now < 200.0 {
+            match jb.pop(now) {
+                Some(PopEvent::Ready(p)) if p.seq == 0 => break,
+                _ => {}
+            }
+            now += 1.0;
+        }
+        // 25 个包一次性到达（Wi-Fi 省电/调度造成的突发）。
+        for seq in 1..26 {
+            jb.push(pkt(seq), now);
+        }
+        // 突发会把自适应目标抬到上限 80 ms，此时队列上限是 6 包（120 ms），而不是容量 16 包。
+        assert!(jb.pending() <= 6, "队列没有裁到目标深度: {}", jb.pending());
+        let mut seqs = Vec::new();
+        for _ in 0..jb.pending() {
+            now += 20.0;
+            match jb.pop(now) {
+                Some(PopEvent::Ready(p)) => seqs.push(p.seq),
+                other => panic!("突发之后不该有补偿帧: {other:?}"),
+            }
+        }
+        assert!(seqs.len() >= 3, "队列里的包没有全部播出: {seqs:?}");
+        assert!(
+            seqs.windows(2).all(|w| w[1] == w[0] + 1),
+            "播放序列出现空洞: {seqs:?}"
+        );
+        assert_eq!(jb.stats().missing, 0);
+    }
+
+    /// 回归：缓冲被掏空时播放时钟必须继续走。
+    ///
+    /// 旧实现只要队列空就返回 `None`、一帧都不产出，下游写入速率因此低于设备消耗速率
+    /// （实测 2769 帧 / 69.1 s = 40 帧/秒，而设备需要 50 帧/秒），声卡回调读空后把
+    /// 45 ms 的垫底静音插进播放流，听感就是「每 200 ms 一次约 50 ms 停顿」。
+    #[test]
+    fn playout_clock_keeps_running_when_the_buffer_runs_dry() {
+        let mut jb = JitterBuffer::new(20, 40, 40, 80);
+        jb.push(pkt(0), 0.0);
+        let mut frames = 0;
+        let mut now = 0.0;
+        while now < 240.0 {
+            if jb.pop(now).is_some() {
+                frames += 1;
+            }
+            now += 1.0;
+        }
+        assert_eq!(frames, 10, "空缓冲期间播放时钟停了");
+        // 对端真的走了（> 400 ms 没有包）：停表，不要一直吐 PLC。
+        let mut later = 0;
+        let mut now = 500.0;
+        while now < 700.0 {
+            if jb.pop(now).is_some() {
+                later += 1;
+            }
+            now += 1.0;
+        }
+        assert_eq!(later, 0, "对端离开后仍在不断补偿");
     }
 }

@@ -50,6 +50,11 @@ fn play(rx: &mut ReceiverPipeline, mut feed: Vec<Feed>, until_ms: f64) -> Vec<f3
         if rx.pull(now, &mut out).is_some() {
             played.extend_from_slice(&out);
         }
+        // 全部包都已入队且队列播空：之后再拉到的都是「对端停止发送」之后的尾音补偿帧
+        // （接收端的播放时钟不会因为缓冲空就停），不属于本次回放。
+        if iter.peek().is_none() && rx.pending_packets() == 0 {
+            break;
+        }
         now += 1.0;
     }
     played

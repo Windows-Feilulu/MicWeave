@@ -588,6 +588,8 @@ struct SinkNode {
     frame_buf: Vec<f32>,
     frames: u64,
     samples: u64,
+    /// 第一次写入播放设备时的欠载计数基线（空闲期读空不计欠载）。
+    underrun_baseline: u64,
     device: Option<String>,
     is_default: bool,
     state: DeviceState,
@@ -1111,6 +1113,12 @@ impl SinkNode {
             for stage in &mut self.stages {
                 stage.process(&mut self.frame_buf, format)?;
             }
+            if self.frames == 0 {
+                // 第一次写入之前设备是「开着但没人供数」的空闲状态，回调读空是正常的；
+                // 记下基线，之后只统计真正「该有声音却读空」的次数
+                // （手机实测报告里 playback 0 帧却有 2344 次欠载，把结论误判成播放侧欠载）。
+                self.underrun_baseline = self.sink.underrun_count();
+            }
             // 接收端显示的是「AEC 之后」的回放电平。
             let level = rms_dbfs(&self.frame_buf);
             self.level_db = 0.6 * self.level_db + 0.4 * level;
@@ -1120,7 +1128,12 @@ impl SinkNode {
             written += 1;
         }
         diag.played(written, started.elapsed(), self.sink.buffered_samples());
-        diag.playback_health(self.sink.underrun_count(), self.sink.error_count());
+        diag.playback_health(
+            self.sink
+                .underrun_count()
+                .saturating_sub(self.underrun_baseline),
+            self.sink.error_count(),
+        );
         // 没有任何源供数时不要让混音缓冲无限增长（例如对端掉线）。
         let cap = fs * 25;
         if self.mix.len() > cap {
@@ -1901,6 +1914,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 frame_buf: vec![0.0; frame_samples],
                 frames: 0,
                 samples: 0,
+                underrun_baseline: 0,
                 device: opened.device,
                 is_default: opened.is_default,
                 state: DeviceState::Ok,
@@ -2099,6 +2113,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                             frame_buf: vec![0.0; frame_samples],
                             frames: 0,
                             samples: 0,
+                            underrun_baseline: 0,
                             device: opened.device,
                             is_default: opened.is_default,
                             state: DeviceState::Ok,
@@ -2393,7 +2408,7 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
 
     out.push_str("\n## 解码侧\n\n");
     out.push_str(&format!(
-        "- 解码 {} 帧（{:.1} 帧/秒）：正常 {} / FEC {} / PLC {}，补偿占比 {:.1}%\n- 抖动缓冲：当前 {:.0} ms / 目标 {:.0} ms，缺包 {} 次，溢出 {} 次\n- 抖动缓冲明细：入队 {}、重复 {}、过期 {}、队首过期 {}、重对齐 {}，队列 {} 包，队首偏移 {} 帧\n",
+        "- 解码 {} 帧（{:.1} 帧/秒）：正常 {} / FEC {} / PLC {}，补偿占比 {:.1}%\n- 抖动缓冲：排队 {} ms（真实待播时长）/ 目标 {:.0} ms，缺包 {} 次，溢出 {} 次\n- 抖动缓冲明细：入队 {}、重复 {}、过期 {}、队首过期 {}、裁剪 {}、重对齐 {}，队列 {} 包，队首偏移 {} 帧\n",
         diag.decode.frames,
         diag.decode.frames_per_sec,
         diag.decode.normal,
@@ -2408,6 +2423,7 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         diag.decode.jitter_duplicates,
         diag.decode.jitter_late,
         diag.decode.jitter_stale,
+        diag.decode.jitter_trimmed,
         diag.decode.jitter_resyncs,
         diag.decode.jitter_pending_packets,
         diag

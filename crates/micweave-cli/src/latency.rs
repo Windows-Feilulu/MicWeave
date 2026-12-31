@@ -78,8 +78,9 @@ pub fn measure(netem_cfg: NetemConfig, seconds: u32, seed: u64) -> Result<Latenc
     let horizon_ms = total_audio_ms + 1_500.0;
     let mut t_ms = 0usize;
     let mut frame_buf = vec![0.0f32; frame_samples];
+    let mut all_played = false;
 
-    while (t_ms as f64) <= horizon_ms {
+    while (t_ms as f64) <= horizon_ms && !all_played {
         let now = t_ms as f64;
         while cursor < arrivals.len() && arrivals[cursor].0 <= now {
             let (arrival, seq, payload) = &arrivals[cursor];
@@ -96,6 +97,12 @@ pub fn measure(netem_cfg: NetemConfig, seconds: u32, seed: u64) -> Result<Latenc
         while let Some(res) = pipeline.pull(now, &mut frame_buf) {
             if (res.seq as usize) < send_times.len() {
                 tracker.push(now - send_times[res.seq as usize]);
+            }
+            if tracker.len() >= send_times.len() {
+                // 整段音频已经播完：对端停止发送之后的补偿帧（接收端现在会按播放时钟继续
+                // 产出 PLC，避免声卡回调读空）不属于本次测量，不能算进补偿占比。
+                all_played = true;
+                break;
             }
         }
         t_ms += 1;
