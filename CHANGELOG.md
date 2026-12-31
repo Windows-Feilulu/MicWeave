@@ -6,6 +6,41 @@
 
 首个可用版本：Rust workspace + CLI + 实时音频管线 + 传输层 + AEC 框架 + 平台虚拟声卡适配。
 
+### 本轮（2026-12-31）：抖动缓冲脱节修复 + 设备探活移出音频线程 + Android 报告导出
+
+**修复：抖动缓冲「过期队首」导致整场会话 94% PLC**
+
+- 实测报告（173 s）：收到 50 包/秒却只有 7.6% 的包被播出，8168 次溢出、7077 帧 PLC、
+  1379 次播放欠载。原因是播放头越过某个包之后，该包留在队列里永远不被取出：每次 `pop`
+  都走补偿分支、每次 `push` 都判定队列满，状态再也恢复不了。
+- 现在 `pop`/`push` 都会先丢弃「序号小于播放头」的过期队首（计入 `jitter.stale`），
+  并在连续补偿 10 帧（200 ms）后把播放头强制对齐到队首（计入 `jitter.resyncs`）。
+- 判定「缺包」的宽限期从固定 15 ms 改为 `target_delay/2`（15–60 ms），普通抖动不会被判死。
+- 诊断新增 `jitter_received/duplicates/late/stale/resyncs/pending_packets/head_offset_frames`，
+  报告与界面可直接看出「包到底去哪了」。
+
+**修复：周期设备探活卡住音频线程（实测 86 次 × 201 ms）**
+
+- 设备枚举（Windows WASAPI 一次约 200 ms）移到 `micweave-devices` 工作线程，音频线程只
+  非阻塞取结果做名字比对；枚举失败（空列表）不再误判为「设备掉线」。
+- 最长卡顿的归因不再乱指：某一级耗时不到整次卡顿的一半时记为
+  `external(线程被调度走/失眠)`，不再把 0.25 ms 的解码记成 255 ms 的卡顿来源。
+
+**新增：对端音频序号连续性统计**
+
+- `StatusFile.network.clients[]` 增加 `seq_jumps / seq_jump_frames / seq_duplicates /
+  seq_backwards`：对端序号是否连续一目了然，用来区分「对端发的号本身跳」和「本端缓冲/播放问题」。
+
+**修复：Android「导出诊断报告」失败**
+
+- 报告写到应用可写目录（`Android/data/dev.micweave/files`，取不到则内部 `filesDir`），
+  不再写入进程工作目录 `/`；新增 `micweave_set_data_dir`，移动端启动时设置数据目录
+  （通讯测试记录同样受益）。
+- `micweave_session_export_diagnostics` 改为返回 JSON：成功 `{"ok":true,"path":…}`，
+  失败带 `kind`（`no_session` / `no_status` / `dir`），界面把「会话没在运行」与
+  「目录不可写」分开提示，并显示完整路径。
+- 新增「分享报告」按钮：通过 FileProvider + 系统分享面板直接发出报告文件。
+
 ### 本轮（2026-12-31）：语音断续专项（管线诊断 + 五项根因修复）
 
 **新增：管线诊断（可直接定位到某一级）**

@@ -24,8 +24,10 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.File
 import kotlin.math.roundToInt
 
 /**
@@ -73,6 +75,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var linkTestButton: Button
     /// 管线诊断：把采集/传输/播放每一级的实时指标与结论导出成一份 Markdown 报告。
     private lateinit var exportButton: Button
+    /// 导出成功后可直接把报告分享出去（FileProvider）。
+    private lateinit var shareButton: Button
+    /// 最近一次导出成功后的报告路径（分享用）。
+    private var lastReportPath: String? = null
     /// 客户端面板：每个已连接客户端一行（电平、网速、本机播放 / 推送采集两个开关）。
     private lateinit var clientPanel: LinearLayout
 
@@ -161,6 +167,10 @@ class MainActivity : AppCompatActivity() {
         }
         linkTestButton = Button(this).apply { setOnClickListener { startLinkTest() } }
         exportButton = Button(this).apply { setOnClickListener { exportDiagnostics() } }
+        shareButton = Button(this).apply {
+            isEnabled = false
+            setOnClickListener { shareDiagnostics() }
+        }
 
         stateView = TextView(this).apply {
             textSize = 16f
@@ -184,6 +194,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(devicesButton)
         root.addView(linkTestButton)
         root.addView(exportButton)
+        root.addView(shareButton)
         root.addView(clientPanel)
         root.addView(stateView)
         root.addView(statusView)
@@ -197,6 +208,13 @@ class MainActivity : AppCompatActivity() {
         } catch (e: UnsatisfiedLinkError) {
             Log.e(TAG, "native libraries failed to load", e)
             false
+        }
+        // 报告与通讯测试记录都要写到应用可写目录：Android 的进程工作目录 `/` 不可写。
+        // 必须在任何会话创建之前设置，引擎按它决定输出位置。
+        try {
+            MicWeaveBridge.setDataDir((getExternalFilesDir(null) ?: filesDir).absolutePath)
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "setDataDir unavailable", e)
         }
         Log.i(TAG, "native audio init ok=$audioBackendReady version=$nativeVersion")
 
@@ -278,6 +296,7 @@ class MainActivity : AppCompatActivity() {
         devicesButton.text = Strings.t(lang, "devices")
         linkTestButton.text = Strings.t(lang, "link_test")
         exportButton.text = Strings.t(lang, "export_diagnostics")
+        shareButton.text = Strings.t(lang, "export_share")
         renderState()
     }
 
@@ -512,22 +531,74 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 一键导出管线诊断报告：引擎把采集帧率/实时比、发送与接收包率、抖动缓冲深度、
-     * 播放欠载、会话线程卡顿等指标连同原始状态写成一个 Markdown 文件，路径回显在界面上。
+     * 一键导出管线诊断报告：写到应用自己的可写目录（Android 进程工作目录 `/` 不可写），
+     * 成功后在状态区显示完整路径，并允许用系统分享把文件发出去。
+     *
+     * 失败分三种，界面分别提示：会话没在跑（`no_session`/`no_status`）与目录不可写（`dir`）。
      */
     private fun exportDiagnostics() {
-        if (handle == 0L) return
-        val path = try {
-            MicWeaveBridge.exportDiagnostics(handle)
+        if (handle == 0L) {
+            statusView.text = Strings.t(lang, "export_failed_no_session")
+            shareButton.isEnabled = false
+            return
+        }
+        // 外部私有目录 Android/data/dev.micweave/files 可写且无需存储权限；取不到就退回内部目录。
+        val dir = (getExternalFilesDir(null) ?: filesDir).absolutePath
+        val raw = try {
+            MicWeaveBridge.exportDiagnostics(handle, dir)
         } catch (e: UnsatisfiedLinkError) {
             Log.e(TAG, "export diagnostics unavailable", e)
             ""
         }
-        statusView.text = if (path.isNullOrBlank()) {
-            Strings.t(lang, "export_failed")
-        } else {
-            String.format(Strings.t(lang, "export_ok"), path)
+        val result = try {
+            JSONObject(raw)
+        } catch (e: JSONException) {
+            null
         }
+        if (result == null) {
+            statusView.text = String.format(Strings.t(lang, "export_failed_dir"), dir)
+            shareButton.isEnabled = false
+            return
+        }
+        if (!result.optBoolean("ok", false)) {
+            val kind = result.optString("kind")
+            val detail = result.optString("message")
+            statusView.text = if (kind == "no_session" || kind == "no_status") {
+                Strings.t(lang, "export_failed_no_session") + "\n" + detail
+            } else {
+                String.format(Strings.t(lang, "export_failed_dir"), if (detail.isBlank()) dir else detail)
+            }
+            shareButton.isEnabled = false
+            return
+        }
+        val path = result.optString("path")
+        lastReportPath = path
+        statusView.text = String.format(Strings.t(lang, "export_ok"), path)
+        shareButton.isEnabled = true
+    }
+
+    /** 用系统分享面板把刚导出的报告发出去（微信/邮件/文件管理器都可以）。 */
+    private fun shareDiagnostics() {
+        val path = lastReportPath ?: return
+        val file = File(path)
+        if (!file.exists()) {
+            statusView.text = Strings.t(lang, "export_failed_no_session")
+            return
+        }
+        val uri = try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "cannot build content uri for $path", e)
+            statusView.text = String.format(Strings.t(lang, "export_failed_dir"), file.parent ?: path)
+            return
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/markdown"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, Strings.t(lang, "export_share")))
     }
 
     /**

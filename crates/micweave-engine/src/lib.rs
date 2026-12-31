@@ -1,4 +1,4 @@
-﻿//! MicWeave session engine.
+//! MicWeave session engine.
 //!
 //! Builds and drives the realtime audio pipeline (multi-source × multi-destination graph),
 //! adapts device formats to the session format and bridges audio over Opus/UDP. The CLI and
@@ -29,7 +29,7 @@ pub use network::{
     OutboundSender, SERVER_PEER,
 };
 pub use session::{
-    diagnostics_markdown, export_diagnostics, export_diagnostics_to, run_session, AecStatus,
-    ClientStatus, ForwardEdge, NetworkStatus, RouteReport, SessionControl, SessionHandle,
-    SessionOptions, SessionReport, StatusFile,
+    diagnostics_markdown, export_diagnostics, export_diagnostics_to, run_session, set_data_dir,
+    AecStatus, ClientStatus, ForwardEdge, NetworkStatus, RouteReport, SessionControl,
+    SessionHandle, SessionOptions, SessionReport, StatusFile,
 };

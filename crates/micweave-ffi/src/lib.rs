@@ -343,31 +343,89 @@ pub unsafe extern "C" fn micweave_session_set_forward(
     }
 }
 
-/// 一键导出管线诊断报告（Markdown，末尾附完整 JSON）。
+/// 指定数据目录（通讯测试记录、诊断报告的默认位置）。
 ///
-/// 返回报告文件的绝对路径（调用方负责 `micweave_string_free`），失败返回 NULL。
+/// 移动端必须在启动时调用：Android 进程的工作目录是 `/`，不可写。
 ///
 /// # Safety
-/// `session` must be a pointer previously returned by this library.
+/// `dir` must be a NUL-terminated UTF-8 string (may be NULL to keep the default).
+#[no_mangle]
+pub unsafe extern "C" fn micweave_set_data_dir(dir: *const c_char) {
+    if dir.is_null() {
+        return;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(dir) }
+        .to_string_lossy()
+        .into_owned();
+    if path.is_empty() {
+        return;
+    }
+    micweave_engine::set_data_dir(std::path::PathBuf::from(path));
+}
+
+/// 一键导出管线诊断报告（Markdown，末尾附完整 JSON）。
+///
+/// `dir` 是输出目录（UTF-8 C 字符串，可传 NULL 表示程序运行目录）。移动端必须传应用自己的
+/// 可写目录——Android 的进程工作目录是 `/`，不可写。
+///
+/// 返回一段 JSON（调用方负责 `micweave_string_free`）：
+/// * `{"ok":true,"path":"…"}` 成功；
+/// * `{"ok":false,"kind":"no_session"|"no_status"|"dir","message":"…"}` 失败，
+///   便于界面把「会话没在跑」和「目录不可写」分开提示。
+///
+/// # Safety
+/// `session` must be a pointer previously returned by this library, `dir` a NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn micweave_session_export_diagnostics(
     session: *mut MicWeaveSession,
+    dir: *const c_char,
 ) -> *mut c_char {
+    let fail = |kind: &str, message: String| {
+        into_c_string(
+            serde_json::json!({"ok": false, "kind": kind, "message": message}).to_string(),
+        )
+    };
     let Some(session) = (unsafe { session.as_ref() }) else {
-        return std::ptr::null_mut();
+        return fail("no_session", "会话句柄为空（会话已销毁）".into());
     };
-    let Ok(guard) = session.handle.lock() else {
-        return std::ptr::null_mut();
+    let dir = if dir.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { std::ffi::CStr::from_ptr(dir) }
+                .to_string_lossy()
+                .into_owned(),
+        )
     };
-    match guard.as_ref() {
-        Some(handle) => match handle.export_diagnostics() {
-            Ok(path) => into_c_string(path.display().to_string()),
-            Err(e) => {
-                tracing::warn!(error = %e, "export diagnostics failed");
-                std::ptr::null_mut()
+    let handle = match session.handle.lock() {
+        Ok(guard) => guard,
+        Err(_) => return fail("no_session", "会话状态锁失效（会话正在退出）".into()),
+    };
+    let Some(handle) = handle.as_ref() else {
+        return fail("no_session", "会话尚未启动或已停止".into());
+    };
+    let Some(status) = handle.status() else {
+        return fail("no_status", "会话状态不可用（刚启动或正在退出）".into());
+    };
+    match dir {
+        Some(dir) if !dir.trim().is_empty() => {
+            let path = std::path::PathBuf::from(&dir);
+            if let Err(e) = std::fs::create_dir_all(&path) {
+                return fail("dir", format!("目录不可写：{dir}（{e}）"));
             }
+            match micweave_engine::export_diagnostics_to(&status, &path) {
+                Ok(file) => into_c_string(
+                    serde_json::json!({"ok": true, "path": file.display().to_string()}).to_string(),
+                ),
+                Err(e) => fail("dir", format!("写报告失败：{dir}（{e}）")),
+            }
+        }
+        _ => match handle.export_diagnostics() {
+            Ok(file) => into_c_string(
+                serde_json::json!({"ok": true, "path": file.display().to_string()}).to_string(),
+            ),
+            Err(e) => fail("dir", format!("写报告失败：{e}")),
         },
-        None => std::ptr::null_mut(),
     }
 }
 

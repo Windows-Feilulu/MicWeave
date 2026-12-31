@@ -77,6 +77,16 @@ impl ReceiverPipeline {
         self.jitter.target_delay_ms()
     }
 
+    /// 队列里待播的包数（诊断用）。
+    pub fn pending_packets(&self) -> usize {
+        self.jitter.pending()
+    }
+
+    /// 队首与播放头的序号差（帧，诊断用）。
+    pub fn head_offset_frames(&self) -> Option<i32> {
+        self.jitter.head_offset_frames()
+    }
+
     pub fn reset(&mut self) {
         self.jitter.reset();
     }

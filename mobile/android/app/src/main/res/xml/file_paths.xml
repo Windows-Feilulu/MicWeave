@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  诊断报告（micweave-pipeline-*.md）写在应用私有目录：
+  getExternalFilesDir(null) = Android/data/dev.micweave/files（可写、无需存储权限），
+  枚举失败时退回内部 filesDir。两种位置都在这里登记，FileProvider 才能分享出去。
+-->
+<paths>
+    <external-files-path name="reports_external" path="." />
+    <files-path name="reports_internal" path="." />
+</paths>

@@ -78,6 +78,16 @@ pub struct ClientStatus {
     pub tx_kbps: f64,
     /// 这路音频的去向（本机目的地名和/或 `remote:N`，逗号分隔）。
     pub destination: Option<String>,
+    /// 对端音频序号的跳变次数 / 跳过的帧数（不为 0 说明对端序号本身不连续）。
+    #[serde(default)]
+    pub seq_jumps: u64,
+    #[serde(default)]
+    pub seq_jump_frames: u64,
+    /// 序号重复 / 回退次数。
+    #[serde(default)]
+    pub seq_duplicates: u64,
+    #[serde(default)]
+    pub seq_backwards: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -869,10 +879,9 @@ impl Graph {
             );
             let jitter = rx.pipeline.jitter_stats();
             diag.jitter(
-                jitter.current_depth_ms,
-                jitter.target_delay_ms,
-                jitter.missing,
-                jitter.overflows,
+                &jitter,
+                rx.pipeline.pending_packets(),
+                rx.pipeline.head_offset_frames(),
             );
             let dests = env.routing.remote.get(peer);
             while rx.pending.len() >= fs {
@@ -1127,19 +1136,91 @@ impl SinkNode {
 ///
 /// Enumeration failures are treated as "unchanged" so a transient probe error never tears
 /// down a working stream.
-fn device_binding_changed(recorded: &str, is_default: bool, input: bool) -> bool {
-    let devices = if input {
-        list_input_devices()
-    } else {
-        list_output_devices()
-    };
-    let Ok(devices) = devices else { return false };
-    if !devices.iter().any(|d| d.name == recorded) {
+/// 设备枚举结果（在工作线程里算好，音频线程只做比较）。
+#[derive(Debug, Clone, Default)]
+struct DeviceLists {
+    inputs: Vec<(String, bool)>,
+    outputs: Vec<(String, bool)>,
+}
+
+/// 周期性设备探活：枚举在工作线程里做，结果通过容量 1 的通道交给音频线程。
+///
+/// Windows 的 WASAPI 枚举一次要 ~200 ms（实测报告里 86 次枚举合计卡住 17.6 s），
+/// 之前直接在会话线程调用，直接把播放缓冲饿空（1379 次欠载）。枚举本身不涉及音频数据，
+/// 挪到工作线程后音频线程只做「名字比对」，几乎不花时间。
+struct DeviceWatcher {
+    rx: Option<std::sync::mpsc::Receiver<DeviceLists>>,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeviceWatcher {
+    fn new(interval: Duration) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DeviceLists>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let join = std::thread::Builder::new()
+            .name("micweave-devices".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let lists = DeviceLists {
+                        inputs: list_input_devices()
+                            .map(|v| v.into_iter().map(|d| (d.name, d.is_default)).collect())
+                            .unwrap_or_default(),
+                        outputs: list_output_devices()
+                            .map(|v| v.into_iter().map(|d| (d.name, d.is_default)).collect())
+                            .unwrap_or_default(),
+                    };
+                    // 通道满说明上一份结果还没被取走，直接覆盖语义即可（丢掉旧的）。
+                    let _ = tx.try_send(lists);
+                    // 分片睡眠，退出时不必等满一个周期。
+                    let deadline = Instant::now() + interval;
+                    while Instant::now() < deadline && !thread_stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            })
+            .ok();
+        Self {
+            rx: Some(rx),
+            stop,
+            join,
+        }
+    }
+
+    /// 非阻塞取一份最新的设备列表。
+    fn poll(&mut self) -> Option<DeviceLists> {
+        let rx = self.rx.as_ref()?;
+        let mut latest = None;
+        while let Ok(lists) = rx.try_recv() {
+            latest = Some(lists);
+        }
+        latest
+    }
+}
+
+impl Drop for DeviceWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.rx.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// 记录的设备名是否还在列表里、默认设备是否换了。
+fn device_binding_changed(recorded: &str, is_default: bool, devices: &[(String, bool)]) -> bool {
+    // 空列表说明枚举失败（或还没拿到结果），不能据此判定设备掉线。
+    if devices.is_empty() {
+        return false;
+    }
+    if !devices.iter().any(|(name, _)| name == recorded) {
         return true;
     }
     if is_default {
-        if let Some(current) = devices.iter().find(|d| d.is_default) {
-            return current.name != recorded;
+        if let Some((current, _)) = devices.iter().find(|(_, default)| *default) {
+            return current != recorded;
         }
     }
     false
@@ -1927,7 +2008,6 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     let mut tracker = LatencyTracker::new(16_384);
     let session_start = Instant::now();
     let mut last_status_write = Instant::now();
-    let mut last_device_probe = Instant::now();
     let status_path = opts.status_path.clone();
     let mut rate_sampler = RateSampler::default();
     let mut routing = Routing::default();
@@ -1944,6 +2024,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     // 状态文件写盘移到独立线程：`std::fs::write` 在某些平台（Android 外部存储）会阻塞
     // 上百毫秒，把它留在会话线程上会直接吃掉音频帧。
     let status_writer = StatusWriter::new(opts.status_path.clone());
+    let mut device_watcher = DeviceWatcher::new(DEVICE_PROBE_INTERVAL);
     let mut last_tick_at = Instant::now();
 
     loop {
@@ -2095,9 +2176,9 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             probe.recv_queue_dropped(bridge.dropped_inbound());
         }
         let probe_started = Instant::now();
-        if last_device_probe.elapsed() >= DEVICE_PROBE_INTERVAL {
-            last_device_probe = Instant::now();
-            probe_devices(&mut graph, cfg, opts.synthetic, &mut probe);
+        // 枚举在工作线程里做；音频线程只取结果做名字比对，不再被 WASAPI 枚举卡住 200 ms。
+        if let Some(lists) = device_watcher.poll() {
+            probe_devices(&mut graph, cfg, opts.synthetic, &lists, &mut probe);
         }
         let probe_ms = probe_started.elapsed().as_secs_f64() * 1000.0;
         let slowest = if probe_ms > slowest.1 {
@@ -2184,9 +2265,20 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     Ok(report)
 }
 
+/// 数据目录覆盖（移动端必须显式设置：进程工作目录 `/` 不可写）。
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 指定通讯测试记录与诊断报告的默认输出目录（桌面端可不设，默认用程序运行目录）。
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
 /// 通讯数据测试文件放在程序运行目录；`MICWEAVE_LINKTEST_DIR` 可以指定到别处（测试与
 /// 便携用法），文件里仍然记录绝对路径。
 fn link_test_dir() -> PathBuf {
+    if let Some(dir) = DATA_DIR.get() {
+        return dir.clone();
+    }
     std::env::var_os("MICWEAVE_LINKTEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
@@ -2301,7 +2393,7 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
 
     out.push_str("\n## 解码侧\n\n");
     out.push_str(&format!(
-        "- 解码 {} 帧（{:.1} 帧/秒）：正常 {} / FEC {} / PLC {}，补偿占比 {:.1}%\n- 抖动缓冲：当前 {:.0} ms / 目标 {:.0} ms，缺包 {} 次，溢出 {} 次\n",
+        "- 解码 {} 帧（{:.1} 帧/秒）：正常 {} / FEC {} / PLC {}，补偿占比 {:.1}%\n- 抖动缓冲：当前 {:.0} ms / 目标 {:.0} ms，缺包 {} 次，溢出 {} 次\n- 抖动缓冲明细：入队 {}、重复 {}、过期 {}、队首过期 {}、重对齐 {}，队列 {} 包，队首偏移 {} 帧\n",
         diag.decode.frames,
         diag.decode.frames_per_sec,
         diag.decode.normal,
@@ -2311,7 +2403,18 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         diag.decode.jitter_depth_ms,
         diag.decode.jitter_target_ms,
         diag.decode.jitter_missing,
-        diag.decode.jitter_overflows
+        diag.decode.jitter_overflows,
+        diag.decode.jitter_received,
+        diag.decode.jitter_duplicates,
+        diag.decode.jitter_late,
+        diag.decode.jitter_stale,
+        diag.decode.jitter_resyncs,
+        diag.decode.jitter_pending_packets,
+        diag
+            .decode
+            .jitter_head_offset_frames
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".into()),
     ));
     out.push_str(&stats_line("解码耗时", &diag.decode.decode_ms));
 
@@ -2354,13 +2457,17 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         ));
         for client in &net.clients {
             out.push_str(&format!(
-                "  - 客户端 #{} {} 名={:?} 采集中={} 电平 {:.1} dBFS {} 帧\n",
+                "  - 客户端 #{} {} 名={:?} 采集中={} 电平 {:.1} dBFS {} 帧（序号跳变 {} 次 / 跳过 {} 帧，重复 {}，回退 {}）\n",
                 client.id,
                 client.addr,
                 client.name,
                 client.capturing,
                 client.level_db,
-                client.rx_frames
+                client.rx_frames,
+                client.seq_jumps,
+                client.seq_jump_frames,
+                client.seq_duplicates,
+                client.seq_backwards
             ));
         }
     }
@@ -2455,14 +2562,22 @@ fn link_test_receiver_meta(cfg: &Config, bridge: Option<&NetworkBridge>) -> serd
     })
 }
 
-/// 探测设备丢失 / 默认设备切换，重建受影响的一侧。
-fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool, diag: &mut PipelineProbe) {
+/// 根据工作线程给出的设备列表判断是否需要重建某一侧（设备掉线 / 默认设备变了）。
+fn probe_devices(
+    graph: &mut Graph,
+    cfg: &Config,
+    synthetic: bool,
+    lists: &DeviceLists,
+    diag: &mut PipelineProbe,
+) {
     if synthetic {
         return;
     }
-    // 移动端没有「换设备」入口，枚举本身又可能阻塞几百毫秒（AAudio 打开临时流来查询），
-    // 每 2 秒在会话线程上做一次会直接吃掉音频时间，因此移动端完全跳过周期探活。
+    // 移动端没有「换设备」入口，枚举本身又要打开临时 AAudio 流来查询，直接跳过。
     if cfg!(target_os = "android") {
+        return;
+    }
+    if lists.inputs.is_empty() && lists.outputs.is_empty() {
         return;
     }
     let started = Instant::now();
@@ -2479,7 +2594,7 @@ fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool, diag: &mut Pi
         let Some(recorded) = src.device.clone() else {
             continue;
         };
-        if !device_binding_changed(&recorded, src.is_default, true) {
+        if !device_binding_changed(&recorded, src.is_default, &lists.inputs) {
             continue;
         }
         match build_source(&src.ep, format, false, &src.name) {
@@ -2511,7 +2626,7 @@ fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool, diag: &mut Pi
         let Some(recorded) = sink.device.clone() else {
             continue;
         };
-        if !device_binding_changed(&recorded, sink.is_default, false) {
+        if !device_binding_changed(&recorded, sink.is_default, &lists.outputs) {
             continue;
         }
         match build_sink(&sink.ep, format, false, &sink.name) {
@@ -2681,6 +2796,10 @@ fn make_status(
                 rx_kbps,
                 tx_kbps,
                 destination: routing.labels.get(&snap.id).cloned(),
+                seq_jumps: snap.seq_jumps,
+                seq_jump_frames: snap.seq_jump_frames,
+                seq_duplicates: snap.seq_duplicates,
+                seq_backwards: snap.seq_backwards,
             });
         }
         NetworkStatus {
@@ -3186,9 +3305,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn diagnostics_report_lists_every_stage() {
-        let status = StatusFile {
+    fn sample_status() -> StatusFile {
+        StatusFile {
             pid: std::process::id(),
             name: "diag-test".into(),
             running: true,
@@ -3217,7 +3335,37 @@ mod tests {
             forwards: Vec::new(),
             link_test: None,
             pipeline: Some(empty_diagnostics(20)),
-        };
+        }
+    }
+
+    /// 报告要落在调用方指定的目录里（移动端传的是应用可写目录，不是进程工作目录）。
+    #[test]
+    fn export_writes_one_report_into_the_given_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "micweave-diag-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = export_diagnostics_to(&sample_status(), &dir).expect("export");
+        assert!(
+            path.starts_with(&dir),
+            "{} not inside {}",
+            path.display(),
+            dir.display()
+        );
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("md"));
+        let text = std::fs::read_to_string(&path).expect("read report");
+        assert!(text.contains("# MicWeave 管线诊断报告"));
+        assert!(text.contains("## 结论"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_report_lists_every_stage() {
+        let status = sample_status();
         let md = diagnostics_markdown(&status);
         for section in [
             "# MicWeave 管线诊断报告",
@@ -3260,17 +3408,23 @@ mod tests {
 
     #[test]
     fn vanished_device_binding_is_detected() {
-        // Unknown names can never be present, so both legs must report a binding change.
+        // 记录的名字不在列表里 → 必须判定为「绑定变了」（设备掉线）。
+        let inputs = vec![("Microphone (USB)".to_string(), true)];
         assert!(device_binding_changed(
             "definitely-not-a-real-capture-device-xyz",
             false,
-            true
+            &inputs
         ));
-        assert!(device_binding_changed(
-            "definitely-not-a-real-playback-device-xyz",
-            false,
-            false
-        ));
+        // 记录的就是当前默认设备 → 没变。
+        assert!(!device_binding_changed("Microphone (USB)", true, &inputs));
+        // 记录的是非默认设备，且默认设备换成了别的 → 视为需要重建（跟随默认设备）。
+        let changed = vec![
+            ("Microphone (USB)".to_string(), false),
+            ("Headset Mic".to_string(), true),
+        ];
+        assert!(device_binding_changed("Microphone (USB)", true, &changed));
+        // 空列表（枚举失败）不应触发重建。
+        assert!(!device_binding_changed("Microphone (USB)", true, &[]));
     }
 
     #[test]

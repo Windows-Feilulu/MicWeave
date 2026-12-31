@@ -89,6 +89,13 @@ pub fn empty_diagnostics(frame_ms: usize) -> PipelineDiagnostics {
             jitter_target_ms: 0.0,
             jitter_missing: 0,
             jitter_overflows: 0,
+            jitter_received: 0,
+            jitter_duplicates: 0,
+            jitter_late: 0,
+            jitter_stale: 0,
+            jitter_resyncs: 0,
+            jitter_pending_packets: 0,
+            jitter_head_offset_frames: None,
         },
         playback: PlaybackDiag {
             frames: 0,
@@ -190,6 +197,19 @@ pub struct DecodeDiag {
     /// 抖动缓冲判定「缺包」的次数与溢出丢弃次数。
     pub jitter_missing: u64,
     pub jitter_overflows: u64,
+    /// 抖动缓冲的入队/重复/过期/队首过期/重对齐计数。
+    ///
+    /// 这组数字是判断「包到底去哪了」的关键：`late`/`stale` 高说明播放头跑在包前面，
+    /// `overflows` 高且 `pending` 长期等于容量说明队列被过期包占满，`resyncs` 高说明
+    /// 反复脱节（网络抖动超出缓冲能力）。
+    pub jitter_received: u64,
+    pub jitter_duplicates: u64,
+    pub jitter_late: u64,
+    pub jitter_stale: u64,
+    pub jitter_resyncs: u64,
+    /// 队列里待播的包数与队首相对播放头的偏移（帧）。
+    pub jitter_pending_packets: usize,
+    pub jitter_head_offset_frames: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +312,13 @@ pub struct PipelineProbe {
     jitter_target_ms: f64,
     jitter_missing: u64,
     jitter_overflows: u64,
+    jitter_received: u64,
+    jitter_duplicates: u64,
+    jitter_late: u64,
+    jitter_stale: u64,
+    jitter_resyncs: u64,
+    jitter_pending: usize,
+    jitter_head_offset: Option<i32>,
     // ---- 播放 ----
     play_frames: u64,
     play_time: LatencyTracker,
@@ -362,6 +389,13 @@ impl PipelineProbe {
             jitter_target_ms: 0.0,
             jitter_missing: 0,
             jitter_overflows: 0,
+            jitter_received: 0,
+            jitter_duplicates: 0,
+            jitter_late: 0,
+            jitter_stale: 0,
+            jitter_resyncs: 0,
+            jitter_pending: 0,
+            jitter_head_offset: None,
             play_frames: 0,
             play_time: tracker(),
             play_ring_depth_samples: 0,
@@ -405,9 +439,12 @@ impl PipelineProbe {
         }
         if ms > self.longest_stall_ms {
             self.longest_stall_ms = ms;
-            self.longest_stall_stage = slowest_stage
-                .map(|(name, _)| name.to_string())
-                .unwrap_or_else(|| "tick".into());
+            // 只有当某一级确实占了这次卡顿的大头时才算它的账；否则是线程被系统调度走了
+            // （或 sleep 过冲），再报一个只有 0.3 ms 的阶段只会误导排查。
+            self.longest_stall_stage = match slowest_stage {
+                Some((name, stage_ms)) if stage_ms >= ms * 0.5 => name.to_string(),
+                _ => "external(线程被调度走/失眠)".to_string(),
+            };
         }
     }
 
@@ -494,11 +531,23 @@ impl PipelineProbe {
         self.decode_time.push(elapsed.as_secs_f64() * 1000.0);
     }
 
-    pub fn jitter(&mut self, depth_ms: f64, target_ms: f64, missing: u64, overflows: u64) {
-        self.jitter_depth_ms = depth_ms;
-        self.jitter_target_ms = target_ms;
-        self.jitter_missing = missing;
-        self.jitter_overflows = overflows;
+    pub fn jitter(
+        &mut self,
+        stats: &micweave_transport::JitterStats,
+        pending: usize,
+        head_offset: Option<i32>,
+    ) {
+        self.jitter_depth_ms = stats.current_depth_ms;
+        self.jitter_target_ms = stats.target_delay_ms;
+        self.jitter_missing = stats.missing;
+        self.jitter_overflows = stats.overflows;
+        self.jitter_received = stats.packets_received;
+        self.jitter_duplicates = stats.duplicates;
+        self.jitter_late = stats.late;
+        self.jitter_stale = stats.stale;
+        self.jitter_resyncs = stats.resyncs;
+        self.jitter_pending = pending;
+        self.jitter_head_offset = head_offset;
     }
 
     pub fn played(&mut self, frames: u64, elapsed: Duration, ring_samples: usize) {
@@ -605,6 +654,13 @@ impl PipelineProbe {
             jitter_target_ms: self.jitter_target_ms,
             jitter_missing: self.jitter_missing,
             jitter_overflows: self.jitter_overflows,
+            jitter_received: self.jitter_received,
+            jitter_duplicates: self.jitter_duplicates,
+            jitter_late: self.jitter_late,
+            jitter_stale: self.jitter_stale,
+            jitter_resyncs: self.jitter_resyncs,
+            jitter_pending_packets: self.jitter_pending,
+            jitter_head_offset_frames: self.jitter_head_offset,
         };
         let playback_diag = PlaybackDiag {
             frames: self.play_frames,
@@ -706,13 +762,22 @@ fn verdict(
     }
     if receive.packets > 0 && decode.conceal_ratio > 0.3 {
         return format!(
-            "传输丢包：解码 {:.0}% 的帧靠 FEC/PLC 补出来（正常 {} / FEC {} / PLC {}），抖动缓冲目标 {:.0} ms、当前 {:.0} ms",
+            "传输丢包/播放头脱节：解码 {:.0}% 的帧靠 FEC/PLC 补出来（正常 {} / FEC {} / PLC {}）；抖动缓冲：入队 {}、重复 {}、过期 {}、队首过期 {}、溢出 {}、重对齐 {}，当前队列 {} 包、队首偏移 {} 帧",
             decode.conceal_ratio * 100.0,
             decode.normal,
             decode.fec,
             decode.plc,
-            decode.jitter_target_ms,
-            decode.jitter_depth_ms
+            decode.jitter_received,
+            decode.jitter_duplicates,
+            decode.jitter_late,
+            decode.jitter_stale,
+            decode.jitter_overflows,
+            decode.jitter_resyncs,
+            decode.jitter_pending_packets,
+            decode
+                .jitter_head_offset_frames
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
         );
     }
     if playback.underruns > 0 && (playback.frames > 0 || playback.underruns > 2) {

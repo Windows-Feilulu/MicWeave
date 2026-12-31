@@ -93,6 +93,17 @@ pub struct ClientSnapshot {
     /// 由网络线程直接按收到的包记录，不依赖引擎解码流的生命周期，因此不会因为
     /// 抖动缓冲重建、路由刷新等原因抖动，「对端正在采集」的判据是稳定的。
     pub audio_age_ms: Option<f64>,
+    /// 收到的音频包总数。
+    pub rx_frames: u64,
+    /// 音频序号跳变（step > 1）次数与跳过的帧数合计。
+    ///
+    /// 计入这里说明**对端的序号本身不连续**，接收端抖动缓冲会把中间当成丢包走 PLC；
+    /// 全为 0 则说明序号是连续的，问题在接收端的缓冲/播放逻辑。
+    pub seq_jumps: u64,
+    pub seq_jump_frames: u64,
+    /// 序号重复（step == 0）与回退（step < 0）次数。
+    pub seq_duplicates: u64,
+    pub seq_backwards: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +116,12 @@ struct ClientRecord {
     last_audio: Option<Instant>,
     tx_bytes: u64,
     rx_bytes: u64,
+    rx_frames: u64,
+    last_seq: Option<u32>,
+    seq_jumps: u64,
+    seq_jump_frames: u64,
+    seq_duplicates: u64,
+    seq_backwards: u64,
 }
 
 impl ClientRecord {
@@ -117,6 +134,12 @@ impl ClientRecord {
             last_audio: None,
             tx_bytes: 0,
             rx_bytes: 0,
+            rx_frames: 0,
+            last_seq: None,
+            seq_jumps: 0,
+            seq_jump_frames: 0,
+            seq_duplicates: 0,
+            seq_backwards: 0,
         }
     }
 
@@ -130,6 +153,11 @@ impl ClientRecord {
             audio_age_ms: self
                 .last_audio
                 .map(|at| at.elapsed().as_secs_f64() * 1000.0),
+            rx_frames: self.rx_frames,
+            seq_jumps: self.seq_jumps,
+            seq_jump_frames: self.seq_jump_frames,
+            seq_duplicates: self.seq_duplicates,
+            seq_backwards: self.seq_backwards,
         }
     }
 }
@@ -479,6 +507,22 @@ pub fn spawn_network_bridge(
                                         c.last_rx = Instant::now();
                                         if pkt.header.frame_type == FrameType::Opus {
                                             c.last_audio = Some(Instant::now());
+                                            // 记录对端音频序号是否连续：序号跳变会让接收端抖动缓冲
+                                            // 以为中间丢了包，从而整段走 PLC（补偿）。
+                                            let seq = pkt.header.seq;
+                                            if let Some(prev) = c.last_seq {
+                                                let step = seq.wrapping_sub(prev) as i32;
+                                                if step == 0 {
+                                                    c.seq_duplicates += 1;
+                                                } else if step < 0 {
+                                                    c.seq_backwards += 1;
+                                                } else if step > 1 {
+                                                    c.seq_jumps += 1;
+                                                    c.seq_jump_frames += (step - 1) as u64;
+                                                }
+                                            }
+                                            c.last_seq = Some(seq);
+                                            c.rx_frames += 1;
                                         }
                                         c.rx_bytes += pkt.payload.len() as u64;
                                         c.id

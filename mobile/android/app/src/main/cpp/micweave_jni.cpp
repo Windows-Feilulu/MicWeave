@@ -23,7 +23,8 @@ int micweave_session_set_capture(void *session, int enabled);
 int micweave_session_set_forward(void *session, const char *from, const char *to, int enabled);
 int micweave_session_start_link_test(void *session, const char *label, unsigned packets,
                                      unsigned packets_per_sec, unsigned payload_bytes);
-char *micweave_session_export_diagnostics(void *session);
+char *micweave_session_export_diagnostics(void *session, const char *dir);
+void micweave_set_data_dir(const char *dir);
 void micweave_session_stop(void *session);
 void micweave_session_destroy(void *session);
 int micweave_android_init_audio(void *java_vm, void *context);
@@ -61,6 +62,15 @@ std::string from_jstring(JNIEnv *env, jstring text) {
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_micweave_MicWeaveBridge_version(JNIEnv *env, jclass) {
     return to_jstring(env, take(micweave_version()));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_micweave_MicWeaveBridge_setDataDir(JNIEnv *env, jclass, jstring dir) {
+    const char *dir_utf = (dir == nullptr) ? nullptr : env->GetStringUTFChars(dir, nullptr);
+    micweave_set_data_dir(dir_utf);
+    if (dir_utf != nullptr) {
+        env->ReleaseStringUTFChars(dir, dir_utf);
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -175,12 +185,17 @@ Java_dev_micweave_MicWeaveBridge_destroySession(JNIEnv *, jclass, jlong handle) 
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_dev_micweave_MicWeaveBridge_exportDiagnostics(JNIEnv *env, jclass, jlong handle) {
-    char *path = micweave_session_export_diagnostics(reinterpret_cast<void *>(handle));
-    if (path == nullptr) {
-        return env->NewStringUTF("");
+Java_dev_micweave_MicWeaveBridge_exportDiagnostics(JNIEnv *env, jclass, jlong handle,
+                                                   jstring dir) {
+    const char *dir_utf = (dir == nullptr) ? nullptr : env->GetStringUTFChars(dir, nullptr);
+    char *result = micweave_session_export_diagnostics(reinterpret_cast<void *>(handle), dir_utf);
+    if (dir_utf != nullptr) {
+        env->ReleaseStringUTFChars(dir, dir_utf);
     }
-    jstring result = env->NewStringUTF(path);
-    micweave_string_free(path);
-    return result;
+    if (result == nullptr) {
+        return env->NewStringUTF("{\"ok\":false,\"kind\":\"unknown\",\"message\":\"no result\"}");
+    }
+    jstring out = env->NewStringUTF(result);
+    micweave_string_free(result);
+    return out;
 }

@@ -291,7 +291,9 @@ adb shell am start -n dev.micweave/.MainActivity
   汇总），把这个文件交给他人即可分析链路质量。
 - **导出诊断报告**：状态区显示采集帧率/期望、实时比、收发包率、PLC 占比、tick p95 与中文结论；
   点「导出诊断报告」把整条管线（采集 → 播放）的指标与完整状态写成一个
-  `micweave-pipeline-<时间戳>.md`（应用私有目录，路径回显在状态区）。语音断续时优先看这份文件。
+  `micweave-pipeline-<时间戳>.md`，落在应用自己的可写目录
+  （`Android/data/dev.micweave/files/`，界面会显示完整路径），随后可用「分享报告」通过系统
+  分享面板发出。失败时界面会区分「会话未运行」与「目录不可写」。语音断续时优先看这份文件。
 
 已知限制：
 
@@ -414,7 +416,7 @@ sink = { kind = "speaker" }
 | `tick_latency` | 单次调度耗时 p50/p95/p99 |
 | `network` | 本地/对端地址与出站丢弃数 |
 | `aec` | 是否启用/旁路、实际后端、`delay_ms`、算法延迟、实时 `erle_db` |
-| `pipeline` | 管线诊断：`capture` / `send` / `receive` / `decode` / `playback` / `loop_stats` 六级指标 + `verdict` 中文结论（详见 [troubleshooting.md §3.1](troubleshooting.md)） |
+| `pipeline` | 管线诊断：`capture` / `send` / `receive` / `decode` / `playback` / `loop_stats` 六级指标 + `verdict` 中文结论（详见 [troubleshooting.md §3.1](troubleshooting.md)）；`decode.jitter_*` 是抖动缓冲明细（入队/重复/过期/溢出/重对齐/队列深度） |
 
 ## 7. 退出码
 

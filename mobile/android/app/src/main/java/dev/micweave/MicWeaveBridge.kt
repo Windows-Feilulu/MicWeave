@@ -15,6 +15,13 @@ object MicWeaveBridge {
 
     @JvmStatic external fun version(): String
 
+    /**
+     * 指定数据目录（通讯测试记录、诊断报告的默认位置）。
+     *
+     * 必须在创建会话前调用：Android 进程的工作目录是 `/`，不可写。
+     */
+    @JvmStatic external fun setDataDir(dir: String)
+
     @JvmStatic external fun devicesJson(): String
 
     @JvmStatic external fun platformReportJson(): String
@@ -67,8 +74,10 @@ object MicWeaveBridge {
     @JvmStatic external fun destroySession(handle: Long)
 
     /**
-     * 一键导出管线诊断报告（Markdown，末尾附完整 JSON），返回报告文件路径；
-     * 失败返回空串。文件落在本应用的私有目录（`filesDir`）。
+     * 一键导出管线诊断报告（Markdown，末尾附完整 JSON）。
+     *
+     * [dir] 必须是应用自己的可写目录（Android 进程工作目录 `/` 不可写）。返回 JSON：
+     * `{"ok":true,"path":"…"}` 或 `{"ok":false,"kind":"no_session|no_status|dir","message":"…"}`。
      */
-    @JvmStatic external fun exportDiagnostics(handle: Long): String
+    @JvmStatic external fun exportDiagnostics(handle: Long, dir: String): String
 }

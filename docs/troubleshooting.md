@@ -65,13 +65,42 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 | `capture.empty_reads / read_calls > 0.9` 且帧率不足 | 设备根本没给数据（驱动/权限/被独占） | 换设备、查系统录音权限、关闭抢占麦克风的应用 |
 | `capture.open_failures > 0` | 打不开采集设备 | 失败会按 1 秒退避重试，不会再把会话线程钉死；按错误信息修设备 |
 | `receive.gaps_gt_500ms > 0` / `max_gap_ms` 很大 | 传输断流（对端停了或链路丢包） | 查 Wi-Fi 与防火墙；用「通讯数据测试」量丢包 |
-| `decode.conceal_ratio > 0.3` | 三成以上帧靠 FEC/PLC 补出来 | 增大 `jitter_target_ms`、降低码率；查丢包 |
+| `decode.conceal_ratio > 0.3` | 三成以上帧靠 FEC/PLC 补出来 | 看下面「抖动缓冲明细」定位；必要时增大 `jitter_target_ms` |
+| `decode.jitter_late` / `jitter_stale` 增长 | 播放头跑在包前面：包到晚了被判过期，或队首包已被播放头越过 | 增大 `jitter_target_ms`；检查对端发包节奏 |
+| `decode.jitter_overflows` 增长且 `jitter_pending_packets` 长期等于容量 | 队列被过期包占满，新包全被丢掉 | 0.1.0 起会自动丢弃过期队首；若仍增长说明网络抖动超出缓冲能力 |
+| `decode.jitter_resyncs` 频繁增长 | 播放头反复与队列脱节 | 增大 `jitter_target_ms`；查 Wi-Fi 丢包与突发 |
 | `playback.underruns` 增长 或 `playback.ring_depth_ms ≈ 0` | 播放侧欠载 | 提高设备缓冲（默认垫底 45 ms）；关闭抢占声卡的程序 |
 | `loop_stats.slow_ticks > 0` 且 `longest_stall_ms > 200` | 会话线程被拖慢（这一级就是根因） | 报告里 `longest_stall_stage` 指出是哪一级；移动端已不再周期性枚举设备、状态写盘也已移出音频线程 |
 
 报告里的「采集帧率」正常应等于 `1000 / frame_ms`（20 ms 帧 = 50 帧/秒）；「播放帧率」「解码
 帧率」同样应接近 50 帧/秒；`send.packets_per_sec` / `receive.packets_per_sec` 在 20 ms 帧下
 约为 50 包/秒。
+
+### 3.2 实测案例：94% 的帧走 PLC（2026-12-31）
+
+一份 173 s 的电脑端报告（手机 → 电脑，20 ms 帧）：
+
+| 指标 | 实测 | 含义 |
+|---|---|---|
+| `receive.packets_per_sec` | 49.9 | 手机每秒都在发 50 个包，**采集与发送没问题** |
+| `receive.max_gap_ms` / `gaps_gt_500ms` | 268 / 0 | 没有 >500 ms 的断流 |
+| `receive.inter_arrival_ms` p50 / p99 | 18.6 / **197** | 包成簇到达，抖动远超 80 ms 的缓冲上限 |
+| `decode.conceal_ratio` | **94%**（正常 452 / FEC 203 / PLC 7077） | 几乎全部靠补偿播出来 → 「一秒只出一小段声音」 |
+| `decode.jitter_overflows` | **8168**（≈ 每次入队都溢出） | 队列被过期包占满，新包全丢 |
+| `decode.jitter_missing` | 7280 | 每次取帧都判定「缺包」 |
+| `playback.underruns` | 1379（8 次/秒） | 播放缓冲被饿空 |
+| `loop_stats.ticks_per_sec` | 437（应 500） | 86 次慢 tick |
+| `loop_stats.device_probe_ms` p50 | **201 ms**（86 次 ≈ 17.6 s） | WASAPI 枚举在音频线程上跑 |
+
+结论：**丢在电脑端的接收/播放，不是手机采集**。过期的队首包一直占着队列（旧实现只推进播放头、
+从不丢弃它们），于是每一次出队都走 PLC、每一次入队都判定溢出，整场会话再也恢复不了；
+同时每 2 秒一次的设备枚举把会话线程卡住 200 ms，把播放缓冲饿空。
+
+对应修复：抖动缓冲丢弃过期队首 + 连续 10 帧补偿后强制重对齐 + 宽限期按目标延迟放大；
+设备枚举移到 `micweave-devices` 工作线程（音频线程只做名字比对）。
+下一份报告应看：`decode.jitter_stale` 是否在增长（能自动清掉）、`decode.jitter_resyncs`
+是否收敛、`playback.underruns` 是否归零、`send.packets_per_sec`（对端）与
+`clients[].seq_jumps`（对端序号是否连续）。
 
 
 ## 4. 网络问题
