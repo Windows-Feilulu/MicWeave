@@ -108,6 +108,11 @@
 
 ### 新增
 
+- **实时电平显示（所有平台）**：`RouteReport` 新增 `level_db`（dBFS，-60 dB 以下视为静音，
+  数字静音用 -100 dB 表示）。录音路由取「进 AEC 之前」的原始输入电平，
+  接收/播放路由取「AEC 之后」的回放电平。桌面 GUI 的路由表新增「电平」列（电平条 + dBFS 数值），
+  Android 状态区每条路由后追加 `[████░░░░░░] -18.3 dBFS` 形式的方块条与数值。
+
 - **通话式交互模型（桌面 GUI + Android）**：「客户端 / 服务端」只决定网络角色，与采集方向无关。
   会话固定包含两条路由（`麦克风 → [AEC] → network` 与 `network → 扬声器 / 虚拟麦克风`），
   连接后默认不采集；任一端点「开始采集」才开始发送，对端自动进入输出。
@@ -127,6 +132,13 @@
   没有回传数据或检测不到校准音时返回明确错误（不再是 0 ms）。
 - Android 界面不再显示原始 JSON：状态改为「会话 / 网络 / 采集 / 播放 / 回声消除」可读文本，
   并显示监听端口与对端地址。
+
+### 变更
+
+- **CLI 不再作为发布物**：`release.yml` 三个桌面平台只构建 `-p micweave-gui`；
+  Windows 安装包（`packaging/windows/MicWeave.iss`）只装 GUI 与快捷方式，
+  Linux deb/AppImage、macOS pkg 同样只装 GUI。CLI 仅在跑测试（CI 冒烟 / latency 预算）
+  或需要校准（`micweave calibrate-peer`）时用 `cargo build -p micweave-cli` 临时构建。
 
 ### 修复
 

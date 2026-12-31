@@ -23,6 +23,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONException
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /**
  * 最小移动端 UI：权限申请、AAudio 后端初始化、客户端/服务端角色选择、启动/停止会话、
@@ -542,7 +543,8 @@ class MainActivity : AppCompatActivity() {
                 val device = route.optString("device")
                 val deviceText = if (device.isEmpty() || device == "null") "" else " · $device"
                 lines += "$label: $state · $name ${route.optLong("frames")} ${t("st_frames")}" +
-                    " · ${route.optString("device_state")}$deviceText"
+                    " · ${route.optString("device_state")}$deviceText" +
+                    " · ${levelBar(route.optDouble("level_db", -100.0))}"
             }
         }
 
@@ -552,6 +554,18 @@ class MainActivity : AppCompatActivity() {
                 String.format("%.1f ms", aec.optDouble("algorithmic_latency_ms"))
         }
         statusView.text = lines.joinToString("\n")
+    }
+
+    /**
+     * dBFS 电平条：-60 dB 以下视为静音，-60..0 线性映射成 10 格方块条，右侧给数值。
+     * 录音端读的是进 AEC 前的输入电平，接收端读的是 AEC 之后的回放电平（由引擎侧给出）。
+     */
+    private fun levelBar(db: Double): String {
+        val ratio = ((db.coerceIn(-60.0, 0.0) + 60.0) / 60.0)
+        val filled = (ratio * 10).roundToInt().coerceIn(0, 10)
+        val bar = "█".repeat(filled) + "░".repeat(10 - filled)
+        val text = if (db <= -99.0) "-∞ dBFS" else String.format("%.1f dBFS", db)
+        return "[$bar] $text"
     }
 
     /**

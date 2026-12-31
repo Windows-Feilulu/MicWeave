@@ -81,6 +81,21 @@ fn listen_port() -> String {
     bind.rsplit(':').next().unwrap_or(bind.as_str()).to_string()
 }
 
+/// dBFS 电平条：-60 dB 以下视为静音，-60..0 线性映射到 0..1，文字同时给数值。
+fn level_meter(ui: &mut egui::Ui, db: f32) {
+    let ratio = ((db.clamp(-60.0, 0.0) + 60.0) / 60.0).clamp(0.0, 1.0);
+    let text = if db <= -99.0 {
+        "-∞ dBFS".to_string()
+    } else {
+        format!("{db:.1} dBFS")
+    };
+    ui.add(
+        egui::ProgressBar::new(ratio)
+            .desired_width(120.0)
+            .text(text),
+    );
+}
+
 /// 预设说明的 i18n 键：选中某个预设后就在下拉框下方逐条解释它做什么。
 fn preset_desc_key(preset: RoutePreset) -> &'static str {
     match preset {
@@ -899,6 +914,7 @@ impl App {
         let headers = [
             self.s("col_route"),
             self.s("col_mode"),
+            self.s("col_level"),
             self.s("col_frames"),
             self.s("col_underruns"),
             self.s("col_concealed"),
@@ -907,7 +923,7 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("routes")
                 .striped(true)
-                .num_columns(6)
+                .num_columns(7)
                 .show(ui, |ui| {
                     for h in &headers {
                         ui.strong(h);
@@ -916,6 +932,8 @@ impl App {
                     for r in &status.routes {
                         ui.label(&r.name);
                         ui.label(&r.mode);
+                        // 电平条 + dBFS 数值：录音路是进 AEC 前的输入电平，播放路是 AEC 之后的回放电平。
+                        level_meter(ui, r.level_db);
                         ui.label(r.frames.to_string());
                         ui.label(r.underruns.to_string());
                         ui.label(r.concealed_frames.to_string());

@@ -76,15 +76,17 @@ Android 在界面上选择角色。会话状态文件的 `network` 段新增 `ro
   （SDK 34 + build-tools 34 + cmake 3.22.1 + NDK r27 + JDK 17 + 自编译 libopus + Gradle 8.7）。
 - `docs`：`cargo doc --workspace --no-deps`，`RUSTDOCFLAGS=-D warnings`。
 
-`.github/workflows/release.yml`（tag `v*` 或手动）：桌面三平台都会
-`cargo build --release -p micweave-cli -p micweave-gui`，安装包**同时包含 CLI 与 GUI**：
+`.github/workflows/release.yml`（tag `v*` 或手动）：桌面三平台都只构建
+`cargo build --release -p micweave-gui`，安装包**只包含 GUI**。CLI（`micweave`）不再是发布物，
+只在跑测试（CI 冒烟 / latency 预算）或用户要校准（`micweave calibrate-peer`）时用
+`cargo build -p micweave-cli` 临时构建：
 
 | 平台 | 产物 | 签名 |
 |---|---|---|
-| Windows | `dist/MicWeave-<ver>-x64-setup.exe`（GUI 快捷方式 + CLI 快捷方式） | 未做代码签名 |
-| Linux | `dist/micweave_<ver>_amd64.deb`、`MicWeave-<ver>-x86_64.AppImage` | — |
-| macOS | `dist/MicWeave-<ver>.pkg`（`micweave` + `micweave-gui`） | 需 `PRODUCTSIGN_IDENTITY`/`NOTARY_PROFILE`，未配置则未签名 |
-| Android | debug APK、release APK、AAB | 未提供自备 keystore 时 release 用 AGP 调试证书签名；上架需正式证书（四要素环境变量） |
+| Windows | `dist/MicWeave-<ver>-x64-setup.exe`（只装 GUI 与快捷方式） | 未做代码签名 |
+| Linux | `dist/micweave_<ver>_amd64.deb`、`MicWeave-<ver>-x86_64.AppImage`（只装 GUI） | — |
+| macOS | `dist/MicWeave-<ver>.pkg`（只装 `micweave-gui`） | 需 `PRODUCTSIGN_IDENTITY`/`NOTARY_PROFILE`，未配置则未签名 |
+| Android | release APK（debug APK 仅本地/自动化用） | 未提供自备 keystore 时 release 用 AGP 调试证书签名；上架需正式证书（四要素环境变量） |
 
 iOS 故意不在矩阵里：没有 Apple 开发者证书与 provisioning profile，`cargo check`
 也不能证明 IPA 可用，因此不构建、不发布。

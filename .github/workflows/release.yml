@@ -2,8 +2,10 @@
 
 # 标签发布或手动触发：构建 release 二进制并产出各平台安装包。
 #
-# 桌面三平台的发布物**同时包含 CLI 与 GUI**（`micweave` 与 `micweave-gui`），
-# 不允许只打包 CLI；Android 通过可复用工作流产出 APK/AAB；iOS 不处理（无证书）。
+# 桌面三平台的发布物**只包含 GUI**（`micweave-gui`）。CLI 不是发布物：
+# 平时不编译、不打包，只在跑测试（CI 冒烟 / latency）或用户要校准
+# （`micweave calibrate-peer`）时用 `cargo build -p micweave-cli` 临时构建。
+# Android 通过可复用工作流产出 APK；iOS 不处理（无证书）。
 #
 # 注意：这里产出的 macOS pkg 默认未签名（无证书），签名/公证需在持有
 # Developer ID 的环境执行 packaging/macos/build-pkg.sh 并设置 PRODUCTSIGN_IDENTITY。
@@ -32,8 +34,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           libasound2-dev pkg-config libxkbcommon-dev libwayland-dev
           libgl1-mesa-dev
-      - name: Build CLI and GUI
-        run: cargo build --release -p micweave-cli -p micweave-gui
+      - name: Build GUI
+        run: cargo build --release -p micweave-gui
       - name: Build deb
         run: bash packaging/linux/build-deb.sh
       - name: Build AppImage
@@ -63,8 +65,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build CLI and GUI
-        run: cargo build --release -p micweave-cli -p micweave-gui
+      - name: Build GUI
+        run: cargo build --release -p micweave-gui
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
       - name: Build installer
@@ -83,8 +85,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build CLI and GUI
-        run: cargo build --release -p micweave-cli -p micweave-gui
+      - name: Build GUI
+        run: cargo build --release -p micweave-gui
       - name: Build pkg (unsigned)
         run: bash packaging/macos/build-pkg.sh
       - uses: actions/upload-artifact@v4

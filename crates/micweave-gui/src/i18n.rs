@@ -200,6 +200,7 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("dropped", "出站丢帧：", "dropped outbound:"),
     ("col_route", "路由", "route"),
     ("col_mode", "模式", "mode"),
+    ("col_level", "电平", "level"),
     ("col_frames", "帧数", "frames"),
     ("col_underruns", "欠载", "underruns"),
     ("col_concealed", "隐藏帧", "concealed"),

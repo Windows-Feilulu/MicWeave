@@ -100,8 +100,9 @@ micweave virtual list
 
 打包脚本位于 `packaging/`：`windows/MicWeave.iss`（Inno Setup）、
 `linux/build-deb.sh`、`linux/build-appimage.sh`、`macos/build-pkg.sh`，
-可在本地或 CI 执行；四个脚本都要求先
-`cargo build --release -p micweave-cli -p micweave-gui`（GUI 必须一起打进去）。
+可在本地或 CI 执行；四个脚本都只打包 GUI，先执行
+`cargo build --release -p micweave-gui`。CLI（`micweave`）不是发布物，需要校准时用
+`cargo build --release -p micweave-cli` 临时构建。
 
 ## 5. 可选的 AEC 组件（LocalVQE）
 

@@ -38,6 +38,8 @@ pub struct RouteReport {
     pub device_state: String,
     /// Number of hot-plug events (loss, reattach, default-device switch) observed.
     pub hotplug_events: u64,
+    /// Live level in dBFS for this route: raw input on capture routes, post-AEC on playback routes.
+    pub level_db: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +356,23 @@ struct RouteRunner {
     tap: Option<Arc<Mutex<crate::calibrate::InboundTap>>>,
     /// Outbound gate: false = drain the microphone but do not transmit.
     capture: Arc<AtomicBool>,
+    /// Smoothed level of the last processed frame, dBFS (floor `-100.0`, i.e. digital silence).
+    level_db: f32,
+}
+
+/// RMS level of one frame in dBFS. `-100.0` is the floor used for digital silence so the UI can
+/// draw a bar without special-casing zeros.
+fn rms_dbfs(buf: &[f32]) -> f32 {
+    if buf.is_empty() {
+        return -100.0;
+    }
+    let sum: f64 = buf.iter().map(|s| (*s as f64) * (*s as f64)).sum();
+    let rms = (sum / buf.len() as f64).sqrt();
+    if rms <= 1e-10 {
+        -100.0
+    } else {
+        (20.0 * rms.log10()).max(-100.0) as f32
+    }
 }
 
 impl RouteRunner {
@@ -428,6 +447,9 @@ impl RouteRunner {
                 while self.pending.len() >= fs {
                     self.frame_buf.copy_from_slice(&self.pending[..fs]);
                     self.pending.drain(..fs);
+                    // 录音端显示的是「进 AEC 之前」的原始输入电平。
+                    let level = rms_dbfs(&self.frame_buf);
+                    self.level_db = 0.6 * self.level_db + 0.4 * level;
                     for stage in &mut self.stages {
                         stage.process(&mut self.frame_buf, &self.format)?;
                     }
@@ -461,6 +483,9 @@ impl RouteRunner {
                     for stage in &mut self.stages {
                         stage.process(&mut self.frame_buf, &self.format)?;
                     }
+                    // 接收端显示的是「AEC 之后」的回放电平。
+                    let level = rms_dbfs(&self.frame_buf);
+                    self.level_db = 0.6 * self.level_db + 0.4 * level;
                     if let Some(tap) = &self.tap {
                         if let Ok(mut tap) = tap.lock() {
                             tap.push(&self.frame_buf);
@@ -558,6 +583,7 @@ impl RouteRunner {
                 .or_else(|| self.sink_device.clone()),
             device_state: state.as_str().to_string(),
             hotplug_events: self.hotplug_events,
+            level_db: self.level_db,
         }
     }
 }
@@ -1116,6 +1142,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             last_device_probe: Instant::now(),
             tap: opts.inbound_tap.clone(),
             capture: opts.capture.clone(),
+            level_db: -100.0,
         });
     }
 
