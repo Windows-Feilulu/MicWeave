@@ -64,9 +64,10 @@ object Strings {
         Triple("link_test", "通讯数据测试", "Link test"),
         Triple(
             "link_test_started",
-            "已开始发送测试数据，电脑端会在其程序运行目录生成记录文件。",
-            "Test data is being sent; the PC writes a record file into its run directory.",
+            "已开始发送测试数据（一轮 1000 包，约 5 秒），电脑端会在其程序运行目录生成一个记录文件。",
+            "Sending one test round (1000 packets, ~5 s); the PC writes exactly one record file.",
         ),
+        Triple("link_test_sending", "通讯数据测试进行中，请等这一轮结束。", "A link test round is still running."),
         Triple("link_test_needs_peer", "未连接对端，无法发送测试数据。", "No peer connected; cannot run the link test."),
         Triple(
             "audio_init_failed",

@@ -606,7 +606,7 @@ impl App {
             DestChoice::Playback => {
                 format!("{} ({})", self.s("dest_local_output"), self.output_label())
             }
-            DestChoice::Speaker(device) => format!("{} {}", self.s("dest_device"), device),
+            DestChoice::Speaker(device) => device.clone(),
             DestChoice::Client(id) => format!("{} #{}", self.s("dest_forward_to"), id),
         }
     }
@@ -621,6 +621,7 @@ impl App {
             ),
         ];
         for device in &self.outputs {
+            // 设备只列一次，条目就是设备名本身；虚拟声卡加个标记说明「写到它 = 麦克风」。
             let tag = if is_virtual_device(&device.name) {
                 format!(" · {}", self.s("virtual_tag"))
             } else {
@@ -628,7 +629,7 @@ impl App {
             };
             choices.push((
                 DestChoice::Speaker(device.name.clone()),
-                format!("{} {}{}", self.s("dest_device"), device.name, tag),
+                format!("{}{}", device.name, tag),
             ));
         }
         for other in clients {
@@ -1057,12 +1058,20 @@ impl App {
     }
 
     /// 通讯数据测试面板：本端可以发起（发包），对端的逐包记录写在它的运行目录里。
+    ///
+    /// 一次点击 = 一轮固定包数（默认 1000 包 / 200 pps ≈ 5 s）；轮次进行中按钮禁用，
+    /// 所以不会因为连点产生一堆文件。
     fn link_test_panel(&mut self, ui: &mut egui::Ui, status: &StatusFile) {
         ui.heading(self.s("link_test"));
         ui.add(egui::Label::new(egui::RichText::new(self.s("link_test_hint")).small()).wrap());
+        let sending = status
+            .link_test
+            .as_ref()
+            .map(|l| l.sending)
+            .unwrap_or(false);
         if ui
             .add_enabled(
-                self.connected(),
+                self.connected() && !sending,
                 egui::Button::new(self.s("link_test_start")),
             )
             .clicked()
@@ -1080,9 +1089,6 @@ impl App {
                     env!("CARGO_PKG_VERSION")
                 );
                 handle.start_link_test(LinkTestOptions {
-                    packets: 1_000,
-                    packets_per_sec: 200,
-                    payload_bytes: 1_200,
                     label,
                     ..LinkTestOptions::default()
                 });
@@ -1092,8 +1098,9 @@ impl App {
         if let Some(link) = status.link_test.as_ref() {
             if link.sending {
                 ui.label(format!(
-                    "{} {}/{}",
+                    "{} #{} {}/{}",
                     self.s("link_test_sending"),
+                    link.run,
                     link.sent,
                     link.planned
                 ));
@@ -1102,13 +1109,21 @@ impl App {
                 ui.label(format!("{} {path}", self.s("link_test_file")));
             }
             if link.packets > 0 {
-                ui.label(format!("{} {}", self.s("link_test_packets"), link.packets));
+                ui.label(format!(
+                    "{} {} / {} {}",
+                    self.s("link_test_packets"),
+                    link.packets,
+                    self.s("link_test_received"),
+                    link.received
+                ));
             }
             if let Some(summary) = &link.summary {
                 ui.label(format!(
-                    "{} {} · {} {} · {} {} · {} {:.2} ms · {} {:.1} ppm",
+                    "{} {} · {} {} · {} {} · {} {} · {} {:.2} ms · {} {:.1} ppm",
                     self.s("link_test_lost"),
                     summary.lost,
+                    self.s("link_test_corrupt"),
+                    summary.corrupt,
                     self.s("link_test_dup"),
                     summary.duplicates,
                     self.s("link_test_reorder"),
@@ -1117,6 +1132,15 @@ impl App {
                     summary.jitter_ms,
                     self.s("link_test_skew"),
                     summary.clock_skew_ppm
+                ));
+                ui.label(format!(
+                    "{} {:.1} / {:.1} / {:.1} ms · {} {:.1} ms",
+                    self.s("link_test_delay"),
+                    summary.delay_ms_min,
+                    summary.delay_ms_mean,
+                    summary.delay_ms_max,
+                    self.s("link_test_offset"),
+                    summary.clock_offset_ms
                 ));
             }
         }

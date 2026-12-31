@@ -67,7 +67,6 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("dest_local_output", "本机输出", "local output"),
     ("dest_forward_to", "转发给", "forward to"),
     ("dest_none", "不转发", "not forwarded"),
-    ("dest_device", "输出设备", "output device"),
     ("virtual_tag", "虚拟声卡", "virtual audio"),
     (
         "client_dest_hint",
@@ -96,14 +95,21 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("link_test", "通讯数据测试", "Link test"),
     (
         "link_test_hint",
-        "发送探测包对本端 → 对端的链路做丢包/乱序/抖动/时钟偏差统计；接收端的逐包记录文件写在它的程序运行目录：",
-        "Sends probe packets to measure loss, reordering, jitter and clock skew; the receiver writes a per-packet record file into its run directory:",
+        "点一次跑一轮：1000 个包 / 200 包每秒（约 5 s），对端只产出一个文件。文件落在对端程序运行目录，\
+         逐包记录序号、字节、发送/接收时间并校验载荷一致性；汇总包含丢包、损坏、重复、乱序、抖动、时钟偏差与相对延迟：",
+        "One click runs one round (1000 packets at 200 pps, ~5 s) and the peer writes exactly one file. \
+         It records seq/bytes/timestamps per packet, verifies payload integrity, and summarises loss, corruption, \
+         duplicates, reordering, jitter, clock skew and relative delay:",
     ),
     ("link_test_start", "发送测试数据", "Send test data"),
     ("link_test_started", "已开始发送测试数据。", "Test data is being sent."),
     ("link_test_sending", "发送中", "sending"),
     ("link_test_file", "记录文件：", "record file:"),
     ("link_test_packets", "已记录包数：", "recorded packets:"),
+    ("link_test_received", "已收到", "received"),
+    ("link_test_corrupt", "损坏", "corrupt"),
+    ("link_test_delay", "相对延迟 min/mean/max", "relative delay min/mean/max"),
+    ("link_test_offset", "时钟偏移", "clock offset"),
     ("link_test_lost", "丢包", "lost"),
     ("link_test_dup", "重复", "duplicates"),
     ("link_test_reorder", "乱序", "reordered"),

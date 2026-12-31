@@ -88,6 +88,11 @@ pub struct ClientSnapshot {
     /// 该客户端自会话开始累计收发的负载字节数。
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+    /// 距最后一包**音频**过去多少毫秒（`None` = 从未收到音频）。
+    ///
+    /// 由网络线程直接按收到的包记录，不依赖引擎解码流的生命周期，因此不会因为
+    /// 抖动缓冲重建、路由刷新等原因抖动，「对端正在采集」的判据是稳定的。
+    pub audio_age_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +101,8 @@ struct ClientRecord {
     addr: SocketAddr,
     name: Option<String>,
     last_rx: Instant,
+    /// 最后一包 Opus 音频的到达时间（只统计音频，保活/测试包不算）。
+    last_audio: Option<Instant>,
     tx_bytes: u64,
     rx_bytes: u64,
 }
@@ -107,6 +114,7 @@ impl ClientRecord {
             addr,
             name,
             last_rx: Instant::now(),
+            last_audio: None,
             tx_bytes: 0,
             rx_bytes: 0,
         }
@@ -119,6 +127,9 @@ impl ClientRecord {
             name: self.name.clone(),
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,
+            audio_age_ms: self
+                .last_audio
+                .map(|at| at.elapsed().as_secs_f64() * 1000.0),
         }
     }
 }
@@ -457,6 +468,9 @@ pub fn spawn_network_bridge(
                                     .find(|c| c.addr == from)
                                     .map(|c| {
                                         c.last_rx = Instant::now();
+                                        if pkt.header.frame_type == FrameType::Opus {
+                                            c.last_audio = Some(Instant::now());
+                                        }
                                         c.rx_bytes += pkt.payload.len() as u64;
                                         c.id
                                     })

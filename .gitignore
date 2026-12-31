@@ -45,3 +45,6 @@ packaging/**/Output/
 /.trae/
 *.hprof
 hs_err_pid*.log
+
+# 本机通讯测试落盘的记录文件（用户手动分析用，不纳入版本库）
+test/

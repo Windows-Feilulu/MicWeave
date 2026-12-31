@@ -47,6 +47,8 @@ class MainActivity : AppCompatActivity() {
     private var capturing = false
     /// 最近一次状态里对端是否在采集（决定是否禁用本机的「开始采集」）。
     private var peerCapturing = false
+    /// 通讯数据测试是否正在发包（一轮未跑完时按钮禁用，避免连点产生多轮/多文件）。
+    private var linkSending = false
     /// 最近一次网络状态（连接状态、对端地址、对端是否在采集）。
     private var lastNetwork: JSONObject? = null
     private var lang: String = Strings.detectLang()
@@ -506,7 +508,7 @@ class MainActivity : AppCompatActivity() {
         captureButton.isEnabled = handle != 0L && connected
         captureButton.text = Strings.t(lang, if (capturing) "capture_stop" else "capture_start")
         // 没有对端时发探测包没有意义，直接置灰。
-        linkTestButton.isEnabled = handle != 0L && connected
+        linkTestButton.isEnabled = handle != 0L && connected && !linkSending
     }
 
     /**
@@ -517,6 +519,11 @@ class MainActivity : AppCompatActivity() {
         if (handle == 0L) return
         if (lastNetwork?.optBoolean("connected") != true) {
             statusView.text = Strings.t(lang, "link_test_needs_peer")
+            return
+        }
+        if (linkSending) {
+            // 一轮没跑完就不再发新请求：一次点击 = 一轮 = 对端一个文件。
+            statusView.text = Strings.t(lang, "link_test_sending")
             return
         }
         val version = try {
@@ -530,6 +537,8 @@ class MainActivity : AppCompatActivity() {
             statusView.text = MicWeaveBridge.lastError(handle)
             return
         }
+        linkSending = true
+        linkTestButton.isEnabled = false
         statusView.text = Strings.t(lang, "link_test_started")
     }
 
@@ -598,11 +607,36 @@ class MainActivity : AppCompatActivity() {
         val network = status.optJSONObject("network")
         lastNetwork = network
         peerCapturing = network?.optBoolean("peer_active") == true
+        // 通讯数据测试：一轮的进度与最近一次汇总（文件在对端程序运行目录里）。
+        val link = status.optJSONObject("link_test")
+        linkSending = link?.optBoolean("sending") == true
         renderState()
         renderClients(status, network)
 
         val lines = mutableListOf<String>()
         val t = { key: String -> Strings.t(lang, key) }
+        link?.let { info ->
+            if (info.optBoolean("sending")) {
+                lines += String.format(
+                    "%s #%d %d/%d",
+                    t("link_test_sending"),
+                    info.optInt("run"),
+                    info.optInt("sent"),
+                    info.optInt("planned"),
+                )
+            }
+            info.optJSONObject("summary")?.let { summary ->
+                lines += String.format(
+                    "%s lost=%d corrupt=%d dup=%d reorder=%d jitter=%.2fms",
+                    summary.optString("path"),
+                    summary.optLong("lost"),
+                    summary.optLong("corrupt"),
+                    summary.optLong("duplicates"),
+                    summary.optLong("reordered"),
+                    summary.optDouble("jitter_ms", 0.0),
+                )
+            }
+        }
         val format = status.optJSONObject("session_format")
         val rate = format?.optInt("sample_rate") ?: 0
         val ch = format?.optInt("channels") ?: 0

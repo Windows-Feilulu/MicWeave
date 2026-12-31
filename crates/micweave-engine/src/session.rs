@@ -346,6 +346,8 @@ const DEVICE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceState {
+    /// 采集关闭：设备根本没打开（不用麦克风时不占用设备）。
+    Idle,
     Ok,
     Degraded,
 }
@@ -353,6 +355,7 @@ enum DeviceState {
 impl DeviceState {
     fn as_str(&self) -> &'static str {
         match self {
+            DeviceState::Idle => "idle",
             DeviceState::Ok => "ok",
             DeviceState::Degraded => "degraded",
         }
@@ -431,8 +434,6 @@ struct RemoteIn {
     clock_start: Instant,
     frame_buf: Vec<f32>,
     pending: Vec<f32>,
-    /// Wall-clock instant of the last audio packet from this client.
-    last_rx: Option<Instant>,
     rx_frames: u64,
     frames: u64,
     samples: u64,
@@ -458,7 +459,6 @@ impl RemoteIn {
             clock_start: Instant::now(),
             frame_buf: vec![0.0; frame_samples],
             pending: Vec::with_capacity(frame_samples * 4),
-            last_rx: None,
             rx_frames: 0,
             frames: 0,
             samples: 0,
@@ -479,13 +479,7 @@ impl RemoteIn {
             pkt.payload.clone(),
             now_ms,
         );
-        self.last_rx = Some(Instant::now());
         self.rx_frames += 1;
-    }
-
-    /// 距最后一包音频过去的毫秒数（`None` = 从未收到）。
-    fn since_last_packet_ms(&self) -> Option<f64> {
-        self.last_rx.map(|at| at.elapsed().as_secs_f64() * 1000.0)
     }
 
     fn pump(&mut self) {
@@ -508,11 +502,14 @@ impl RemoteIn {
 }
 
 /// 一个本机采集源（麦克风 / 系统回放 / 测试音）。
+///
+/// `source` 为 `None` 表示**采集关闭**：设备没有被打开，系统里也不会显示「麦克风正在使用」。
+/// 只有用户点了「开始采集」才会打开设备，关掉后立即释放。
 struct SourceNode {
     /// 路由名，同时是转发边里的源名字。
     name: String,
     ep: EndpointConfig,
-    source: Box<dyn AudioSource>,
+    source: Option<Box<dyn AudioSource>>,
     reference: Option<Box<dyn AudioSource>>,
     stages: Vec<Box<dyn ProcessingStage>>,
     pending: Vec<f32>,
@@ -583,6 +580,8 @@ struct RouteView {
 
 /// 一帧的上下文：格式、网络桥与路由表。
 struct TickEnv<'a> {
+    cfg: &'a Config,
+    synthetic: bool,
     format: AudioFormat,
     frame_samples: usize,
     frame_ms: usize,
@@ -596,11 +595,16 @@ struct TickEnv<'a> {
     tap_client: Option<ClientId>,
 }
 
-/// 通讯数据测试在本端的运行时状态：收到探测包就写文件，停止 2 s 后自动收尾。
+/// 通讯数据测试在本端的运行时状态。
+///
+/// **一轮 = 一个文件**：以探测包里的 `run` 编号为准，收满本轮声明的包数（或超时）后收尾；
+/// 同一轮迟到的包不会再开新文件，因此用户点一次只会在磁盘上留下一个文件。
 struct LinkTestState {
     dir: PathBuf,
     receiver: serde_json::Value,
     recorder: Option<LinkTestRecorder>,
+    /// 已收尾的轮次，用来丢弃迟到的包（避免为同一轮再开一个文件）。
+    finished_runs: Vec<u32>,
     summary: Option<LinkTestSummary>,
 }
 
@@ -610,19 +614,41 @@ impl LinkTestState {
             dir,
             receiver,
             recorder: None,
+            finished_runs: Vec::new(),
             summary: None,
         }
     }
 
-    /// 处理一个探测包：必要时先建文件（第一次收到才开始记录）。
+    /// 处理一个探测包：换轮次时先收尾上一轮，再为这一轮建文件（只建一次）。
     fn handle(&mut self, pkt: &InboundPacket) {
         let Some(probe) = decode_probe(&pkt.payload) else {
             return;
         };
-        if self.recorder.is_none() {
-            match LinkTestRecorder::open(&self.dir, self.receiver.clone(), Instant::now()) {
+        if self.finished_runs.contains(&probe.run) {
+            // 这一轮已经收尾（多半是超时后才到达的尾部包），不再开新文件。
+            return;
+        }
+        let same_run = self
+            .recorder
+            .as_ref()
+            .map(|r| r.run() == probe.run)
+            .unwrap_or(false);
+        if !same_run {
+            self.finish();
+            match LinkTestRecorder::open(
+                &self.dir,
+                self.receiver.clone(),
+                probe.run,
+                probe.total,
+                Instant::now(),
+            ) {
                 Ok(recorder) => {
-                    tracing::info!(path = %recorder.path().display(), "link test recording started");
+                    tracing::info!(
+                        path = %recorder.path().display(),
+                        run = probe.run,
+                        total = probe.total,
+                        "link test recording started"
+                    );
                     self.recorder = Some(recorder);
                 }
                 Err(e) => {
@@ -632,38 +658,47 @@ impl LinkTestState {
             }
         }
         if let Some(recorder) = self.recorder.as_mut() {
-            if let Err(e) = recorder.record(&probe, crate::linktest::now_unix_us() as i64) {
+            let now_us = crate::linktest::now_unix_us() as i64;
+            if let Err(e) = recorder.record(&probe, &pkt.payload, now_us) {
                 tracing::warn!(error = %e, "link-test recording failed");
             }
         }
     }
 
-    /// 对端停止发送 2 s 后收尾（写汇总行并关闭文件）。
-    fn poll_idle(&mut self) {
+    /// 收满本轮全部包、或超过「计划时长 + 宽限」后收尾（不靠空闲判断，
+    /// 否则发送端一卡顿就会把同一轮拆成好几个文件）。
+    fn poll(&mut self) {
         let Some(recorder) = self.recorder.as_ref() else {
             return;
         };
-        if recorder.last_rx().elapsed() < Duration::from_secs(2) || recorder.packets() == 0 {
+        if recorder.packets() == 0 || !recorder.should_finish() {
             return;
         }
         self.finish();
     }
 
     fn finish(&mut self) {
-        let Some(mut recorder) = self.recorder.take() else {
+        let Some(recorder) = self.recorder.take() else {
             return;
         };
+        let run = recorder.run();
         match recorder.finish() {
             Ok(summary) => {
                 tracing::info!(
                     path = %summary.path,
                     received = summary.received,
+                    valid = summary.valid,
                     lost = summary.lost,
+                    corrupt = summary.corrupt,
                     "link test finished"
                 );
                 self.summary = Some(summary);
             }
             Err(e) => tracing::warn!(error = %e, "link-test summary failed"),
+        }
+        self.finished_runs.push(run);
+        if self.finished_runs.len() > 16 {
+            self.finished_runs.remove(0);
         }
     }
 
@@ -673,13 +708,23 @@ impl LinkTestState {
             .as_ref()
             .map(|r| r.path().display().to_string())
             .or_else(|| self.summary.as_ref().map(|s| s.path.clone()));
-        let packets = self.recorder.as_ref().map(|r| r.packets()).unwrap_or(0);
         if path.is_none() && sender.is_none() && self.summary.is_none() {
             return None;
         }
+        let (packets, received) = match self.recorder.as_ref() {
+            Some(recorder) => (recorder.packets(), recorder.unique()),
+            None => (0, 0),
+        };
         Some(LinkTestStatus {
+            run: sender
+                .map(|s| s.run())
+                .or_else(|| self.summary.as_ref().map(|s| s.run))
+                .unwrap_or(0),
             path,
             packets,
+            received,
+            lost: self.summary.as_ref().map(|s| s.lost).unwrap_or(0),
+            corrupt: self.summary.as_ref().map(|s| s.corrupt).unwrap_or(0),
             sending: sender.map(|s| !s.is_done()).unwrap_or(false),
             sent: sender.map(|s| s.sent()).unwrap_or(0),
             planned: sender.map(|s| s.planned()).unwrap_or(0),
@@ -783,6 +828,24 @@ impl Graph {
 
         // ---- 3. 本机采集：读取 → 处理 → 转发 ----
         for src in self.sources.iter_mut() {
+            // 采集开关决定设备的开与关：关闭时设备根本没打开，系统里也不会显示被占用。
+            if env.capture && !src.is_open() {
+                match src.open(env.cfg, env.synthetic) {
+                    Ok(()) => {
+                        tracing::info!(route = %src.name, device = ?src.device, "capture device opened");
+                    }
+                    Err(e) => {
+                        if src.state != DeviceState::Degraded {
+                            src.state = DeviceState::Degraded;
+                            src.hotplug_events += 1;
+                            tracing::warn!(route = %src.name, error = %e, "cannot open capture device");
+                        }
+                    }
+                }
+            } else if !env.capture && src.is_open() {
+                src.close();
+                tracing::info!(route = %src.name, "capture device closed");
+            }
             src.read_available();
             let dests = env.routing.local.get(&src.name);
             while src.pending.len() >= fs {
@@ -824,14 +887,50 @@ fn remote_key(peer: ClientId) -> String {
 }
 
 impl SourceNode {
+    /// 打开（或重新打开）采集设备。`capture` 关闭时不调用，设备保持未打开状态。
+    fn open(&mut self, cfg: &Config, synthetic: bool) -> Result<()> {
+        let format = AudioFormat::new(cfg.session.sample_rate, cfg.session.channels);
+        let processing: Vec<ProcessingConfig> = cfg
+            .routes
+            .iter()
+            .find(|r| r.name == self.name)
+            .map(|r| r.processing.clone())
+            .unwrap_or_default();
+        let reference = open_reference(cfg, &processing, &self.ep, synthetic)?;
+        let opened = build_source(&self.ep, format, synthetic, &self.name)?;
+        self.source = Some(opened.source);
+        self.reference = reference;
+        self.device = opened.device;
+        self.is_default = opened.is_default;
+        self.state = DeviceState::Ok;
+        Ok(())
+    }
+
+    /// 关掉采集设备（用户停止采集时调用）。
+    fn close(&mut self) {
+        self.source = None;
+        self.reference = None;
+        self.device = None;
+        self.state = DeviceState::Idle;
+        self.pending.clear();
+        self.level_db = -100.0;
+    }
+
+    fn is_open(&self) -> bool {
+        self.source.is_some()
+    }
+
     fn read_available(&mut self) {
+        let Some(source) = self.source.as_mut() else {
+            return;
+        };
         let mut pulls = 0usize;
         let frame_samples = self.frame_buf.len();
         loop {
             if pulls == MAX_PULLS_PER_TICK {
                 break;
             }
-            let n = match self.source.read(&mut self.read_buf) {
+            let n = match source.read(&mut self.read_buf) {
                 Ok(n) => n,
                 Err(e) => {
                     tracing::warn!(source = %self.name, error = %e, "capture read failed");
@@ -1630,13 +1729,24 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             if aec_runtime.is_none() {
                 aec_runtime = route_aec;
             }
-            let reference = open_reference(cfg, &route.processing, &route.source, opts.synthetic)?;
-            let opened = build_source(&route.source, format, opts.synthetic, &route.name)?;
+            // 采集关闭时**根本不打开设备**：服务端默认不采集任何东西，等用户手动开启。
+            let capture_on = opts.capture.load(Ordering::Relaxed);
+            let mut source = None;
+            let mut reference = None;
+            let mut device = None;
+            let mut is_default = false;
+            if capture_on {
+                reference = open_reference(cfg, &route.processing, &route.source, opts.synthetic)?;
+                let opened = build_source(&route.source, format, opts.synthetic, &route.name)?;
+                source = Some(opened.source);
+                device = opened.device;
+                is_default = opened.is_default;
+            }
             source_idx = Some(graph.sources.len());
             graph.sources.push(SourceNode {
                 name: route.name.clone(),
                 ep: route.source.clone(),
-                source: opened.source,
+                source,
                 reference,
                 stages,
                 pending: Vec::with_capacity(frame_samples * 4),
@@ -1646,9 +1756,13 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 frames: 0,
                 samples: 0,
                 underruns: 0,
-                device: opened.device,
-                is_default: opened.is_default,
-                state: DeviceState::Ok,
+                device,
+                is_default,
+                state: if capture_on {
+                    DeviceState::Ok
+                } else {
+                    DeviceState::Idle
+                },
                 hotplug_events: 0,
                 last_device_probe: Instant::now(),
                 level_db: -100.0,
@@ -1702,26 +1816,35 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     let mut link_sender: Option<LinkTestSender> = None;
 
     loop {
+        // 一轮测试跑完（或本端没有在对端记录）之前，忽略新的点击：一次点击 = 一轮 = 一个文件。
+        let sender_busy = link_sender.as_ref().map(|s| !s.is_done()).unwrap_or(false);
         if let Some(opts) = control.take_link_test() {
-            tracing::info!(
-                packets = opts.packets,
-                pps = opts.packets_per_sec,
-                bytes = opts.payload_bytes,
-                "starting link test"
-            );
-            link_sender = Some(LinkTestSender::new(&opts, Instant::now()));
-            link_state.summary = None;
+            if sender_busy {
+                tracing::info!("link test already running; ignoring the new request");
+            } else {
+                tracing::info!(
+                    packets = opts.packets,
+                    pps = opts.packets_per_sec,
+                    bytes = opts.payload_bytes,
+                    "starting link test"
+                );
+                link_sender = Some(LinkTestSender::new(&opts, Instant::now()));
+                link_state.summary = None;
+            }
         }
-        if let Some(payload) = link_sender.as_mut().and_then(|s| s.poll(Instant::now())) {
-            if let Some(bridge) = bridge.as_ref() {
-                let _ = bridge.outbound.send(OutboundAudio {
-                    target: None,
-                    stream_id: 0,
-                    seq: 0,
-                    timestamp: 0,
-                    frame_type: FrameType::Test,
-                    payload,
-                });
+        if let Some(sender) = link_sender.as_mut() {
+            // 每个 tick 补发到点该发的包：某次 tick 变慢也不会把整轮拖长。
+            for payload in sender.poll_due(Instant::now(), 64) {
+                if let Some(bridge) = bridge.as_ref() {
+                    let _ = bridge.outbound.send(OutboundAudio {
+                        target: None,
+                        stream_id: 0,
+                        seq: 0,
+                        timestamp: 0,
+                        frame_type: FrameType::Test,
+                        payload,
+                    });
+                }
             }
         }
         // 路由表只在开关或客户端集合变化时重建。
@@ -1815,6 +1938,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
 
         let tick_started = Instant::now();
         let env = TickEnv {
+            cfg,
+            synthetic: opts.synthetic,
             format,
             frame_samples,
             frame_ms: cfg.session.frame_ms,
@@ -1828,7 +1953,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             tap_client: control.tap_client(),
         };
         graph.tick(&env, &mut link_state)?;
-        link_state.poll_idle();
+        link_state.poll();
         probe_devices(&mut graph, cfg, opts.synthetic);
         tracker.push(tick_started.elapsed().as_secs_f64() * 1000.0);
 
@@ -1942,6 +2067,10 @@ fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool) {
     }
     let format = AudioFormat::new(cfg.session.sample_rate, cfg.session.channels);
     for src in &mut graph.sources {
+        // 采集关闭的源没有打开设备，不参与探活，也不会被“降级”。
+        if !src.is_open() {
+            continue;
+        }
         if src.last_device_probe.elapsed() < DEVICE_PROBE_INTERVAL {
             continue;
         }
@@ -1957,7 +2086,7 @@ fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool) {
                 if src.state == DeviceState::Degraded {
                     tracing::info!(route = %src.name, device = ?opened.device, "capture device reattached");
                 }
-                src.source = opened.source;
+                src.source = Some(opened.source);
                 src.device = opened.device;
                 src.is_default = opened.is_default;
                 src.state = DeviceState::Ok;
@@ -1967,7 +2096,7 @@ fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool) {
                 if src.state == DeviceState::Ok {
                     src.state = DeviceState::Degraded;
                     src.hotplug_events += 1;
-                    src.source = paced(Box::new(SilenceSource::new(format)));
+                    src.source = Some(paced(Box::new(SilenceSource::new(format))));
                     tracing::warn!(route = %src.name, device = %recorded, error = %e, "capture device lost; route degraded to silence");
                 }
             }
@@ -2117,20 +2246,17 @@ fn make_status(
         let mut last_packet: Option<f64> = None;
         let mut total_rx_frames = 0u64;
         for snap in &snapshots {
-            let (mut frames, mut level, mut age) = (0u64, -100.0f32, None);
+            let (mut frames, mut level) = (0u64, -100.0f32);
             for ((peer, _), rx) in &graph.remotes {
                 if *peer == snap.id {
                     frames += rx.rx_frames;
                     level = level.max(rx.level_db);
-                    if let Some(ms) = rx.since_last_packet_ms() {
-                        age = Some(match age {
-                            Some(prev) => f64::min(prev, ms),
-                            None => ms,
-                        });
-                    }
                 }
             }
-            let capturing = frames > 0 && age.map(|ms| ms < 1000.0).unwrap_or(false);
+            // 采集判据只看网络线程记下的「最后一包音频多久之前」，与解码流是否重建无关，
+            // 这样状态横幅不会在「对端正在采集 / 已连接」之间来回闪。
+            let age = snap.audio_age_ms;
+            let capturing = age.map(|ms| ms < 1_500.0).unwrap_or(false);
             peer_active |= capturing;
             if frames > 0 {
                 total_rx_frames += frames;
