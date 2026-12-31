@@ -87,11 +87,11 @@ micweave start --preset local-loopback --synthetic --duration-secs 3 --status-fi
 | `--duration-secs <n>` | 到时自动结束 |
 | `--status-file <path>` | 状态文件路径，默认 `micweave-status.json` |
 | `--aec` | 在采集类路由前插入 AEC 阶段，并置 `aec.enabled = true` |
-| `--aec-delay-ms <f>` | far-end reference 延迟对齐值（由 `micweave calibrate` 测得） |
+| `--aec-delay-ms <f>` | 手填的参考延迟覆盖值（正常不需要：引擎自动估计） |
 | `--input-device <name>` | 把所有采集类端点（`mic` / `loopback`）绑定到该设备 |
 | `--output-device <name>` | 把所有播放类端点（`speaker` / `virtual_mic`）绑定到该设备 |
-| `--model <dir>` | LocalVQE 模型目录；缺省用内置 NLMS |
-| `--gpu` | 优先 CUDA 后端（不可用时自动回退 CPU/NLMS） |
+| `--model <dir>` | LocalVQE 模型目录；缺省用内置 PFDAF（纯 CPU、自动参考对齐） |
+| `--gpu` | LocalVQE 走 CUDA 后端（仅配置了 `--model` 时才有意义） |
 
 运行中会周期性写状态文件；结束时逐条打印路由实际解析到的设备
 （`route <name> device=<resolved> state=ok|degraded hotplug=<n>`）与 `SessionReport` JSON。
@@ -111,10 +111,11 @@ micweave status --json --status-file /tmp/status.json
 ### 2.5 `aec`
 
 ```bash
-micweave aec bench --frames 500      # 每 hop 处理耗时、实时倍数、是否在 16 ms 预算内
+micweave aec bench --frames 500      # 默认引擎（PFDAF）每 hop 处理耗时、实时倍数、是否在 16 ms 预算内
 micweave aec probe --model /opt/localvqe/v1.4-aec --gpu
 ```
 
+`bench` 跑的就是通话里实际使用的引擎（内置 PFDAF，纯 CPU）。
 `probe` 输出：桥接库是否找到、候选路径、请求的后端、**实际选中的后端与引擎**、
 hop size 与采样率。没有桥接库时会明确显示回退到 NLMS。
 
@@ -206,9 +207,11 @@ cargo run -p micweave-gui      # 或运行打包后的 micweave-gui
 左侧面板：
 
 - **本机输出**：一份设备列表（写到虚拟声卡时它本身就是「麦克风」，列表里带「虚拟声卡」标记，
-  不再有「输出设备」和「虚拟麦克风」两个一模一样的下拉）；
-- **回声消除**：开关、CPU/GPU 后端；
-- **传输**：`服务端（监听）` / `客户端（连接）` 角色、对端地址、监听端口、合成模式，
+  不再有「输出设备」和「虚拟麦克风」两个一模一样的下拉）。用途是「对端的声音放给谁」：
+  选扬声器/耳机＝自己听；选虚拟声卡＝把对端声音当麦克风喂给别的应用；
+- **回声消除**：开关。引擎固定为内置 PFDAF（纯 CPU，分区块频域自适应滤波），**参考延迟由
+  引擎自动估计**，界面不再有 CPU/GPU 后端选择，也没有手填延迟的输入框；
+- **传输**：`服务端（监听）` / `客户端（连接）` 角色、对端地址、监听端口，
   以及 `连接` / `断开`。
 
 右侧状态面板：
@@ -224,9 +227,10 @@ cargo run -p micweave-gui      # 或运行打包后的 micweave-gui
   设备**只枚举一次**：写到虚拟声卡时它本身就是「麦克风」（列表里会带「虚拟声卡」标记），
   不再出现「输出设备 / 虚拟麦克风」两份同名列表。
 - **回声测试在客户端行里**：每个客户端各有一个「测试回声」按钮和「测试输出」设备下拉，
-  测出的延迟按客户端分别显示（每个客户端的回声路径不同），测量值同时写入
-  `aec.delay_ms`。算法是 GCC-PHAT（白化互相关 + 多峰候选 + 多轮投票），结果显示
-  候选延迟、置信度（主峰/次峰）、投票一致性与旧算法置信度对比。
+  测出的延迟按客户端分别显示（每个客户端的回声路径不同）。算法是 GCC-PHAT（白化互相关 +
+  多峰候选 + 多轮投票），结果显示候选延迟、置信度（主峰/次峰）、投票一致性与旧算法置信度对比。
+  该测量只用于**信息展示**：AEC 的参考延迟由引擎自动估计（客户端行里同处显示自动估计值与
+  置信度），不需要把测量值填进配置。
 - **通讯数据测试**：点一次跑一轮（1000 包 / 200 pps ≈ 5 s），**轮次进行中按钮禁用**，
   对端只产出一个文件 `micweave-linktest-<轮次>-<时间>.jsonl`（在**接收端**的程序运行目录，
   `MICWEAVE_LINKTEST_DIR` 可覆盖）。逐包记录序号、字节、发送/接收时间、单向延迟、重复/乱序，
@@ -237,12 +241,17 @@ cargo run -p micweave-gui      # 或运行打包后的 micweave-gui
   被占用）；点「开始采集」才打开设备，再点一次立即释放。
 - **管线诊断（屏幕）**：面板给出采集帧率/期望帧率、实时比、发送与接收包率、抖动缓冲深度、
   PLC 补偿占比、播放缓冲与欠载、tick 间隔与慢 tick 次数，用一句结论指出瓶颈落在哪一级。
+- **AEC 自检**：状态面板底部一块，直接摊开引擎级诊断——引擎名与算法延迟、**自动估计的参考
+  延迟 + 置信度 + 估计/采信次数**、滤波器尾巴（`12 × 16 ms = 192 ms`）、ERLE（含「只算线性
+  滤波器」的值）、双讲占比、参考削波占比、相干度，并把最近约 4 s 的 ERLE 曲线画成折线；
+  旁边的 **「导出 AEC 自检报告」** 与「导出诊断报告」同源（同一份文件）。
 - **诊断报告（回声消除主题）**：点 **「导出诊断报告」** 生成
   `micweave-pipeline-<时间戳>.md`（程序运行目录，`MICWEAVE_LINKTEST_DIR` 可覆盖），正文按
-  **回声路径 → 消回效果（ERLE 当前/均值/最小/最大）→ 参考信号质量（参考/麦克风电平、静音占比）
-  → 建议动作** 组织；通用管线指标压成一张附表（只用于排除「根本没收/没发」），末尾附完整状态
-  JSON。状态文件里对应的字段是 `aec` 与 `pipeline`。
-- 运行时统计：帧数 / 欠载 / 隐藏帧 / tick 延迟 / 网络吞吐 / AEC 后端 / 延迟对齐与 ERLE。
+  **回声路径（自动估计延迟/置信度/滤波器尾巴）→ 消回效果（ERLE 当前/均值/最小/最大 + 曲线 +
+  只算线性滤波的值）→ 参考信号质量（参考/麦克风电平、静音占比）→ 非线性与双讲（双讲占比、
+  参考削波、相干度）→ 建议动作** 组织；通用管线指标压成一张附表（只用于排除「根本没收/没发」），
+  末尾附完整状态 JSON。状态文件里对应的字段是 `aec`（含 `aec.engine` 诊断块）与 `pipeline`。
+- 运行时统计：帧数 / 欠载 / 隐藏帧 / tick 延迟 / 网络吞吐 / AEC 引擎与 ERLE。
 
 任意一端随时都可以采集，不再有「一方采集另一方让位」的限制。
 
@@ -252,10 +261,11 @@ cargo run -p micweave-gui      # 或运行打包后的 micweave-gui
 - **无控制台窗口**：Windows 发布版按 `windows_subsystem = "windows"` 链接，
   双击 `micweave-gui.exe` 不会弹出命令行窗口；`micweave.exe`（CLI）仍是控制台程序。
 
-「回声消除」分组里的 **测量回声延迟** 已移到客户端面板（每客户端一个按钮 + 输出设备下拉），
+「回声消除」分组里的 **测量回声延迟** 在客户端面板（每客户端一个按钮 + 输出设备下拉），
 因为每个客户端的回声路径与延迟都不同；按钮在**会话连接成功且对端正在采集**时才可点击，
 命中后本机从该客户端选定的输出设备外放校准音，客户端麦克风采到后经网络回传，本机检测延迟
-（3 轮取平均），结果按客户端分别显示并写入 `aec.delay_ms`。
+（3 轮取平均）。结果仅用于对照：**AEC 的参考延迟由引擎自动估计**，正常情况下不需要任何
+手工配置（`aec.delay_ms` 只作为自动估计失效时的后备覆盖）。
 
 ### 2.12 Android 端（APK）
 
@@ -349,11 +359,11 @@ shared_key = "至少八个字符"   # 可选；为空则不做握手鉴权
 
 [aec]
 enabled = true
-backend = "cpu"          # cpu | cuda
-model_path = "/opt/localvqe/v1.4-aec"  # 省略则用 NLMS
+# backend / model_path 只对 LocalVQE 有效；缺省（省略 model_path）用内置 PFDAF（纯 CPU）
+model_path = "/opt/localvqe/v1.4-aec"
 bypass = false
 use_loopback_reference = true
-delay_ms = 0.0           # 回声时间对齐；由 `micweave calibrate` 测得
+delay_ms = 0.0           # 手填覆盖值，正常保持 0：参考延迟由引擎自动估计
 
 [[routes]]
 name = "mic-to-virtual"
@@ -407,9 +417,12 @@ sink = { kind = "speaker" }
 - far-end reference 默认从系统 loopback 自动获取（`use_loopback_reference = true`，
   桌面端有效）。
 - 关闭 AEC 最快的方式是 `--config` 中设 `bypass = true`，无需改动路由。
-- 回声延迟超过自适应滤波器尾巴（NLMS 1024 tap ≈ 64 ms）时必须先跑
-  `micweave calibrate`，把建议值写入 `aec.delay_ms`；否则 ERLE 会很低甚至为 0。
-- 低端 CPU 上先跑 `micweave aec bench`，确认 p95 在 16 ms 以内。
+- 默认引擎 PFDAF 覆盖 **192 ms** 回声尾巴（12 × 16 ms），并**自动估计参考-麦克风延迟**，
+  正常不需要手填 `aec.delay_ms`；只有自动估计在你那台设备上持续失效时才把它当后备覆盖值。
+- 低端 CPU 上先跑 `micweave aec bench`，确认 p95 在 16 ms 以内（Windows release 实测
+  p50 0.047 ms / p95 0.057 ms / p99 2.32 ms，实时倍数约 191×）。
+- 想量化效果就导出「AEC 自检报告」：ERLE 曲线是否随时间抬高、双讲占比、参考削波占比、
+  自动估计延迟的置信度都在里面，报告末尾给出结论与建议动作。
 
 ## 6. 状态文件字段
 
@@ -423,7 +436,8 @@ sink = { kind = "speaker" }
 | `routes[].device` / `device_state` / `hotplug_events` | 绑定设备、`ok`/`degraded`、热插拔次数 |
 | `tick_latency` | 单次调度耗时 p50/p95/p99 |
 | `network` | 本地/对端地址与出站丢弃数 |
-| `aec` | 是否启用/旁路、实际后端、`delay_ms`、算法延迟、实时 `erle_db` |
+| `aec` | 是否启用/旁路、实际引擎（`pfda-cpu` / `nlms-cpu` / `localvqe-*`）、手填 `delay_ms`、算法延迟、实时 `erle_db` |
+| `aec.engine` | 引擎级诊断：`estimated_delay_ms` / `delay_confidence` / `delay_peak` / `delay_updates` / `delay_searches` / `erle_curve_db` / `erle_filter_db` / `double_talk_ratio` / `far_clip_ratio` / `coherence` / `partitions` / `tail_ms` / `frame_ms`（引擎不提供时为 `null`） |
 | `pipeline` | 管线诊断：`capture` / `send` / `receive` / `decode` / `playback` / `loop_stats` 六级指标 + `verdict` 中文结论（详见 [troubleshooting.md §3.1](troubleshooting.md)）；`decode.jitter_*` 是抖动缓冲明细（入队/重复/过期/溢出/裁剪/重对齐/队列深度），`jitter_depth_ms` 是真实的排队时长（`pending_packets × frame_ms`） |
 
 ## 7. 退出码

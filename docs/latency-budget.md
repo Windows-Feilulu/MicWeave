@@ -51,8 +51,12 @@ micweave latency --seconds 5 --delay-ms 20 --jitter-ms 5 --loss 0.02 --reorder 0
 ### 2.3.1 回声时间校准（`micweave calibrate`）
 
 AEC 只有在 far-end reference 与麦克风信号时间对齐时才会收敛。真实回环（输出缓冲 + 空间距离 +
-输入缓冲）常超过自适应滤波器尾巴（NLMS 默认 1024 tap = 64 ms），因此需要把测得的延迟写入
-`aec.delay_ms`，由 `AecStage` 内的 `DelayAligner` 在 16 kHz 域把 reference 延迟对齐。
+输入缓冲）常达几十到几百毫秒。**默认引擎 PFDAF 自己估计这段延迟**
+（GCC-PHAT，每 1 s 在最近 1 s 窗口上重估，置信度门限 + 抖动滞回），因此正常情况下不需要手填；
+`aec.delay_ms` 退化为后备覆盖值，`AecStage` 内的 `DelayAligner` 只在你显式给了这个值时才生效。
+
+`micweave calibrate` 仍然保留，用途变成**独立测量与交叉验证**：它给出的延迟可以和状态文件里
+`aec.engine.estimated_delay_ms` 对照（两者差很多说明回声路径里有额外成分，例如双讲或强反射）。
 
 测量流程（排程 3.13）：
 
@@ -74,14 +78,14 @@ AEC 只有在 far-end reference 与麦克风信号时间对齐时才会收敛。
 
 ```bash
 micweave calibrate --input-device "Microphone" --output-device "Headphones" --json
-micweave start --preset mic-to-virtual --aec --aec-delay-ms 42.0
+micweave start --preset mic-to-virtual --aec --aec-delay-ms 42.0   # 42.0 只是后备覆盖
 ```
 
 验证边界：本机没有可用声卡/扬声器回环时只能验证算法本身——`--synthetic --simulated-delay-ms`
 用合成回环（同一份 chirp 延迟 D 采样后叠加噪底）验证“已知延迟 → 估计值”闭环，单测覆盖
-35 ms（短）与 420 ms（超出 64 ms 滤波器尾巴）两档，误差 < 1–2 ms；真实设备测量需在有声卡的
-机器上执行。运行期状态文件会带出 `aec.delay_ms` 与实时 `erle_db`，以及 ERLE 分布、参考/麦克风
-电平与参考静音占比（回声诊断报告的数据来源）。
+35 ms（短）与 420 ms（超出 64 ms 旧 NLMS 滤波器尾巴）两档，误差 < 1–2 ms；真实设备测量需在有声卡的
+机器上执行。运行期状态文件会带出 `aec`（含自动估计延迟、ERLE 分布、参考/麦克风电平、参考静音
+占比）与 `aec.engine`（ERLE 曲线、双讲占比、削波占比、相干度），也就是回声诊断报告的数据来源。
 
 
 ### 2.4 当前实测参考（合成链路，本机）

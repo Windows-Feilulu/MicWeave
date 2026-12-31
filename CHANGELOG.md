@@ -1,6 +1,89 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.1**。
+本项目遵循语义化版本；当前为 **0.2.2**。
+
+## [0.2.2] — 2027-01-01
+
+回声消除推倒重做：换掉「短尾巴 + 靠用户手填延迟」的 NLMS，改用工业界成熟思路的
+**PFDAF（分区块频域自适应滤波）+ 自动参考对齐 + 残余回声抑制**；界面同步清理。
+详见 [ADR-0007](docs/adr/0007-pfdaf-aec-engine.md)。
+
+### 回声消除：为什么换引擎
+
+真机（手机外放 → 电脑麦克风）上有三个绕不过去的问题：
+
+1. **尾巴太短**：NLMS 1024 tap 在 16 kHz 下只有 64 ms，房间混响 + 设备缓冲轻易超出；
+2. **时间差靠人填**：默认 `aec.delay_ms = 0` 时实测 ERLE **−1.2 dB**（等于没有 AEC），
+   填对 120 ms 才有 23.9 dB —— 用户根本填不出来；
+3. **非线性残留**：扬声器压缩/削波不是线性系统，线性滤波器消不掉，NLMS 也没有残余抑制。
+
+### 新引擎 `crates/micweave-aec/src/pfda.rs`
+
+- 块长 = hop = 256 样本（16 ms）、FFT 512 重叠保留、**12 个分区块 = 192 ms 尾巴**；
+  频域按 bin 功率归一化 NLMS，泄漏因子 0.9995，误差谱做约束（避免循环卷积污染梯度）。
+- **自动参考对齐**：每 1 s 在最近 1 s 的参考/麦克风上跑 GCC-PHAT（±500 ms、多峰候选、
+  置信度门限 0.5、抖动 < 2 ms 忽略、> 5 ms 清空滤波器历史）。**不再需要用户填延迟**。
+- **残余回声抑制（RES）**：按 bin 用 `|Y|²/|M|²` 估回声占比做 Wiener 增益（上限 18 dB），
+  专治削波/压缩这类非线性残留。
+- **双讲不冻结自适应**：早期试验的「双讲冻结」会在启动或延迟切换后把 ERLE 锁死在 3.8 dB，
+  已彻底移除，改由归一化 LMS + 逐 bin RES 保住近端语音。
+- 每块 4 次 512 点 FFT + 12×257 复数乘加，纯 CPU 即可。Windows release 实测
+  （`micweave aec bench --frames 2000`）：p50 **0.047 ms**、p95 **0.057 ms**、
+  p99 **2.32 ms**（落在每秒一次的 GCC-PHAT 搜索上）、均值 0.084 ms，实时倍数 ≈ 191×。
+
+### 效果（合成回声路径：混响 + 扬声器软削波 + 120 ms 延迟）
+
+| 引擎 | 3–8 s 稳态 ERLE |
+|---|---|
+| 旧 NLMS，手填精确 120 ms | 23.9 dB |
+| 旧 NLMS，默认 `delay_ms = 0`（真实默认状态） | **−1.2 dB** |
+| 新 PFDAF，自动估计出 120.0 ms | **24.1 dB**（第 7 s 约 29 dB） |
+
+收敛曲线（每秒 ERLE）：纯增益 `28.4 → 34.8`、纯增益 +120 ms `17.7 → 29.9`、
+混响 `27.7 → 34.1`、混响 +120 ms `18.0 → 30.0`、**混响 + 非线性 +120 ms `17.7 → 29.1`**。
+延迟估计在 40 / 120 / 300 ms 三档上误差 ≤ 10 ms；双讲期间近端电平变化 ≤ 4 dB、
+与近端相关性 ≥ 0.85。回归测试：`cargo test -p micweave-aec --lib pfda:: -- --nocapture`。
+
+### 引擎选择：不再有 CPU/GPU
+
+- 默认（也是常规唯一）引擎是 `pfda-cpu`；界面删除 CPU/GPU 单选，`aec.backend` 只对
+  LocalVQE 有意义（配置了 `aec.model_path` 才加载），运行期仍保留「超预算/报错 → NLMS 兜底」。
+- `micweave aec bench` 改为基准默认引擎（PFDAF），这才是通话里实际跑的那个。
+
+### AEC 自检与诊断报告
+
+- 状态文件新增 `aec.engine` 诊断块：`estimated_delay_ms` / `delay_confidence` / `delay_peak` /
+  `delay_updates` / `delay_searches` / `erle_curve_db` / `erle_filter_db` /
+  `double_talk_ratio` / `far_clip_ratio` / `coherence` / `partitions` / `tail_ms` / `frame_ms`。
+- 诊断报告（`export_diagnostics`）正文补上「自动估计延迟 + 置信度 + 滤波器尾巴」「ERLE 曲线
+  + 只算线性滤波的 ERLE」「非线性与双讲（双讲占比 / 参考削波 / 相干度）」，结论与建议动作
+  改为围绕自动估计与非线性指标给出。
+- GUI 状态面板新增 **AEC 自检**区块：直接显示上面这些指标并把 ERLE 曲线画成折线，
+  旁边的 **「导出 AEC 自检报告」** 与「导出诊断报告」同源。Android 状态行补上自动估计延迟与
+  ERLE。
+
+### 界面清理
+
+- 删除 AEC 的 CPU/GPU 后端单选与「远端参考延迟」手填输入（客户端行里改为只显示引擎自动估计
+  的延迟与置信度；「测试回声」保留为独立测量，不再写回配置）。
+- 删除「合成源/汇（无需声卡）」开关：它会让会话改用合成设备，容易误开后以为「没声音是程序
+  坏了」，实际排障用 `--synthetic` 即可。
+- 「本机输出」保留并写明用途：对端声音放给谁 —— 扬声器/耳机＝自己听，虚拟声卡＝把对端声音
+  当麦克风喂给别的应用。
+
+### CI 修复
+
+- macOS 打包：`packaging/macos/build-pkg.sh` 里 `install -D` 是 GNU 专有参数，BSD `install`
+  不认，报 `install: dist/pkgroot/usr/local/bin/INS@xxxxx: No such file or directory`。
+  改为先 `mkdir -p` 目标目录再 `install -m 755`。
+- docs 作业：`rustdoc::private_intra_doc_links` 在两处触发（`calibrate.rs` 指向私有
+  `vote_candidates`、GUI `main.rs` 指向不存在的 `Self::local_capture_panel`），
+  `RUSTDOCFLAGS='-D warnings'` 下直接失败；已改成文字描述与真实存在的 `capture_destinations`。
+
+### 未验证
+
+- 新引擎**没有在真机（手机外放 → 电脑麦克风）上复测**，效果数字来自合成回声路径与单元测试。
+- 界面改动只在编译与单元测试层面验证，未做真机点按。
 
 ## [0.2.1] — 2027-01-01
 

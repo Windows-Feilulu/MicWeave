@@ -367,7 +367,6 @@ class MainActivity : AppCompatActivity() {
 
             [aec]
             enabled = true
-            backend = "cpu"
 
             $transport
 
@@ -794,8 +793,21 @@ class MainActivity : AppCompatActivity() {
 
         val aec = status.optJSONObject("aec")
         if (aec != null) {
-            lines += "${t("st_aec")}: ${aec.optString("backend")} · " +
+            // 参考延迟由引擎自动估计：这里只展示引擎给出的值，不再需要手工填写。
+            val engine = aec.optJSONObject("engine")
+            var text = "${t("st_aec")}: ${aec.optString("backend")} · " +
                 String.format("%.1f ms", aec.optDouble("algorithmic_latency_ms"))
+            if (engine != null) {
+                text += String.format(
+                    " · delay %.1f ms (conf %.2f)",
+                    engine.optDouble("estimated_delay_ms", 0.0),
+                    engine.optDouble("delay_confidence", 0.0),
+                )
+            }
+            if (!aec.isNull("erle_db")) {
+                text += String.format(" · ERLE %.1f dB", aec.optDouble("erle_db", 0.0))
+            }
+            lines += text
         }
         // 管线诊断：一眼看出瓶颈在哪一级（界面上一行，完整数据可一键导出）。
         status.optJSONObject("pipeline")?.let { pipeline ->

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "MicWeave AEC: LocalVQE GGML bridge, built-in NLMS echo canceller, delay alignment and objective metrics"
+description = "MicWeave AEC: partitioned-block frequency-domain canceller (PFDAF) with automatic reference alignment, LocalVQE GGML bridge, NLMS fallback and objective metrics"
 
 [features]
 default = []

@@ -330,9 +330,9 @@ fn candidates_ms(estimate: &PhatEstimate, sample_rate: u32) -> Vec<f64> {
 /// resulting delay. With `synthetic` the hardware is bypassed and a known delay is simulated.
 ///
 /// The measurement is repeated `options.rounds` times (default 3) and the rounds are combined by
-/// candidate voting (see [`vote_candidates`]) instead of a plain average, because a single chirp is
-/// easily biased by a stray click, a loudspeaker reflection or a device buffer hiccup. Callers must
-/// trigger this manually **after** the session is connected.
+/// candidate voting (5 ms buckets, weight = PHAT peak) instead of a plain average, because a single
+/// chirp is easily biased by a stray click, a loudspeaker reflection or a device buffer hiccup.
+/// Callers must trigger this manually **after** the session is connected.
 pub fn run_calibration(opts: &CalibrationOptions) -> Result<CalibrationReport> {
     let format = AudioFormat::mono(CALIBRATION_RATE);
     let reference = chirp_probe(CALIBRATION_RATE, opts.probe);

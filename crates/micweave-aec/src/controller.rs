@@ -1,15 +1,16 @@
 //! Engine selection and runtime degradation.
 //!
-//! * Backend preference comes from configuration (`cpu` / `cuda`).
-//! * If the LocalVQE bridge or model is unavailable, or a CUDA request fails at load time,
-//!   MicWeave degrades to the built-in NLMS engine and logs the reason.
-//! * While running, frames that exceed the realtime budget for several consecutive hops, or
-//!   any engine error, switch the controller to the NLMS fallback without interrupting the
-//!   audio stream.
+//! * 默认引擎是内置 PFDAF（[`crate::pfda`]）：分区块频域自适应滤波 + 自动参考对齐 +
+//!   残余回声抑制，纯 CPU 就能跑满实时，因此**没有** CPU/GPU 后端选择。
+//! * 只有显式配置了 LocalVQE 模型（`aec.model_path`）时才加载神经网络引擎；那时才用
+//!   `aec.backend` 决定 CPU / CUDA，加载失败自动退回 CPU，再失败退回 NLMS。
+//! * 运行期保护：连续多个 hop 超出实时预算、或引擎报错，控制器自动切到 NLMS 兜底，
+//!   音频流不中断。
 
-use crate::engine::{AecEngine, Backend};
+use crate::engine::{AecDiagnostics, AecEngine, Backend};
 use crate::localvqe::LocalVqeEngine;
 use crate::nlms::{NlmsAec, NlmsConfig};
+use crate::pfda::{PfdaAec, PfdaConfig};
 use micweave_core::{AecBackend, AecConfig, AudioFormat, Error, Result};
 use std::time::Instant;
 
@@ -161,15 +162,31 @@ impl AecEngine for AecController {
             self.primary.erle_db()
         }
     }
+
+    fn diagnostics(&self) -> Option<AecDiagnostics> {
+        if self.using_fallback {
+            self.fallback.diagnostics()
+        } else {
+            self.primary.diagnostics()
+        }
+    }
 }
 
-/// Create the configured AEC engine with automatic degradation:
-/// LocalVQE(CUDA) → LocalVQE(CPU) → built-in NLMS.
+/// 创建 AEC 引擎。
+///
+/// 默认（也是常规情况下唯一）引擎是内置 PFDAF：它自己估计参考-麦克风时间差、覆盖
+/// 192 ms 回声尾巴、对非线性残留做频域抑制，纯 CPU 负载远低于一帧预算，所以不需要
+/// 后端选择。`aec.delay_ms` 只作为第一次自动估计之前的起点（覆盖/后备），不是必须
+/// 维护的配置。
 pub fn create_engine(cfg: &AecConfig) -> Result<Box<dyn AecEngine>> {
     let fallback_config = NlmsConfig::default();
     let Some(model_path) = cfg.model_path.as_deref() else {
-        tracing::info!("no LocalVQE model configured; using built-in NLMS echo canceller");
-        return Ok(Box::new(NlmsAec::new(fallback_config)?));
+        tracing::info!("using built-in PFDAF echo canceller (auto reference alignment, pure CPU)");
+        let pfda = PfdaConfig {
+            initial_delay_ms: cfg.delay_ms as f32,
+            ..PfdaConfig::default()
+        };
+        return Ok(Box::new(PfdaAec::new(pfda)?));
     };
     let model_path = std::path::Path::new(model_path);
     let preferred = match cfg.backend {
@@ -227,7 +244,7 @@ pub fn validate_aec_format(format: &AudioFormat) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use micweave_core::AEC_HOP;
+    use micweave_core::{AEC_HOP, AEC_SAMPLE_RATE};
 
     struct SlowEngine;
     impl AecEngine for SlowEngine {
@@ -339,11 +356,30 @@ mod tests {
         assert_eq!(engine.backend(), Backend::Nlms);
     }
 
+    /// 默认配置必须落到 PFDAF：这是唯一需要引擎能力的路径（自动对齐 + 长尾巴）。
     #[test]
-    fn no_model_uses_nlms() {
+    fn default_config_uses_pfda_engine() {
         let engine = create_engine(&AecConfig::default()).unwrap();
-        assert_eq!(engine.backend(), Backend::Nlms);
+        assert_eq!(engine.backend(), Backend::Pfda);
+        assert_eq!(engine.backend().as_str(), "pfda-cpu");
         assert_eq!(engine.hop_size(), 256);
+        assert_eq!(engine.sample_rate(), AEC_SAMPLE_RATE);
+        let diag = engine.diagnostics().expect("pfda must report diagnostics");
+        assert!(diag.tail_ms >= 150.0, "tail {} ms", diag.tail_ms);
+        assert!(diag.partitions > 0);
+    }
+
+    /// 手填的 `aec.delay_ms` 只作为第一次自动估计的起点，必须原样交给引擎。
+    #[test]
+    fn configured_delay_seeds_the_engine() {
+        let cfg = AecConfig {
+            enabled: true,
+            delay_ms: 120.0,
+            ..AecConfig::default()
+        };
+        let engine = create_engine(&cfg).unwrap();
+        let diag = engine.diagnostics().unwrap();
+        assert!((diag.estimated_delay_ms - 120.0).abs() < 1.0);
     }
 
     #[test]

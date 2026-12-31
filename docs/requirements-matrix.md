@@ -64,16 +64,16 @@ loopback，经 Opus/UDP 送到另一端，再输出到扬声器或虚拟麦克�
 | FR-13 | FEC / PLC | `micweave-transport::receiver` | 丢包下可听化恢复 |
 | FR-14 | 配对与鉴权 | `micweave-transport::auth` | 错误密钥被拒绝且服务端存活 |
 | FR-15 | 网络模拟工具 | `micweave-transport::netem`、CLI `netem` | 丢包/抖动/乱序可复现 |
-| FR-16 | AEC 引擎（C ABI / NLMS 回退） | `micweave-aec` | 16 kHz、256 hop 流式 |
+| FR-16 | AEC 引擎（PFDAF 默认 + LocalVQE 可选 + NLMS 兜底） | `micweave-aec` | 16 kHz、256 hop 流式；12 分区块 = 192 ms 尾巴；自动参考对齐；纯 CPU p95 0.057 ms/帧 |
 | FR-17 | far-end reference 采集 | `micweave-platform::linux_loopback`、`micweave-audio::loopback` | Windows WASAPI loopback；Linux `pw-record` monitor；macOS BlackHole 输入设备 |
 | FR-18 | AEC 作为处理阶段 + bypass | `micweave-aec::stage` | 开关可切换，不影响直通 |
 | FR-19 | 会话编排器 | `micweave-engine::session` | 启动/停止/重连/路由切换状态机 |
 | FR-20 | CLI 全套命令 | `micweave-cli` | `devices/start/status/routes/presets/aec/latency/netem/virtual/check/diag` |
 | FR-21 | C ABI FFI | `micweave-ffi` | 移动壳可创建/启动/轮询/停止会话 |
 | FR-22 | 虚拟声卡管理 | `micweave-platform`、CLI `virtual` | 各平台如实报告已装/未装 |
-| FR-23 | 日志与诊断导出 | `micweave-cli diag`、状态文件 | 默认不落盘音频，IP/家目录脱敏 |
+| FR-23 | 日志与诊断导出 | `micweave-cli diag`、状态文件、GUI「导出 AEC 自检报告」 | 默认不落盘音频，IP/家目录脱敏 |
 | FR-24 | 配置持久化 | `micweave-core::config` | TOML 读写往返一致 |
-| FR-25 | 桌面最小 UI | `micweave-gui`（eframe/egui） | 设备/本机采集目的地/客户端面板/AEC/CPU-GPU/状态与延迟 |
+| FR-25 | 桌面最小 UI | `micweave-gui`（eframe/egui） | 设备/本机采集目的地/客户端面板/AEC 开关与自检面板/状态与延迟（无 CPU-GPU 选择、无手填延迟） |
 | FR-26 | 回声时间校准 | `micweave-engine::calibrate`、CLI `calibrate`、GUI「测试回声」 | 播放 chirp + 回采，GCC-PHAT 白化互相关 + 多峰候选 + 多轮投票；合成回环中 35 ms / 420 ms 已知延迟误差 < 2 ms；混响/非线性/增益差场景下置信度 0.81（旧算法 0.01 且延迟错） |
 | FR-27 | 采集/播放设备选择 | CLI `--input-device` / `--output-device`、GUI 下拉、端点 `device` | 选择被写入端点并回显实际解析到的设备名 |
 

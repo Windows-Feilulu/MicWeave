@@ -24,7 +24,7 @@ use crate::network::{
     spawn_network_bridge, ClientId, ClientSnapshot, InboundPacket, NetworkBridge, OutboundAudio,
     OutboundSender,
 };
-use micweave_aec::{create_engine, validate_aec_format, AecStage, AecTelemetry};
+use micweave_aec::{create_engine, validate_aec_format, AecDiagnostics, AecStage, AecTelemetry};
 #[cfg(target_os = "windows")]
 use micweave_audio::WasapiLoopbackSource;
 use micweave_audio::{
@@ -119,12 +119,20 @@ pub struct NetworkStatus {
 pub struct AecStatus {
     pub enabled: bool,
     pub bypassed: bool,
-    /// Backend actually instantiated in the pipeline (`nlms-cpu`, `localvqe-cpu`, …).
+    /// Backend actually instantiated in the pipeline (`pfda-cpu`, `localvqe-cpu`, …).
     pub backend: String,
     /// Stage latency: resampling round trip plus one AEC hop.
     pub algorithmic_latency_ms: f64,
-    /// Reference delay configured for echo time alignment (`aec.delay_ms`).
+    /// 手填的参考延迟覆盖值（`aec.delay_ms`）。
+    ///
+    /// 正常应为 0：参考-麦克风时间差由引擎自动估计（见 [`Self::engine`]）。这个值只在
+    /// 自动估计失效时作为后备，等于「先手动把参考推后多少毫秒」。
     pub delay_ms: f64,
+    /// 引擎级诊断快照：自动估计的延迟、ERLE 曲线、双讲/削波指标、滤波器尾巴。
+    ///
+    /// `None` = 引擎不提供（或还没产出）。界面「AEC 自检」与诊断报告都读这一份。
+    #[serde(default)]
+    pub engine: Option<AecDiagnostics>,
     /// Live ERLE estimate in dB once the canceller has processed frames.
     pub erle_db: Option<f32>,
     /// ERLE 的最小 / 最大 / 均值（dB），诊断报告用来判断「收敛了没有」。
@@ -2063,6 +2071,9 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 .as_ref()
                 .map(|rt| rt.delay_ms)
                 .unwrap_or(cfg.aec.delay_ms),
+            engine: aec_runtime
+                .as_ref()
+                .and_then(|rt| rt.telemetry.diagnostics()),
             erle_db: stats.map(|s| s.last_db),
             erle_min_db: stats.map(|s| s.min_db),
             erle_max_db: stats.map(|s| s.max_db),
@@ -2407,6 +2418,21 @@ fn erle_band(erle_db: f32) -> &'static str {
     }
 }
 
+/// 把 ERLE 曲线压成一行（最多 12 个等距采样点）：报告里看趋势比看 240 个数字有用。
+fn erle_curve_summary(curve: &[f32]) -> Option<String> {
+    let curve: Vec<f32> = curve.iter().copied().filter(|v| v.is_finite()).collect();
+    if curve.len() < 2 {
+        return None;
+    }
+    let points = 12.min(curve.len());
+    let mut out = Vec::with_capacity(points);
+    for i in 0..points {
+        let idx = i * (curve.len() - 1) / (points - 1);
+        out.push(format!("{:.1}", curve[idx]));
+    }
+    Some(out.join(" → "))
+}
+
 /// 一句话结论：回声没消掉时，先看 AEC 有没有在工作，再看参考，最后看 ERLE。
 fn echo_verdict(aec: &AecStatus) -> String {
     if !aec.enabled {
@@ -2425,20 +2451,27 @@ fn echo_verdict(aec: &AecStatus) -> String {
     match aec.erle_mean_db.or(aec.erle_db) {
         None => "AEC 已收到参考但还没产出 ERLE：再让它跑十几秒后重新导出".into(),
         Some(erle) => {
+            let delay = match aec.engine.as_ref() {
+                Some(engine) => format!(
+                    "自动估计的参考延迟 {:.1} ms（置信度 {:.2}，已采信 {} 次）",
+                    engine.estimated_delay_ms, engine.delay_confidence, engine.delay_updates
+                ),
+                None => "引擎还没给出延迟估计".into(),
+            };
             if erle < 6.0 {
                 format!(
-                    "回声抑制量只有 {erle:.1} dB（{}）：最可能是 `aec.delay_ms` 与真实回声路径不匹配，\
-                     其次是对端外放音量太低/麦克风离扬声器太远",
+                    "回声抑制量只有 {erle:.1} dB（{}）：{delay}；置信度偏低说明参考里没有清晰的\
+                     对齐峰，常见原因是对端外放音量太小、麦克风离扬声器太远",
                     erle_band(erle)
                 )
             } else if erle < 12.0 {
                 format!(
-                    "回声抑制量 {erle:.1} dB（{}）：已生效但不理想，建议重跑回声测试微调参考延迟",
+                    "回声抑制量 {erle:.1} dB（{}）：已生效但不理想，{delay}；多跑十几秒再看是否继续收敛",
                     erle_band(erle)
                 )
             } else {
                 format!(
-                    "回声抑制量 {erle:.1} dB（{}），AEC 工作正常",
+                    "回声抑制量 {erle:.1} dB（{}），AEC 工作正常；{delay}",
                     erle_band(erle)
                 )
             }
@@ -2468,15 +2501,41 @@ fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
         ));
     }
     if aec.reference_seen && aec.erle_mean_db.unwrap_or(0.0) < 6.0 {
-        actions.push(
-            "重跑回声测试（「客户端」面板里对应客户端那一行），把推荐值写入该客户端的「远端参考延迟」"
-                .into(),
-        );
-        if aec.delay_ms <= 0.5 {
-            actions.push(
-                "`aec.delay_ms` 现在是 0：外放→麦克风的往返延迟通常有几十到几百毫秒，必须实测后填入"
+        match aec.engine.as_ref() {
+            Some(engine) if engine.delay_updates == 0 => actions.push(
+                "引擎还没采信过一次延迟估计：参考信号太弱或太吵（对端外放音量、麦克风增益），\
+                 先把回声能量抬高再评估"
                     .into(),
-            );
+            ),
+            Some(engine) if engine.delay_confidence < 0.5 => actions.push(format!(
+                "延迟估计置信度只有 {:.2}：参考里没有清晰的直达声峰，检查本机是否在向虚拟声卡/耳机静音输出，\
+                 或对端是否把对端声音混进了别的处理",
+                engine.delay_confidence
+            )),
+            _ => {}
+        }
+    }
+    if let Some(engine) = aec.engine.as_ref() {
+        if engine.far_clip_ratio > 0.001 {
+            actions.push(format!(
+                "远端参考有 {:.2}% 的样本削波：这是非线性失真的直接来源（线性滤波消不掉），\
+                 把对端外放音量或本机采集增益调低",
+                engine.far_clip_ratio * 100.0
+            ));
+        }
+        if engine.double_talk_ratio > 0.6 {
+            actions.push(format!(
+                "双讲占比 {:.0}%：本端几乎一直在说话，双讲期间自适应只能保守更新，\
+                 建议在只有对端放音时评估 ERLE",
+                engine.double_talk_ratio * 100.0
+            ));
+        }
+        if engine.estimated_delay_ms > 0.0 && aec.delay_ms > 0.5 {
+            actions.push(format!(
+                "检测到手填覆盖值 `aec.delay_ms` = {:.1} ms，同时引擎自动估计为 {:.1} ms：\
+                 除非你在做对照实验，否则清掉手填值让引擎自己对齐",
+                aec.delay_ms, engine.estimated_delay_ms
+            ));
         }
     }
     if let (Some(mic), Some(reference)) = (aec.mic_level_db, aec.reference_level_db) {
@@ -2533,7 +2592,7 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
     let aec = &status.aec;
     out.push_str("## 回声路径\n\n");
     out.push_str(&format!(
-        "- AEC：{}（enabled {}，bypass {}，backend `{}`）\n",
+        "- AEC：{}（enabled {}，bypass {}，引擎 `{}`）\n",
         if aec.processing {
             "正在消回"
         } else {
@@ -2543,17 +2602,30 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         aec.bypassed,
         aec.backend
     ));
+    match aec.engine.as_ref() {
+        Some(engine) => {
+            out.push_str(&format!(
+                "- 参考-麦克风延迟（**自动估计**）：{:.1} ms · 置信度 {:.2} · 主峰 {:.2} · 采信 {} 次 / 搜索 {} 次\n",
+                engine.estimated_delay_ms,
+                engine.delay_confidence,
+                engine.delay_peak,
+                engine.delay_updates,
+                engine.delay_searches
+            ));
+            out.push_str(&format!(
+                "- 自适应滤波器：{} 个分区块 × {:.0} ms = {:.0} ms 回声尾巴（覆盖房间混响与设备缓冲）\n",
+                engine.partitions, engine.frame_ms, engine.tail_ms
+            ));
+        }
+        None => out.push_str("- 引擎未提供延迟估计（该引擎不做自动对齐）\n"),
+    }
     out.push_str(&format!(
-        "- 配置的远端参考延迟（`aec.delay_ms`）：{:.1} ms —— 该值必须等于「外放 → 麦克风」的实际往返延迟；\n  超出自适应滤波器尾部（几十 ms）的延迟不会被自动吸收，必须在这里写明\n",
+        "- 手填覆盖值（`aec.delay_ms`）：{:.1} ms —— 正常应为 0：延迟由引擎自动估计，手填只在估计失效时兜底\n",
         aec.delay_ms
     ));
     out.push_str(&format!(
         "- AEC 算法延迟：{:.2} ms（重采样往返 + 一个 hop）\n",
         aec.algorithmic_latency_ms
-    ));
-    out.push_str(&format!(
-        "- 端到端回声延迟参考：{:.1} ms（= 参考延迟 + 算法延迟；界面「测试回声」给出的推荐值直接写进 `aec.delay_ms`）\n",
-        aec.delay_ms + aec.algorithmic_latency_ms
     ));
     out.push_str(&format!(
         "- 处理进度：{} 个 hop{}；参考是否到达过：{}\n",
@@ -2589,6 +2661,20 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         }
         _ => out.push_str("- 尚无 ERLE 样本：AEC 还没处理过任何一帧（见上一节「处理进度」）\n"),
     }
+    if let Some(engine) = aec.engine.as_ref() {
+        if engine.erle_filter_db > 0.0 {
+            out.push_str(&format!(
+                "- 只算线性滤波器（不含残余抑制）：{:.1} dB；与上者之差就是残余抑制贡献的部分（专门对付非线性残留）\n",
+                engine.erle_filter_db
+            ));
+        }
+        if let Some(curve) = erle_curve_summary(&engine.erle_curve_db) {
+            out.push_str(&format!(
+                "- ERLE 曲线（每点 {:.0} ms，等距采样）：{curve} dB\n",
+                engine.frame_ms
+            ));
+        }
+    }
 
     out.push_str("\n## 参考信号质量\n\n");
     out.push_str(&format!(
@@ -2608,6 +2694,21 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         out.push_str(&format!(
             "- 参考-麦克风电平差：{:+.1} dB（回声比本机声音弱太多时，消回后的残留更容易被听出来）\n",
             reference - mic
+        ));
+    }
+    if let Some(engine) = aec.engine.as_ref() {
+        out.push_str("\n## 非线性与双讲\n\n");
+        out.push_str(&format!(
+            "- 双讲占比：{:.0}%（本端说话时段；双讲时自适应照常更新，残余抑制放开以保住近端语音）\n",
+            engine.double_talk_ratio * 100.0
+        ));
+        out.push_str(&format!(
+            "- 远端参考削波样本占比：{:.3}%（>0 就是扬声器/增益造成的非线性失真，线性滤波消不掉，只能靠残余抑制压）\n",
+            engine.far_clip_ratio * 100.0
+        ));
+        out.push_str(&format!(
+            "- 麦克风-回声相干度：{:.2}（1 = 麦克风里几乎全是回声，最适合自适应滤波器）\n",
+            engine.coherence
         ));
     }
     let actions = echo_actions(aec, diag);
@@ -3546,9 +3647,24 @@ mod tests {
             aec: AecStatus {
                 enabled: true,
                 bypassed: false,
-                backend: "nlms-cpu".into(),
+                backend: "pfda-cpu".into(),
                 algorithmic_latency_ms: 8.0,
                 delay_ms: 120.0,
+                engine: Some(AecDiagnostics {
+                    estimated_delay_ms: 121.5,
+                    delay_confidence: 0.82,
+                    delay_peak: 0.41,
+                    delay_updates: 6,
+                    delay_searches: 9,
+                    erle_curve_db: vec![4.0, 12.0, 19.0, 23.5, 25.0, 26.5],
+                    erle_filter_db: 21.0,
+                    double_talk_ratio: 0.18,
+                    far_clip_ratio: 0.004,
+                    coherence: 0.73,
+                    partitions: 12,
+                    tail_ms: 192.0,
+                    frame_ms: 16.0,
+                }),
                 erle_db: Some(18.0),
                 erle_min_db: Some(11.0),
                 erle_max_db: Some(22.0),
@@ -3602,16 +3718,26 @@ mod tests {
             "## 回声路径",
             "## 消回效果（ERLE）",
             "## 参考信号质量",
+            "## 非线性与双讲",
             "## 建议动作",
             "## 附：链路快照",
             "## 原始状态（JSON）",
         ] {
             assert!(md.contains(section), "missing section {section}");
         }
-        // 报告围绕回声延迟/ERLE/参考信号三件事，数值都要在正文里出现。
-        assert!(md.contains("120.0 ms"), "reference delay missing");
+        // 报告围绕「自动估计的延迟 / ERLE / 参考信号 / 非线性」四件事，数值都要在正文里出现。
+        assert!(md.contains("121.5 ms"), "estimated delay missing");
+        assert!(md.contains("置信度 0.82"), "delay confidence missing");
+        assert!(md.contains("12 个分区块"), "filter tail missing");
         assert!(md.contains("16.5 dB"), "ERLE mean missing");
+        assert!(md.contains("ERLE 曲线"), "ERLE curve missing");
+        assert!(md.contains("21.0 dB"), "filter-only ERLE missing");
         assert!(md.contains("-21.0 dBFS"), "reference level missing");
+        assert!(md.contains("双讲占比：18%"), "double-talk share missing");
+        assert!(
+            md.contains("削波样本占比：0.400%"),
+            "clipping ratio missing"
+        );
         // 报告是「一份」完整文件：正文 + 附录 JSON 都在里面。
         assert!(md.contains("\"pipeline\""));
     }
@@ -3629,13 +3755,19 @@ mod tests {
         aec.bypassed = false;
         aec.reference_seen = false;
         assert!(echo_verdict(&aec).contains("参考"));
-        // 参考有了但 ERLE 很低 → 指向参考延迟不匹配。
+        // 参考有了但 ERLE 很低 → 结论必须指向自动估计的延迟与参考质量。
         aec.reference_seen = true;
         aec.reference_silent_ratio = 0.1;
         aec.erle_mean_db = Some(2.0);
+        aec.engine = Some(AecDiagnostics {
+            estimated_delay_ms: 118.0,
+            delay_confidence: 0.21,
+            ..AecDiagnostics::default()
+        });
         let verdict = echo_verdict(&aec);
         assert!(verdict.contains("2.0 dB"), "{verdict}");
-        assert!(verdict.contains("aec.delay_ms"), "{verdict}");
+        assert!(verdict.contains("118.0 ms"), "{verdict}");
+        assert!(verdict.contains("置信度"), "{verdict}");
     }
 
     #[test]

@@ -2,9 +2,7 @@ mod diag;
 mod latency;
 
 use clap::{Parser, Subcommand};
-use micweave_aec::{
-    create_engine, library_candidates, probe_library, AecEngine, NlmsAec, NlmsConfig,
-};
+use micweave_aec::{create_engine, library_candidates, probe_library};
 use micweave_audio::{list_input_devices, list_output_devices};
 use micweave_core::latency::stats_from_samples;
 use micweave_core::{
@@ -75,8 +73,8 @@ enum Commands {
         /// Enable AEC on capture routes (adds the AEC stage).
         #[arg(long)]
         aec: bool,
-        /// Far-end reference delay for echo time alignment, in milliseconds
-        /// (see `micweave calibrate`).
+        /// Far-end reference delay override, in milliseconds (normal use: 0 — the engine
+        /// estimates the reference-to-microphone delay automatically).
         #[arg(long)]
         aec_delay_ms: Option<f64>,
         /// Capture device for every input endpoint (name or unique substring).
@@ -85,7 +83,7 @@ enum Commands {
         /// Playback device for every output endpoint (name or unique substring).
         #[arg(long)]
         output_device: Option<String>,
-        /// LocalVQE model directory; without it the built-in NLMS AEC is used.
+        /// LocalVQE model directory; without it the built-in PFDAF engine is used.
         #[arg(long)]
         model: Option<String>,
         /// Prefer the CUDA LocalVQE backend (falls back to CPU/NLMS automatically).
@@ -206,7 +204,7 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum AecCommands {
-    /// Benchmark per-hop processing time of the built-in NLMS engine.
+    /// Benchmark per-hop processing time of the default (PFDAF, pure CPU) engine.
     Bench {
         #[arg(long, default_value_t = 500)]
         frames: usize,
@@ -620,8 +618,8 @@ sink = {{ kind = "null" }}
         report.peak, report.confidence, report.legacy_confidence
     );
     println!(
-        "recommended: aec.delay_ms = {:.1}\nnote: {}",
-        report.recommended_aec_delay_ms, report.note
+        "engine estimate: compare with aec.engine.estimated_delay_ms in the status file\nnote: {}",
+        report.note
     );
     Ok(())
 }
@@ -690,11 +688,11 @@ fn cmd_calibrate(
         report.peak, report.confidence, report.legacy_confidence
     );
     println!(
-        "recommended: aec.delay_ms = {:.1}\nnote: {}",
-        report.recommended_aec_delay_ms, report.note
+        "engine estimate: compare with aec.engine.estimated_delay_ms\nnote: {}",
+        report.note
     );
     println!(
-        "\napply with:\n  micweave start --preset <name> --aec --aec-delay-ms {:.1}",
+        "\nthe AEC aligns the reference automatically; only override when needed:\n  micweave start --preset <name> --aec --aec-delay-ms {:.1}",
         report.recommended_aec_delay_ms
     );
     Ok(())
@@ -757,7 +755,8 @@ fn cmd_status(status_file: Option<PathBuf>, json_out: bool) -> anyhow::Result<()
 }
 
 fn cmd_aec_bench(frames: usize) -> anyhow::Result<()> {
-    let mut aec = NlmsAec::new(NlmsConfig::default())?;
+    // 默认引擎（PFDAF）：这才是实际跑在通话里的那个，CPU 预算要按它评估。
+    let mut aec = create_engine(&AecConfig::default())?;
     let mic = vec![0.05f32; 256];
     let far = vec![0.05f32; 256];
     let mut out = [0.0f32; 256];

@@ -181,7 +181,7 @@ fn envelope(samples: &[f32], block: usize) -> Vec<f32> {
 ///
 /// 用 `f64` 而不是 `f32`：PHAT 会把每个频点的幅度归一到 1，`f32` 在 26 万点上的旋转因子
 /// 累积误差会被一起放大，直接抬高相关面的旁瓣电平、伪造出错误候选。
-fn fft_in_place(re: &mut [f64], im: &mut [f64], inverse: bool) {
+pub(crate) fn fft_in_place(re: &mut [f64], im: &mut [f64], inverse: bool) {
     let n = re.len();
     debug_assert_eq!(n, im.len());
     debug_assert!(n.is_power_of_two());

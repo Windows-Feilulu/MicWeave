@@ -12,7 +12,8 @@
 //! ```
 //!
 //! The library is loaded dynamically at runtime (`micweave_localvqe.dll` / `.so` / `.dylib`),
-//! so MicWeave runs without it and degrades to the built-in NLMS engine when it is absent.
+//! so MicWeave runs without it: the default engine is the built-in PFDAF, and LocalVQE is only
+//! loaded when `aec.model_path` points at a model.
 //! Set `MICWEAVE_LOCALVQE_LIB` to override the library path.
 
 use crate::engine::{AecEngine, Backend};

@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-aec"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libloading",
  "micweave-core",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-audio"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "cpal",
  "micweave-core",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "rtrb",
  "serde",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "micweave-aec",
  "micweave-audio",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-ffi"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "android_logger",
  "log",
@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-gui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "eframe",
  "micweave-audio",
@@ -1661,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-platform"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "micweave-audio",
  "micweave-core",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "micweave-transport"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "audiopus",
  "hmac",

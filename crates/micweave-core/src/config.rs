@@ -98,18 +98,19 @@ pub enum AecBackend {
 #[serde(default, deny_unknown_fields)]
 pub struct AecConfig {
     pub enabled: bool,
+    /// LocalVQE 模型有 CPU / CUDA 两种推理后端；默认引擎（PFDAF）不用这个字段。
     pub backend: AecBackend,
-    /// Path to the LocalVQE GGML model directory. When absent, the built-in NLMS engine is used.
+    /// Path to the LocalVQE GGML model directory. When absent, the built-in PFDAF engine
+    /// (pure CPU, automatic reference alignment) is used.
     pub model_path: Option<String>,
     /// When true, the stage passes audio through unmodified.
     pub bypass: bool,
     /// Acquire far-end reference from system loopback automatically (desktop only).
     pub use_loopback_reference: bool,
-    /// Delay applied to the far-end reference before cancellation, in milliseconds.
+    /// 手填的参考延迟覆盖值（毫秒），只作为自动估计前的起点/后备。
     ///
-    /// Compensates the loudspeaker→microphone round trip (echo time alignment). Measure it
-    /// with `micweave calibrate`; values beyond the adaptive filter tail would otherwise
-    /// prevent convergence.
+    /// 正常应为 0：外放 → 麦克风的时间差由引擎（PFDAF）用 GCC-PHAT 自动估计并跟踪。
+    /// 只有当自动估计在特定环境里持续失效时才需要手工指定。
     pub delay_ms: f64,
 }
 

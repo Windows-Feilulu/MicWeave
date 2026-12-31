@@ -127,8 +127,10 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 2. **缓冲一空播放时钟就停**：栈一空 `pop` 返回 `None`，一帧都不产出 → 播放侧只有
    40 帧/秒，声卡回调读空后把 45 ms 垫底静音插进播放流——这正是「一次约 50 ms」的停顿。
 
-手机端另有独立的放大器：AEC 在没有远端参考（`aec.delay_ms = 0`、`erle_db = 0`）时仍在跑
-NLMS，`processing_ms` 最高 18.66 ms / 帧（一帧只有 20 ms），把采集与发包节奏挤成突发。
+手机端另有独立的放大器：AEC 在没有远端参考时仍在跑自适应滤波，
+`processing_ms` 最高 18.66 ms / 帧（一帧只有 20 ms），把采集与发包节奏挤成突发。
+（0.2.2 起默认引擎换成纯 CPU 的 PFDAF：Windows release 实测 p50 0.047 / p95 0.057 ms，
+且「无参考则原样透传」的逻辑保留。）
 
 对应修复：队列超过「目标深度 + 2 帧」裁掉最旧的包（`jitter_trimmed`）；缓冲空时播放时钟
 照常推进并输出补偿帧（对端静默 > 400 ms 才停表）；空闲播放设备不再计入欠载；AEC 没有
@@ -150,12 +152,14 @@ NLMS，`processing_ms` 最高 18.66 ms / 帧（一帧只有 20 ms），把采集
 
 | 现象 | 处理 |
 |---|---|
-| `aec probe` 显示 `nlms` 而非 `localvqe` | 桥接库/模型未找到：用 `--model <目录>` 指定，或把 `libpylocalvqe` 放到库搜索路径 |
-| `aec bench` p95 超过 16 ms | 换轻量模型（`v1.4-AEC 2.7K`）或关闭 AEC；`--gpu` 仅在 CUDA 可用时有帮助 |
-| `--gpu` 但后端仍是 cpu | 无 NVIDIA/CUDA 运行时，自动回退属预期行为 |
+| `aec probe` 显示 `nlms` 而非 `localvqe` | 桥接库/模型未找到：用 `--model <目录>` 指定，或把 `libpylocalvqe` 放到库搜索路径（正常通话用默认引擎 `pfda-cpu`，不需要模型） |
+| `aec.engine.estimated_delay_ms` 一直是 0 / 置信度很低 | 参考里没有清晰的直达声：确认 `use_loopback_reference = true`、对端真的在放音、本机输出没被静音到虚拟声卡 |
+| `aec bench` p95 超过 16 ms | 默认引擎纯 CPU 实测 p95 ≈ 0.06 ms，超预算基本说明机器负载异常；LocalVQE 场景才需要 `--gpu` |
+| `--gpu` 但后端仍是 cpu | 无 NVIDIA/CUDA 运行时，自动回退属预期行为（且仅对 LocalVQE 生效） |
 | 启动即报设备忙 | 其他程序独占设备；改用共享模式或换设备 |
 | `aec.enabled = true` 但 `aec.erle_db` 为 `null` | 远端参考里一直没有声音，AEC 处于透传（不消耗算力）；有参考后自动切回处理 |
-| `capture.processing_ms` p95 接近 20 ms | 处理链吃掉了整帧预算：AEC 后端太重，换轻量模型或关闭 AEC |
+| `capture.processing_ms` p95 接近 20 ms | 处理链吃掉了整帧预算：先看是不是 AEC 之外的阶段（重采样/网络），再考虑关闭 AEC |
+| 回声还是听得到 | 导出「AEC 自检报告」：ERLE 曲线不随时间抬高 = 没收敛；`far_clip_ratio > 0` = 扬声器/增益削波造成的非线性失真（把对端外放音量调低）；`double_talk_ratio` 过高说明本端一直在说话，双讲期间的自适应本来就是保守的 |
 
 ## 6. 日志与提交问题
 

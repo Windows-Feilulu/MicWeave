@@ -1,6 +1,7 @@
 # ADR-0004：用 LocalVQE 作为 AEC 引擎，并保留 NLMS 回退
 
-- 状态：已接受
+- 状态：已被 [ADR-0007](0007-pfdaf-aec-engine.md) 取代（引擎选型部分：默认引擎改为自研
+  PFDAF，LocalVQE 降级为「配置了 `aec.model_path` 才启用」的可选引擎）
 - 日期：2026-12
 
 ## 背景

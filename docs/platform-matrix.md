@@ -153,6 +153,7 @@ Gradle 里的 `cargoNdk-<abi>` 任务会先执行 `cargo ndk`（逐 ABI 设置 `
 | `micweave-0.1.0-release.apk` | 8.23 MB | 无自备证书 → AGP 调试证书（`CN=Android Debug`，`apksigner verify` 退出码 0，v2 方案） |
 | `micweave-0.2.0-release.apk` | 8.70 MB | 同上（`versionCode 2` / `versionName 0.2.0`，`apksigner verify` 通过，v2 方案 true） |
 | `micweave-0.2.1-release.apk` | 8.30 MB | 同上（`versionCode 3` / `versionName 0.2.1`，`apksigner verify` 通过，v2 方案 true） |
+| `micweave-0.2.2-release.apk` | 8.37 MB | 同上（`versionCode 4` / `versionName 0.2.2`，`apksigner verify` 通过，v2 方案 true） |
 
 macOS 构建机需要 autoconf/automake/libtool：`audiopus_sys` 把 opus 源码一起打包，其 build.rs
 在 unix 上固定执行 `autogen.sh`（`autoreconf -isf`）+ `configure` + `make`，缺工具会以

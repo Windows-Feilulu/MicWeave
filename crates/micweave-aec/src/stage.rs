@@ -4,15 +4,19 @@
 
 use crate::align::DelayAligner;
 use crate::controller::validate_aec_format;
-use crate::engine::AecEngine;
+use crate::engine::{AecDiagnostics, AecEngine};
 use micweave_core::resample::SincResampler;
 use micweave_core::{AudioFormat, Error, ProcessingStage, Result, AEC_HOP, AEC_SAMPLE_RATE};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const OUT_FIFO_CAPACITY: usize = 48_000; // 1 s of 48 kHz mono
+/// 引擎诊断快照的采样间隔（hop 数）：16 ms/hop → 32 hop ≈ 0.5 s。
+///
+/// `diagnostics()` 会克隆 ERLE 曲线，不能每个 hop 都做；状态文件本来就是每秒写一次。
+const DIAGNOSTICS_EVERY_HOPS: u64 = 32;
 /// Upper bound of the configurable reference delay (1 s at 16 kHz).
 const MAX_REFERENCE_DELAY_SAMPLES: usize = AEC_SAMPLE_RATE as usize;
 /// 判定「远端参考里有声音」的幅度阈值（约 -80 dBFS）。
@@ -46,6 +50,10 @@ pub struct AecTelemetry {
     reference_seen: AtomicU64,
     /// 1 = 当前走的是真正跑 AEC 的处理路径。
     processing: AtomicU64,
+    /// 引擎级的完整诊断快照（自动延迟估计、ERLE 曲线、双讲/削波指标）。
+    ///
+    /// 用 `try_lock` 读写：管线线程绝不能被状态读取阻塞，读侧也不在乎偶尔漏掉一版。
+    diagnostics: Mutex<Option<AecDiagnostics>>,
 }
 
 /// ERLE（回声抑制量）的分布，单位 dB。
@@ -152,6 +160,25 @@ impl AecTelemetry {
     fn set_processing(&self, processing: bool) {
         self.processing
             .store(u64::from(processing), Ordering::Relaxed);
+    }
+
+    /// 取一份引擎诊断快照（`None` = 引擎还没给出过，或该引擎不提供）。
+    ///
+    /// 读侧只做 `try_lock`：状态是「上一版也够用」的数据，绝不值得让界面线程去抢锁。
+    pub fn diagnostics(&self) -> Option<AecDiagnostics> {
+        self.diagnostics
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn record_diagnostics(&self, diag: Option<AecDiagnostics>) {
+        let Some(diag) = diag else {
+            return;
+        };
+        if let Ok(mut guard) = self.diagnostics.try_lock() {
+            *guard = Some(diag);
+        }
     }
 
     fn record(&self, erle_db: Option<f32>) {
@@ -297,7 +324,7 @@ impl AecStage {
         self.format
     }
 
-    /// Backend actually running inside the stage (`localvqe-cpu`, `localvqe-cuda`, `nlms-cpu`).
+    /// Backend actually running inside the stage (`pfda-cpu`, `localvqe-cpu`, `nlms-cpu`).
     pub fn backend_name(&self) -> &'static str {
         self.engine.backend().as_str()
     }
@@ -411,6 +438,10 @@ impl AecStage {
             self.engine
                 .process_into(&mic_chunk, &ref_chunk, &mut out16)?;
             self.telemetry.record(self.engine.erle_db());
+            if self.telemetry.hops() % DIAGNOSTICS_EVERY_HOPS == 0 {
+                let diag = self.engine.diagnostics();
+                self.telemetry.record_diagnostics(diag);
+            }
 
             if let Some(up) = &mut self.up {
                 self.up_buf.clear();

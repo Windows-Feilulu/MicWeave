@@ -23,12 +23,12 @@ use eframe::egui;
 use i18n::{t, Lang};
 use micweave_audio::DeviceInfo;
 use micweave_core::{
-    AecBackend, AecConfig, Config, EndpointConfig, ProcessingConfig, RouteConfig, SessionConfig,
+    AecConfig, Config, EndpointConfig, ProcessingConfig, RouteConfig, SessionConfig,
     TransportConfig, TransportRole,
 };
 use micweave_engine::{
-    CalibrationOptions, CalibrationReport, ClientId, ClientStatus, ForwardEdge, LinkTestOptions,
-    NetworkStatus, SessionHandle, SessionOptions, StatusFile,
+    AecStatus, CalibrationOptions, CalibrationReport, ClientId, ClientStatus, ForwardEdge,
+    LinkTestOptions, NetworkStatus, SessionHandle, SessionOptions, StatusFile,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -169,11 +169,6 @@ struct App {
     virtual_mic_available: bool,
     virtual_mic_detail: String,
     aec_enabled: bool,
-    aec_delay_ms: f64,
-    /// 每个客户端各自的远端参考延迟（毫秒）。回声路径按客户端不同，切换时把该值推给 AEC。
-    aec_delay_by_client: std::collections::HashMap<ClientId, f64>,
-    gpu: bool,
-    synthetic: bool,
     peer: String,
     /// `true` = 客户端（连接 `peer`），`false` = 服务端（监听）。只决定网络角色。
     client_mode: bool,
@@ -204,10 +199,6 @@ impl App {
             virtual_mic_available: false,
             virtual_mic_detail: String::new(),
             aec_enabled: false,
-            aec_delay_ms: 0.0,
-            aec_delay_by_client: std::collections::HashMap::new(),
-            gpu: false,
-            synthetic: false,
             peer: String::new(),
             client_mode: false,
             lang: Lang::detect(),
@@ -460,14 +451,9 @@ impl App {
             },
             ..TransportConfig::default()
         };
+        // AEC 只有一个引擎（内置 PFDAF，纯 CPU）：参考延迟自动估计，没有后端可挑。
         let aec = AecConfig {
             enabled: self.aec_enabled,
-            backend: if self.gpu {
-                AecBackend::Cuda
-            } else {
-                AecBackend::Cpu
-            },
-            delay_ms: self.aec_delay_ms,
             ..AecConfig::default()
         };
         let source = self.selected_capture();
@@ -512,8 +498,7 @@ impl App {
                 return;
             }
         };
-        let mut opts = SessionOptions::new(cfg, self.status_path.clone());
-        opts.synthetic = self.synthetic;
+        let opts = SessionOptions::new(cfg, self.status_path.clone());
         // 连接成功但双方都没采集时保持静默：默认不把麦克风发出去。
         opts.capture.store(false, Ordering::Relaxed);
         match SessionHandle::spawn(opts) {
@@ -732,16 +717,6 @@ impl App {
     ///
     /// 每个客户端的回声路径不同（不同输出设备、不同系统混音延迟），所以这个值按客户端
     /// 存、按客户端应用；会话没在跑时只记住，下次启动用它。
-    fn apply_client_aec_delay(&mut self, client: ClientId) {
-        let Some(ms) = self.aec_delay_by_client.get(&client).copied() else {
-            return;
-        };
-        self.aec_delay_ms = ms;
-        if let Some(session) = self.session.as_ref() {
-            session.set_aec_delay(ms);
-        }
-    }
-
     fn poll_calibration(&mut self) {
         let Some((client, rx)) = self.calibration.as_ref() else {
             return;
@@ -750,10 +725,8 @@ impl App {
         match rx.try_recv() {
             Ok(Ok(report)) => {
                 self.echo_results.insert(client, report.delay_ms);
-                // 回声测试的结果按客户端各自保存：每个客户端的回声路径不同。
-                self.aec_delay_by_client
-                    .insert(client, report.recommended_aec_delay_ms);
-                self.apply_client_aec_delay(client);
+                // 回声测试只做「测量」：参考延迟由 AEC 引擎自动估计，结果与自动估计值
+                // 对不上时才需要人工排查（见诊断报告的建议动作）。
                 self.calibration_note = Some(format!(
                     "{} #{} {:.1} ms · {} {} · {} {:.2} ms · {} {:.2} · {} {:.0}% · {} {:.2}\n{}",
                     self.s("echo_result"),
@@ -772,11 +745,11 @@ impl App {
                     report.note
                 ));
                 self.message = Some(format!(
-                    "{} #{} {:.1} ms → aec.delay_ms = {:.1}",
+                    "{} #{} {:.1} ms · {}",
                     self.s("echo_result"),
                     client,
                     report.delay_ms,
-                    report.recommended_aec_delay_ms
+                    self.s("aec_delay_auto_no_input")
                 ));
                 self.calibration = None;
             }
@@ -794,7 +767,7 @@ impl App {
 
     /// 左侧面板：本机输出、AEC、传输与连接控制。
     ///
-    /// 「采集源」与「开始采集」已经移到右侧「本机采集」区块（见 [`Self::local_capture_panel`]），
+    /// 「采集源」与「开始采集」已经移到右侧「本机采集」区块（见 [`Self::capture_destinations`]），
     /// 这里只留连接相关的配置。
     fn config_panel(&mut self, ui: &mut egui::Ui) {
         let has_session = self.session.is_some();
@@ -816,6 +789,9 @@ impl App {
                 }
             });
         // 设备只枚举一次：写到虚拟声卡时它本身就是「麦克风」，不再单列一份虚拟麦克风设备。
+        ui.add(
+            egui::Label::new(egui::RichText::new(self.s("output_endpoint_hint")).small()).wrap(),
+        );
         ui.add(egui::Label::new(egui::RichText::new(self.s("virtual_device_hint")).small()).wrap());
         if !self.virtual_mic_available {
             ui.add(
@@ -845,16 +821,8 @@ impl App {
         ui.heading(self.s("echo_cancellation"));
         let aec_label = self.s("enable_aec");
         ui.checkbox(&mut self.aec_enabled, aec_label);
-        let cpu_label = self.s("backend_cpu");
-        let gpu_label = self.s("backend_gpu");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut self.gpu, false, cpu_label);
-            ui.radio_value(&mut self.gpu, true, gpu_label);
-        });
-        ui.label(self.s("gpu_hint"));
-        // 「远端参考延迟」不再是全局配置：每个客户端的回声路径与延迟都不同，
-        // 现在按客户端一行一个独立的值（见下方「客户端」面板）。
-        ui.add(egui::Label::new(egui::RichText::new(self.s("delay_moved_hint")).small()).wrap());
+        // 引擎固定为内置 PFDAF（纯 CPU）：没有 CPU/GPU 选择，参考延迟由引擎自动估计。
+        ui.add(egui::Label::new(egui::RichText::new(self.s("aec_engine_hint")).small()).wrap());
         let calibrating = self.calibration.is_some();
         if calibrating {
             ui.colored_label(COLOR_PENDING, self.s("calibrating"));
@@ -904,8 +872,6 @@ impl App {
                 listen_bind()
             ));
         }
-        let synthetic_label = self.s("synthetic");
-        ui.checkbox(&mut self.synthetic, synthetic_label);
 
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -1024,6 +990,7 @@ impl App {
         ui: &mut egui::Ui,
         clients: &[ClientStatus],
         edges: &[ForwardEdge],
+        aec: &AecStatus,
     ) {
         ui.heading(self.s("clients"));
         if clients.is_empty() {
@@ -1114,25 +1081,24 @@ impl App {
             if let Some(id) = echo_start {
                 self.start_calibration(id);
             }
-            // 该客户端自己的远端参考延迟（回声测试会直接把值填进来）。
+            // 参考延迟由 AEC 引擎自动估计，这里只显示结果（不需要也不允许手工填写）。
             ui.horizontal(|ui| {
                 ui.label(self.s("far_end_delay"));
-                let mut ms = self
-                    .aec_delay_by_client
-                    .get(&client.id)
-                    .copied()
-                    .unwrap_or(0.0);
-                let changed = ui
-                    .add(
-                        egui::DragValue::new(&mut ms)
-                            .range(0.0..=1_000.0)
-                            .speed(1.0)
-                            .suffix(" ms"),
-                    )
-                    .changed();
-                if changed {
-                    self.aec_delay_by_client.insert(client.id, ms);
-                    self.apply_client_aec_delay(client.id);
+                match aec.engine.as_ref() {
+                    Some(engine) => {
+                        ui.colored_label(
+                            COLOR_OK,
+                            format!(
+                                "{:.1} ms · {} {:.2}",
+                                engine.estimated_delay_ms,
+                                self.s("confidence"),
+                                engine.delay_confidence
+                            ),
+                        );
+                    }
+                    None => {
+                        ui.colored_label(COLOR_HINT, self.s("aec_delay_auto_pending").to_string());
+                    }
                 }
             });
         }
@@ -1291,6 +1257,98 @@ impl App {
         }
     }
 
+    /// 「AEC 自检」：把引擎级诊断（自动延迟、ERLE 曲线、双讲/削波）摊在界面上，
+    /// 并给一个导出按钮——导出的就是回声消除诊断报告，正文与这里同源。
+    fn aec_panel(&mut self, ui: &mut egui::Ui, status: &StatusFile) {
+        let aec = &status.aec;
+        ui.heading(self.s("aec_selfcheck"));
+        ui.label(format!(
+            "{} {} · {} {:.1} ms · ERLE {}",
+            self.s("echo_cancellation"),
+            aec.backend,
+            self.s("aec_stage_latency"),
+            aec.algorithmic_latency_ms,
+            aec.erle_db
+                .map(|v| format!("{v:.1} dB"))
+                .unwrap_or_else(|| "n/a".into())
+        ));
+        match aec.engine.as_ref() {
+            Some(engine) => {
+                ui.label(format!(
+                    "{} {:.1} ms · {} {:.2} · {} {}/{} · {} {:.0} ms（{} × {:.0} ms）",
+                    self.s("aec_est_delay"),
+                    engine.estimated_delay_ms,
+                    self.s("confidence"),
+                    engine.delay_confidence,
+                    self.s("aec_delay_searches"),
+                    engine.delay_searches,
+                    engine.delay_updates,
+                    self.s("aec_tail"),
+                    engine.tail_ms,
+                    engine.partitions,
+                    engine.frame_ms
+                ));
+                ui.label(format!(
+                    "{} {:.1} dB · {} {:.0}% · {} {:.2} · {} {:.3}%",
+                    self.s("aec_erle_filter"),
+                    engine.erle_filter_db,
+                    self.s("aec_double_talk"),
+                    engine.double_talk_ratio * 100.0,
+                    self.s("aec_coherence"),
+                    engine.coherence,
+                    self.s("aec_clip"),
+                    engine.far_clip_ratio * 100.0
+                ));
+                self.erle_curve(ui, &engine.erle_curve_db);
+            }
+            None => {
+                ui.colored_label(COLOR_HINT, self.s("aec_delay_auto_pending"));
+            }
+        }
+        ui.add(egui::Label::new(egui::RichText::new(self.s("aec_selfcheck_hint")).small()).wrap());
+        if ui.button(self.s("aec_export")).clicked() {
+            match self.session.as_ref().map(|s| s.export_diagnostics()) {
+                Some(Ok(path)) => {
+                    self.message = Some(format!("{} {}", self.s("diag_export_ok"), path.display()));
+                }
+                Some(Err(e)) => {
+                    self.last_error = Some(format!("{} {e}", self.s("diag_export_failed")));
+                }
+                None => {
+                    self.last_error = Some(self.s("no_session").to_string());
+                }
+            }
+        }
+    }
+
+    /// 把 ERLE 曲线画成一条折线：只看趋势（随时间抬高 = 还在收敛），不做坐标轴。
+    fn erle_curve(&self, ui: &mut egui::Ui, curve: &[f32]) {
+        let curve: Vec<f32> = curve.iter().copied().filter(|v| v.is_finite()).collect();
+        ui.label(format!("{}（{} 点）", self.s("aec_curve"), curve.len()));
+        if curve.len() < 2 {
+            return;
+        }
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().min(360.0), 60.0),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+        let min = curve.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = curve.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let span = (max - min).max(1.0);
+        let points: Vec<egui::Pos2> = curve
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let x = rect.left() + rect.width() * i as f32 / (curve.len() - 1) as f32;
+                let y = rect.bottom() - rect.height() * ((v - min) / span);
+                egui::pos2(x, y)
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, COLOR_OK)));
+    }
+
     fn status_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading(self.s("live_status"));
         let Some(status) = self.status() else {
@@ -1387,7 +1445,7 @@ impl App {
                 ui.add_space(8.0);
                 self.capture_destinations(ui, &edges, &clients);
                 ui.add_space(8.0);
-                self.clients_panel(ui, &clients, &edges);
+                self.clients_panel(ui, &clients, &edges, &status.aec);
             }
             None => {
                 ui.label(format!("{}{}", self.s("network"), self.s("never")));
@@ -1401,20 +1459,7 @@ impl App {
         self.pipeline_panel(ui, &status);
         ui.add_space(8.0);
         ui.separator();
-        ui.label(format!(
-            "{}{} · {} {:.1} ms · {} {:.1} ms · ERLE {}",
-            self.s("echo_cancellation"),
-            status.aec.backend,
-            self.s("aec_delay"),
-            status.aec.delay_ms,
-            self.s("aec_stage_latency"),
-            status.aec.algorithmic_latency_ms,
-            status
-                .aec
-                .erle_db
-                .map(|v| format!("{v:.1} dB"))
-                .unwrap_or_else(|| "n/a".into())
-        ));
+        self.aec_panel(ui, &status);
         ui.label(format!(
             "{} p50={:.2} ms  p95={:.2} ms  p99={:.2} ms",
             self.s("tick_latency"),

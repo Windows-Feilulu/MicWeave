@@ -26,8 +26,10 @@ if [[ ! -x "$GUI_BIN" ]]; then
 fi
 
 rm -rf "$STAGE"
-install -Dm755 "$GUI_BIN" "$STAGE/usr/local/bin/micweave-gui"
-mkdir -p "$STAGE/usr/local/share/doc/micweave"
+# BSD install（macOS 自带）没有 GNU 的 `-D`（自动建父目录），必须先自己建目录，
+# 否则会报 `install: dist/pkgroot/usr/local/bin/INS@xxxxxx: No such file or directory`。
+mkdir -p "$STAGE/usr/local/bin" "$STAGE/usr/local/share/doc/micweave"
+install -m 755 "$GUI_BIN" "$STAGE/usr/local/bin/micweave-gui"
 cp docs/user-guide.md docs/install.md docs/virtual-audio.md docs/privacy.md \
    docs/troubleshooting.md docs/third-party-licenses.md CHANGELOG.md \
    "$STAGE/usr/local/share/doc/micweave/"
