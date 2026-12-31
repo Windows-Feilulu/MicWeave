@@ -1,6 +1,31 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.0**。
+本项目遵循语义化版本；当前为 **0.2.1**。
+
+## [0.2.1] — 2027-01-01
+
+只修 CI：macOS 发布作业缺 autotools，编译 `audiopus_sys` 时失败。功能与 0.2.0 完全一致，
+发这一版是为了让 tag 打到修好的工作流上，验证 macOS 产物能重新构建。
+
+### 修复：GitHub Actions 的 macOS 作业 `autoreconf: command not found`
+
+- 现象：`package (macos)` 在 `audiopus_sys` 的 build script 里失败，
+  `autogen.sh: line 14: autoreconf: command not found`。
+- 根因：`audiopus_sys` 把 opus 源码一起发布，`build.rs` 在 unix 上固定执行
+  `sh autogen.sh`（内部 `autoreconf -isf`）→ `configure` → `make` → `make install`。
+  早先给 macOS 装的 autoconf/automake/libtool 写在 `ci.yml` 的 test 矩阵里，
+  该矩阵在 2026-12-31 被删除时把这一步一起删掉了，而 `release.yml` 的 macOS 作业没有自己的安装步骤。
+- 修复：在**所有编译 Rust 的 macOS 作业**（当前只有 `release.yml` 的 `package-macos`）里加
+  `Install autotools for audiopus_sys`：`brew install autoconf automake libtool`，
+  给 Homebrew 的 `glibtoolize` 补一个 `libtoolize` 别名目录，并立刻用
+  `autoreconf/automake/libtoolize --version` 自检（缺工具在安装阶段就失败，而不是埋进
+  build script 的 panic）。同时在 `ci.yml` 的矩阵删除处留了说明，避免再次被连带删掉。
+- 为什么不用 `brew install opus` + pkg-config 复用系统库：`audiopus_sys` 在 macOS 上按
+  `default_library_linking()` 要求 **静态** libopus（`pkg_config .statik(true)`），
+  Homebrew 的 opus 只保证提供 dylib，探到 `.pc` 后在链接阶段仍会失败；若改为动态链接，
+  pkg / `.app` 必须把 `libopus.dylib` 一起打包并修 rpath。源码构建产物是静态链接的，
+  发布物自包含、用户无需额外安装 —— 新增的 `Verify opus is linked statically` 步骤用
+  `otool -L` 守住这一点。
 
 ## [0.2.0] — 2027-01-01
 

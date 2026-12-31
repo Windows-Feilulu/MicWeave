@@ -2619,9 +2619,7 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
     }
 
     out.push_str("\n## 附：链路快照\n\n");
-    out.push_str(
-        "> 回声诊断成立的前提是音频链路本身正常；下面几项用来排除「根本没收/没发」。\n\n",
-    );
+    out.push_str("> 回声诊断成立的前提是音频链路本身正常；下面几项用来排除「根本没收/没发」。\n\n");
     out.push_str(&format!(
         "- 采集：{:.1} 帧/秒（期望 {:.1}），实时比 {:.3}，设备丢弃 {} 样本\n",
         diag.capture.frames_per_sec,

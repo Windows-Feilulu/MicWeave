@@ -152,6 +152,13 @@ Gradle 里的 `cargoNdk-<abi>` 任务会先执行 `cargo ndk`（逐 ABI 设置 `
 | `micweave-0.1.0-debug.apk` | 10.46 MB | AGP 调试证书（`CN=Android Debug`） |
 | `micweave-0.1.0-release.apk` | 8.23 MB | 无自备证书 → AGP 调试证书（`CN=Android Debug`，`apksigner verify` 退出码 0，v2 方案） |
 | `micweave-0.2.0-release.apk` | 8.70 MB | 同上（`versionCode 2` / `versionName 0.2.0`，`apksigner verify` 通过，v2 方案 true） |
+| `micweave-0.2.1-release.apk` | 8.30 MB | 同上（`versionCode 3` / `versionName 0.2.1`，`apksigner verify` 通过，v2 方案 true） |
+
+macOS 构建机需要 autoconf/automake/libtool：`audiopus_sys` 把 opus 源码一起打包，其 build.rs
+在 unix 上固定执行 `autogen.sh`（`autoreconf -isf`）+ `configure` + `make`，缺工具会以
+`autoreconf: command not found` 失败。`release.yml` 的 `package-macos` 已显式 `brew install`
+并以 `autoreconf/automake/libtoolize --version` 自检；产物是**静态**链接 libopus 的，
+pkg / `.app` 不需要额外携带 opus 库（CI 里用 `otool -L` 断言这一点）。
 
 AAB 由 CI 产出（本地不再保留 `dist/android/*.aab`），未提供自备证书时同样以调试证书签名。
 

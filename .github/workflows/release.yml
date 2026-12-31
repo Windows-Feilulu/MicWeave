@@ -85,8 +85,48 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # audiopus_sys 把 opus 源码一起打包，它的 build.rs 在 unix 上固定执行
+      # `sh autogen.sh`（内部是 `autoreconf -isf`）再 `configure && make && make install`，
+      # 而 GitHub 的 macOS 镜像里没有 autoconf/automake/libtool 这三个工具，
+      # 缺任何一个都会在编译 audiopus_sys 时挂在：
+      #   autogen.sh: line 14: autoreconf: command not found
+      #
+      # 为什么不用 `brew install opus` + pkg-config 复用系统库：build.rs 在 macOS 上按
+      # `default_library_linking()` 要求 **静态** libopus（`pkg_config .statik(true)`），
+      # Homebrew 的 opus 只保证提供 dylib，探到 `.pc` 之后仍会在链接阶段失败；就算改成动态
+      # 链接，发布物也得把 libopus.dylib 一起装进 pkg 并补 rpath，反而多一处易错点。
+      # 从源码构建出来的 libopus 是静态链接进可执行文件的，pkg / .app **不依赖**任何外部
+      # opus 库，用户机器上不需要额外安装。
+      - name: Install autotools for audiopus_sys
+        run: |
+          set -euo pipefail
+          brew install autoconf automake libtool
+          # Homebrew 的 libtool 历史上只装 glibtoolize；新版可能直接提供 libtoolize。
+          # 只在真的缺 libtoolize 时补别名，两种布局都能过，且不依赖 autoreconf 的 fallback 探测。
+          shim="$RUNNER_TEMP/autotools-bin"
+          mkdir -p "$shim"
+          lt="$(brew --prefix libtool)/bin"
+          if [ ! -x "$lt/libtoolize" ] && [ -x "$lt/glibtoolize" ]; then
+            ln -sf "$lt/glibtoolize" "$shim/libtoolize"
+          fi
+          echo "$shim" >> "$GITHUB_PATH"
+          export PATH="$shim:$PATH"
+          # 立刻验证：缺工具就在这里失败，而不是几十秒后埋进 build script 的 panic。
+          autoreconf --version | head -n 1
+          automake --version | head -n 1
+          libtoolize --version | head -n 1
       - name: Build GUI
         run: cargo build --release -p micweave-gui
+      - name: Verify opus is linked statically
+        # 静态链接 = 发布物自包含：`otool -L` 里不应出现 libopus.dylib。
+        run: |
+          set -euo pipefail
+          bin=target/release/micweave-gui
+          otool -L "$bin"
+          if otool -L "$bin" | grep -qi 'libopus'; then
+            echo "::error::micweave-gui dynamically links libopus; the pkg would need to ship it"
+            exit 1
+          fi
       - name: Build pkg (unsigned)
         run: bash packaging/macos/build-pkg.sh
       - uses: actions/upload-artifact@v6

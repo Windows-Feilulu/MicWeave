@@ -59,6 +59,14 @@ jobs:
   # （两个进程在 127.0.0.1 上完成握手与推流），在共享 CI runner 上抖动大、会随机失败，
   # 与其用重试掩盖问题，不如把这条链路留在本地验证（本机 `cargo test --workspace` 全绿）。
   # fmt / clippy / docs / android 这些确定性作业保留。
+  #
+  # 2027-01-01 补充：矩阵删掉时把「macOS 装 autoconf/automake/libtool」那一步一起删了，
+  # 导致 release.yml 的 package-macos 在编译 audiopus_sys 时挂
+  # `autogen.sh: line 14: autoreconf: command not found`。audiopus_sys 把 opus 源码打包进来，
+  # build.rs 在 unix 上固定跑 `autogen.sh`（autoreconf -isf）+ configure + make，所以
+  # **任何新加的 macOS 作业**只要编译到 micweave-transport（依赖 audiopus），就必须先
+  # `brew install autoconf automake libtool`（配方见 release.yml 的
+  # "Install autotools for audiopus_sys"）。本文件目前没有 macOS 作业。
 
   android:
     name: android-apk
