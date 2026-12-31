@@ -259,6 +259,204 @@ fn listener_rebinds_the_same_port_immediately() {
     }
 }
 
+/// 双向服务端配置：既采集（本机麦克风推给客户端），也回放（接收客户端音频）。
+fn duplex_server_config(port: u16, name: &str) -> Config {
+    let mut cfg = sender_config(port, None, name);
+    cfg.transport.peer = None;
+    cfg.transport.role = micweave_core::TransportRole::Listen;
+    cfg.transport.bind = format!("127.0.0.1:{port}");
+    cfg.routes[0].name = "capture-to-network".into();
+    cfg.routes.push(RouteConfig {
+        name: "playback".into(),
+        source: EndpointConfig::Network,
+        processing: Vec::new(),
+        sink: EndpointConfig::VirtualMic { device: None },
+    });
+    cfg
+}
+
+#[test]
+fn one_server_serves_two_clients_at_the_same_time() {
+    let port = free_udp_port();
+    let server = SessionHandle::spawn(synthetic_options(duplex_server_config(
+        port,
+        "multi-server",
+    )))
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let a = SessionHandle::spawn(synthetic_options(sender_config(port, None, "client-a"))).unwrap();
+    let b = SessionHandle::spawn(synthetic_options(sender_config(port, None, "client-b"))).unwrap();
+    std::thread::sleep(Duration::from_millis(2_200));
+
+    let live = server.status().expect("server status");
+    let net = live.network.expect("server bridge");
+    assert_eq!(net.clients.len(), 2, "clients: {:?}", net.clients);
+    for client in &net.clients {
+        assert!(
+            client.rx_frames > 5,
+            "client {} only sent {} frames",
+            client.id,
+            client.rx_frames
+        );
+        assert!(
+            client.capturing,
+            "client {} not marked as capturing",
+            client.id
+        );
+    }
+
+    // 服务端在采集：两个客户端都应同时收到下行音频。
+    for (tag, client) in [("a", &a), ("b", &b)] {
+        let status = client.status().expect("client status");
+        let net = status.network.expect("client bridge");
+        assert!(
+            net.rx_frames > 5,
+            "client {tag} received {} frames",
+            net.rx_frames
+        );
+        assert_eq!(
+            net.clients.len(),
+            1,
+            "client {tag} should see exactly one server"
+        );
+    }
+
+    a.shutdown().unwrap();
+    b.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
+
+/// 用客户端自己的本地地址在服务端的客户列表里找到它的编号。
+///
+/// 编号是按 `Hello` 到达顺序分配的，和测试里的启动顺序不一定一致，所以必须按地址匹配。
+fn client_id_of(server: &SessionHandle, client: &SessionHandle) -> u16 {
+    let local = client
+        .status()
+        .and_then(|s| s.network)
+        .map(|n| n.local_addr)
+        .expect("client bridge");
+    server
+        .status()
+        .and_then(|s| s.network)
+        .expect("server bridge")
+        .clients
+        .iter()
+        .find(|c| c.addr == local)
+        .unwrap_or_else(|| panic!("client {local} missing from the server client list"))
+        .id
+}
+
+#[test]
+fn server_relays_one_clients_audio_to_another() {
+    let port = free_udp_port();
+    let server =
+        SessionHandle::spawn(synthetic_options(listener_config(port, None, "relay"))).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let a = SessionHandle::spawn(synthetic_options(sender_config(port, None, "relay-a"))).unwrap();
+    let b = SessionHandle::spawn(synthetic_options(sender_config(port, None, "relay-b"))).unwrap();
+    std::thread::sleep(Duration::from_millis(1_600));
+
+    let net = server
+        .status()
+        .expect("server status")
+        .network
+        .expect("bridge");
+    assert_eq!(net.clients.len(), 2, "clients: {:?}", net.clients);
+    let (id_a, id_b) = (client_id_of(&server, &a), client_id_of(&server, &b));
+
+    // 服务端只有「网络 → 本机」一条路由，默认不会往下发任何音频。
+    let before = b
+        .status()
+        .unwrap()
+        .network
+        .map(|n| n.rx_frames)
+        .unwrap_or(0);
+    assert!(
+        before < 5,
+        "client b received audio before the relay: {before}"
+    );
+
+    // 把客户端 A 的声音转发给客户端 B（独立流，不混音）。
+    server.set_forward(&format!("remote:{id_a}"), &format!("remote:{id_b}"), true);
+    std::thread::sleep(Duration::from_millis(1_200));
+    let after = b
+        .status()
+        .unwrap()
+        .network
+        .map(|n| n.rx_frames)
+        .unwrap_or(0);
+    assert!(
+        after >= before + 10,
+        "relay delivered {before} → {after} frames"
+    );
+
+    a.shutdown().unwrap();
+    b.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn server_capture_goes_only_to_the_selected_clients() {
+    let port = free_udp_port();
+    let server =
+        SessionHandle::spawn(synthetic_options(duplex_server_config(port, "selective"))).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let a = SessionHandle::spawn(synthetic_options(sender_config(port, None, "sel-a"))).unwrap();
+    let b = SessionHandle::spawn(synthetic_options(sender_config(port, None, "sel-b"))).unwrap();
+    std::thread::sleep(Duration::from_millis(1_600));
+
+    let net = server
+        .status()
+        .expect("server status")
+        .network
+        .expect("bridge");
+    assert_eq!(net.clients.len(), 2, "clients: {:?}", net.clients);
+    let id_b = client_id_of(&server, &b);
+
+    // 关掉「本机采集 → 客户端 B」，客户端 A 不受影响。
+    server.set_forward("capture-to-network", &format!("remote:{id_b}"), false);
+    std::thread::sleep(Duration::from_millis(600));
+    let (a0, b0) = (
+        a.status()
+            .unwrap()
+            .network
+            .map(|n| n.rx_frames)
+            .unwrap_or(0),
+        b.status()
+            .unwrap()
+            .network
+            .map(|n| n.rx_frames)
+            .unwrap_or(0),
+    );
+    std::thread::sleep(Duration::from_millis(900));
+    let (a1, b1) = (
+        a.status()
+            .unwrap()
+            .network
+            .map(|n| n.rx_frames)
+            .unwrap_or(0),
+        b.status()
+            .unwrap()
+            .network
+            .map(|n| n.rx_frames)
+            .unwrap_or(0),
+    );
+    assert!(
+        a1 > a0 + 15,
+        "selected client stalled: {a0} → {a1} (a error: {:?}, b error: {:?})",
+        a.last_error(),
+        b.last_error()
+    );
+    assert!(
+        b1 <= b0 + 3,
+        "disabled client still received audio: {b0} → {b1}"
+    );
+
+    a.shutdown().unwrap();
+    b.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
+
 #[test]
 fn aec_bypass_keeps_audio_flowing() {
     let cfg = Config {
@@ -284,6 +482,7 @@ fn aec_bypass_keeps_audio_flowing() {
         status_sink: None,
         inbound_tap: None,
         capture: Arc::new(AtomicBool::new(true)),
+        control: None,
     })
     .unwrap();
     assert!(report.aec.enabled);
@@ -318,6 +517,7 @@ fn every_local_preset_runs_with_synthetic_endpoints() {
             status_sink: None,
             inbound_tap: None,
             capture: Arc::new(AtomicBool::new(true)),
+            control: None,
         })
         .unwrap_or_else(|e| panic!("preset {} failed: {e}", preset.as_str()));
         assert!(

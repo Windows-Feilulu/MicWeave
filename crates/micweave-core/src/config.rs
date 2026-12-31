@@ -76,6 +76,8 @@ pub struct TransportConfig {
     pub jitter_target_ms: u32,
     pub keepalive_ms: u64,
     pub shared_key: Option<String>,
+    /// 客户端自报的显示名（服务端「客户端列表」里显示）；留空则不发送。
+    pub client_name: Option<String>,
 }
 
 impl TransportConfig {
@@ -195,6 +197,7 @@ impl Default for TransportConfig {
             jitter_target_ms: 40,
             keepalive_ms: 1_000,
             shared_key: None,
+            client_name: None,
         }
     }
 }

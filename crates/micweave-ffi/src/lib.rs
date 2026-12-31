@@ -1,4 +1,4 @@
-﻿//! MicWeave C ABI bridge.
+//! MicWeave C ABI bridge.
 //!
 //! Android (`Kotlin` + JNI) and iOS (`Swift`) shells drive the engine through these functions:
 //!
@@ -300,6 +300,43 @@ pub unsafe extern "C" fn micweave_session_set_capture(
     match guard.as_ref() {
         Some(handle) => {
             handle.set_capture(enabled != 0);
+            0
+        }
+        None => -1,
+    }
+}
+
+/// Enable or disable one forwarding edge (source → destination) at runtime.
+///
+/// `from`/`to` use the names the engine publishes in `status.forwards`（本机采集路由名 /
+/// `playback` / `remote:<ClientId>`）。开关即时生效，不重建会话。
+///
+/// # Safety
+/// `from`/`to` must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn micweave_session_set_forward(
+    session: *mut MicWeaveSession,
+    from: *const c_char,
+    to: *const c_char,
+    enabled: i32,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return -1;
+    };
+    if from.is_null() || to.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller guarantees NUL-terminated strings.
+    let from = unsafe { CStr::from_ptr(from) }
+        .to_string_lossy()
+        .into_owned();
+    let to = unsafe { CStr::from_ptr(to) }.to_string_lossy().into_owned();
+    let Ok(guard) = session.handle.lock() else {
+        return -1;
+    };
+    match guard.as_ref() {
+        Some(handle) => {
+            handle.set_forward(&from, &to, enabled != 0);
             0
         }
         None => -1,

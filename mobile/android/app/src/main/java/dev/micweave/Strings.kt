@@ -58,6 +58,9 @@ object Strings {
         Triple("st_on", "开", "on"),
         Triple("st_off", "关", "off"),
         Triple("st_none", "无", "none"),
+        Triple("st_clients", "客户端数", "clients"),
+        Triple("client_play_local", "本机播放", "play locally"),
+        Triple("client_push_capture", "推送本机采集", "send my capture"),
         Triple(
             "audio_init_failed",
             "音频后端初始化失败：无法创建 AAudio 流",

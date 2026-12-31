@@ -1,6 +1,6 @@
-//! MicWeave session engine.
+﻿//! MicWeave session engine.
 //!
-//! Builds and drives the realtime audio pipeline (source → processing chain → sink),
+//! Builds and drives the realtime audio pipeline (multi-source × multi-destination graph),
 //! adapts device formats to the session format and bridges audio over Opus/UDP. The CLI and
 //! the C ABI bridge (`micweave-ffi`) are both thin front-ends over this crate.
 
@@ -15,9 +15,10 @@ pub use calibrate::{
 };
 pub use io_adapter::{ResamplingSink, ResamplingSource};
 pub use network::{
-    spawn_network_bridge, InboundPacket, NetworkBridge, OutboundAudio, OutboundSender,
+    spawn_network_bridge, ClientId, ClientSnapshot, InboundPacket, NetworkBridge, OutboundAudio,
+    OutboundSender, SERVER_PEER,
 };
 pub use session::{
-    run_session, AecStatus, NetworkStatus, RouteReport, SessionHandle, SessionOptions,
-    SessionReport, StatusFile,
+    run_session, AecStatus, ClientStatus, ForwardEdge, NetworkStatus, RouteReport, SessionControl,
+    SessionHandle, SessionOptions, SessionReport, StatusFile,
 };

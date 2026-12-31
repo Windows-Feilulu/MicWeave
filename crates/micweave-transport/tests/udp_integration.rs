@@ -71,7 +71,7 @@ async fn pairing_with_shared_key_and_audio_roundtrip() {
         .connect(server_addr, Some(&key), Duration::from_secs(3))
         .await
         .unwrap();
-    assert_eq!(acceptor.await.unwrap(), client.local_addr());
+    assert_eq!(acceptor.await.unwrap().0, client.local_addr());
 
     let (format, packets) = encode_frames(20);
     for (i, payload) in packets.iter().enumerate() {
@@ -148,7 +148,7 @@ async fn unauthorized_client_is_rejected_and_server_stays_usable() {
         .await
         .unwrap();
     let peer = acceptor.await.unwrap().unwrap();
-    assert_eq!(peer, client.local_addr());
+    assert_eq!(peer.0, client.local_addr());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -165,7 +165,7 @@ async fn concurrent_pairs_and_stream_ids_do_not_block() {
             .connect(addr, None, Duration::from_secs(2))
             .await
             .unwrap();
-        assert_eq!(acceptor.await.unwrap(), client.local_addr());
+        assert_eq!(acceptor.await.unwrap().0, client.local_addr());
 
         // Two logical streams multiplexed over one socket.
         for i in 0..25u32 {
@@ -302,7 +302,7 @@ async fn netem_proxy_impairs_a_live_udp_session() {
         .connect(proxy_addr, None, Duration::from_secs(3))
         .await
         .unwrap();
-    let peer = acceptor.await.unwrap();
+    let peer = acceptor.await.unwrap().0;
 
     let (_, payloads) = encode_frames(5);
     for (i, payload) in payloads.iter().enumerate() {

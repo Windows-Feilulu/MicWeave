@@ -1,15 +1,15 @@
 //! MicWeave desktop control panel (eframe/egui).
 //!
-//! 界面按「通话」模型组织：客户端 / 服务端只决定网络角色（connect / listen），与采集方向
-//! 无关。连接成功后任意一端都能点「开始采集」把本机声音发给对端，对端自动转为输出（播放
-//! 到扬声器或写入虚拟麦克风）。采集开关走 [`SessionHandle::set_capture`]，不重建会话，因此
-//! 对端握手不受影响。
+//! 界面按「多源 × 多目的地」的通话模型组织：
 //!
-//! 顶部横幅一眼可见连接状态（未连接 / 连接中 / 监听中 / 已连接 / 失败）；回声延迟测量走真实
-//! 的「本机外放 → 对端麦克风 → 网络回传 → 本机检测」路径（[`SessionHandle::calibrate_via_peer`]），
-//! 失败时原样显示引擎给出的中文原因，而不是一个假的 0 ms。
+//! - **本机采集**：选采集源（麦克风 / 系统回放），再勾选这份声音要推给哪些客户端；
+//! - **客户端**（服务端才有）：每个已连接客户端一行，显示电平与实时网速，并能独立选择
+//!   「这份声音去哪」——本机播放、写入虚拟麦克风，或者转发给另一个客户端；
+//! - 客户端自己决定是否播放服务端声音、以及用哪个本机设备播放。
 //!
-//! 其余部分是设备选择、AEC 后端、状态文件路径和实时状态（帧数、tick 延迟、路由表格）。
+//! 所有开关都通过 [`SessionHandle::set_forward`] 在运行中的会话里即时生效，不重建会话，
+//! 因此不会打断客户端握手。回声延迟测量走真实链路（本机外放 → 指定客户端麦克风 → 网络
+//! 回传 → 本机检测），失败时原样显示引擎给出的原因。
 //!
 //! Release 构建链接 `windows_subsystem = "windows"`，双击可执行文件不会弹控制台；诊断信息
 //! 写状态文件并走 `tracing`（从控制台启动并设置 `RUST_LOG` 时可见）。
@@ -23,11 +23,12 @@ use eframe::egui;
 use i18n::{t, Lang};
 use micweave_audio::DeviceInfo;
 use micweave_core::{
-    AecBackend, AecConfig, Config, EndpointConfig, ProcessingConfig, RouteConfig, RoutePreset,
-    SessionConfig, TransportConfig, TransportRole,
+    AecBackend, AecConfig, Config, EndpointConfig, ProcessingConfig, RouteConfig, SessionConfig,
+    TransportConfig, TransportRole,
 };
 use micweave_engine::{
-    CalibrationOptions, CalibrationReport, NetworkStatus, SessionHandle, SessionOptions, StatusFile,
+    CalibrationOptions, CalibrationReport, ClientId, ClientStatus, ForwardEdge, NetworkStatus,
+    SessionHandle, SessionOptions, StatusFile,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -42,6 +43,10 @@ const COLOR_ERROR: egui::Color32 = egui::Color32::from_rgb(200, 70, 70);
 const COLOR_HINT: egui::Color32 = egui::Color32::from_rgb(160, 135, 60);
 /// 客户端握手超时（秒）：超过后仍未连接就按「连接失败」显示红色横幅。
 const CONNECT_TIMEOUT_SECS: f64 = 8.0;
+/// 本机采集路由名：同时是转发边里的源名字，必须和引擎侧的边保持一致。
+const CAPTURE_ROUTE: &str = "capture-to-network";
+/// 本机播放路由名：同时是转发边里的目的地名字。
+const PLAYBACK_ROUTE: &str = "playback";
 
 fn main() -> eframe::Result<()> {
     let _ = tracing_subscriber::fmt()
@@ -53,8 +58,8 @@ fn main() -> eframe::Result<()> {
         .try_init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 720.0])
-            .with_min_inner_size([680.0, 480.0]),
+            .with_inner_size([1_060.0, 760.0])
+            .with_min_inner_size([720.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -96,30 +101,26 @@ fn level_meter(ui: &mut egui::Ui, db: f32) {
     );
 }
 
-/// 预设说明的 i18n 键：选中某个预设后就在下拉框下方逐条解释它做什么。
-fn preset_desc_key(preset: RoutePreset) -> &'static str {
-    match preset {
-        RoutePreset::MicToVirtualMic => "preset_desc_mic_to_virtual_mic",
-        RoutePreset::MicToSpeaker => "preset_desc_mic_to_speaker",
-        RoutePreset::SpeakerToVirtualMic => "preset_desc_speaker_to_virtual_mic",
-        RoutePreset::SpeakerToSpeaker => "preset_desc_speaker_to_speaker",
-        RoutePreset::LocalLoopback => "preset_desc_local_loopback",
-        RoutePreset::NetworkToVirtualMic => "preset_desc_network_to_virtual_mic",
-    }
+/// 采集源类型：麦克风还是系统回放。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Mic,
+    Loopback,
 }
 
 struct App {
     inputs: Vec<DeviceInfo>,
     outputs: Vec<DeviceInfo>,
     input_sel: usize,
+    /// 本机输出设备（扬声器 / 虚拟麦克风共用一份列表）。
     output_sel: usize,
-    /// 「写入虚拟麦克风」时要写入的设备（虚拟设备同样挂在输出设备列表里）。
-    virtual_mic_sel: usize,
+    /// 采集源：麦克风 or 系统回放。
+    source_kind: SourceKind,
+    /// 本机输出写入虚拟麦克风（而不是扬声器）。
     write_virtual_mic: bool,
     /// 当前平台是否能用虚拟麦克风（不可用时勾选框置灰并给出说明）。
     virtual_mic_available: bool,
     virtual_mic_detail: String,
-    preset_sel: usize,
     aec_enabled: bool,
     aec_delay_ms: f64,
     gpu: bool,
@@ -137,6 +138,8 @@ struct App {
     calibration: Option<mpsc::Receiver<Result<CalibrationReport, String>>>,
     /// 最近一次校准报告的可读说明（引擎的 note + 各轮统计）。
     calibration_note: Option<String>,
+    /// 回声测试选中的客户端（`None` = 所有对端）。
+    calibration_client: Option<ClientId>,
 }
 
 impl App {
@@ -146,11 +149,10 @@ impl App {
             outputs: Vec::new(),
             input_sel: 0,
             output_sel: 0,
-            virtual_mic_sel: 0,
+            source_kind: SourceKind::Mic,
             write_virtual_mic: false,
             virtual_mic_available: false,
             virtual_mic_detail: String::new(),
-            preset_sel: 0,
             aec_enabled: false,
             aec_delay_ms: 0.0,
             gpu: false,
@@ -165,10 +167,10 @@ impl App {
             device_error: None,
             calibration: None,
             calibration_note: None,
+            calibration_client: None,
         };
         app.refresh_devices();
         app.refresh_platform();
-        app.apply_preset_defaults();
         app
     }
 
@@ -202,9 +204,6 @@ impl App {
             Ok(devices) => {
                 self.outputs = devices;
                 self.output_sel = self.outputs.iter().position(|d| d.is_default).unwrap_or(0);
-                if self.virtual_mic_sel >= self.outputs.len() {
-                    self.virtual_mic_sel = 0;
-                }
             }
             Err(e) => {
                 let msg = format!("output devices: {e}");
@@ -234,17 +233,11 @@ impl App {
         self.outputs.get(self.output_sel).map(|d| d.name.clone())
     }
 
-    fn selected_virtual_mic(&self) -> Option<String> {
-        self.outputs
-            .get(self.virtual_mic_sel)
-            .map(|d| d.name.clone())
-    }
-
-    /// 对端声音的去向：虚拟麦克风（勾选且可用）或扬声器。
+    /// 本机输出端点：一份设备列表，用勾选框决定写扬声器还是虚拟麦克风。
     fn output_endpoint(&self) -> EndpointConfig {
         if self.write_virtual_mic && self.virtual_mic_available {
             EndpointConfig::VirtualMic {
-                device: self.selected_virtual_mic(),
+                device: self.selected_output(),
             }
         } else {
             EndpointConfig::Speaker {
@@ -253,16 +246,10 @@ impl App {
         }
     }
 
-    /// 输出端点的设备名（横幅里显示「本机输出到 <设备名>」）。
+    /// 输出端点的设备名（横幅与客户端去向里显示「本机输出到 <设备名>」）。
     fn output_label(&self) -> String {
-        match self.output_endpoint() {
-            EndpointConfig::VirtualMic { .. } => self
-                .selected_virtual_mic()
-                .unwrap_or_else(|| self.s("no_output_device")),
-            _ => self
-                .selected_output()
-                .unwrap_or_else(|| self.s("no_output_device")),
-        }
+        self.selected_output()
+            .unwrap_or_else(|| self.s("no_output_device"))
     }
 
     fn is_running(&self) -> bool {
@@ -280,14 +267,14 @@ impl App {
         self.status().and_then(|s| s.network)
     }
 
-    /// 会话在跑且网络握手已完成。
+    /// 会话在跑且至少有一个对端已配对。
     fn connected(&self) -> bool {
         self.status()
             .map(|s| s.running && self.network().map(|n| n.connected).unwrap_or(false))
             .unwrap_or(false)
     }
 
-    /// 对端正在发音频，说明对端在采集。
+    /// 任何一个客户端正在发音频，说明对端在采集。
     fn peer_capturing(&self) -> bool {
         self.connected() && self.network().map(|n| n.peer_active).unwrap_or(false)
     }
@@ -365,20 +352,12 @@ impl App {
         )
     }
 
-    /// 换预设时套用它声明的默认输出端点（用户随后仍可用勾选框覆盖）。
-    fn apply_preset_defaults(&mut self) {
-        let route = RoutePreset::ALL[self.preset_sel].to_route(None);
-        let wants_virtual_mic = matches!(route.sink, EndpointConfig::VirtualMic { .. });
-        self.write_virtual_mic = wants_virtual_mic && self.virtual_mic_available;
-    }
-
     /// 按当前界面状态拼出会话配置。
     ///
-    /// 会话固定包含两条路由：`采集设备 → [AEC] → network` 与
-    /// `network → 扬声器 / 虚拟麦克风`，两条路由共存，是否真的发送由
-    /// `set_capture` 控制，所以「开始采集」不需要重连。
+    /// 会话固定包含两条路由：「采集源 → 网络」与「网络 → 本机输出」。两条路由共存，
+    /// 具体把音频推给哪个客户端、每个客户端的声音去哪，都由客户端面板在运行时决定，
+    /// 因此开关目的地不需要重连。
     fn build_config(&self) -> Result<Config, String> {
-        let preset = RoutePreset::ALL[self.preset_sel];
         let peer = self.peer.trim().to_string();
         if self.client_mode && peer.is_empty() {
             return Err(format!(
@@ -401,6 +380,12 @@ impl App {
             } else {
                 TransportRole::Listen
             },
+            // 客户端自报显示名，服务端的客户端面板里能看出是谁。
+            client_name: if self.client_mode {
+                Some(format!("client-{}", std::process::id()))
+            } else {
+                None
+            },
             ..TransportConfig::default()
         };
         let aec = AecConfig {
@@ -413,17 +398,14 @@ impl App {
             delay_ms: self.aec_delay_ms,
             ..AecConfig::default()
         };
-        // 采集侧沿用预设声明的源：两个 speaker-to-* 预设采集系统回放，其余采集麦克风。
-        let source = match preset {
-            RoutePreset::SpeakerToVirtualMic | RoutePreset::SpeakerToSpeaker => {
-                EndpointConfig::Loopback { device: None }
-            }
-            _ => EndpointConfig::Mic {
+        let source = match self.source_kind {
+            SourceKind::Mic => EndpointConfig::Mic {
                 device: self.selected_input(),
             },
+            SourceKind::Loopback => EndpointConfig::Loopback { device: None },
         };
         let mut capture = RouteConfig {
-            name: "capture-to-network".into(),
+            name: CAPTURE_ROUTE.into(),
             source,
             processing: Vec::new(),
             sink: EndpointConfig::Network,
@@ -432,7 +414,7 @@ impl App {
             capture.processing.push(ProcessingConfig::Aec);
         }
         let playback = RouteConfig {
-            name: "network-to-output".into(),
+            name: PLAYBACK_ROUTE.into(),
             source: EndpointConfig::Network,
             processing: Vec::new(),
             sink: self.output_endpoint(),
@@ -471,6 +453,7 @@ impl App {
             Ok(handle) => {
                 handle.set_capture(false);
                 self.calibration_note = None;
+                self.calibration_client = None;
                 self.message = Some(self.s("session_started"));
                 self.session = Some(Arc::new(handle));
             }
@@ -506,7 +489,7 @@ impl App {
         }
     }
 
-    /// 开始 / 停止本机采集并发送。不重建会话，因此对端握手保持。
+    /// 开始 / 停止本机采集并发送。不重建会话，因此客户端握手保持。
     fn toggle_capture(&mut self) {
         let Some(handle) = self.session.clone() else {
             return;
@@ -516,10 +499,6 @@ impl App {
             return;
         }
         let next = !handle.capture_enabled();
-        if next && self.peer_capturing() {
-            self.message = Some(self.s("capture_peer_busy"));
-            return;
-        }
         handle.set_capture(next);
         self.message = Some(if next {
             self.s("capture_started")
@@ -528,18 +507,22 @@ impl App {
         });
     }
 
-    /// 对端开始采集后本机自动让出采集：一方采集、另一方输出。
-    fn sync_capture(&mut self) {
-        let peer_capturing = self.peer_capturing();
-        let Some(handle) = self.session.clone() else {
-            return;
-        };
-        if peer_capturing && handle.capture_enabled() {
-            handle.set_capture(false);
+    /// 转发边的当前状态（引擎每秒刷新一次，未连上之前按关闭显示）。
+    fn edge_enabled(&self, edges: &[ForwardEdge], from: &str, to: &str) -> bool {
+        edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .map(|e| e.enabled)
+            .unwrap_or(false)
+    }
+
+    fn set_edge(&self, from: &str, to: &str, enabled: bool) {
+        if let Some(handle) = self.session.as_ref() {
+            handle.set_forward(from, to, enabled);
         }
     }
 
-    /// 在后台线程走「本机外放 → 对端麦克风 → 网络回传 → 本机检测」测回声延迟，
+    /// 在后台线程走「本机外放 → 指定客户端麦克风 → 网络回传 → 本机检测」测回声延迟，
     /// 结果写回 `aec.delay_ms`；失败时原样显示引擎的中文原因（不是 0 ms）。
     fn start_calibration(&mut self) {
         if self.calibration.is_some() {
@@ -562,7 +545,7 @@ impl App {
         self.last_error = None;
         self.calibration_note = None;
         let opts = CalibrationOptions {
-            // 回采来自对端麦克风（网络回传），本机不录音，只从输出设备外放。
+            // 回采来自客户端麦克风（网络回传），本机不录音，只从输出设备外放。
             input_device: None,
             output_device: self.selected_output(),
             probe: Duration::from_secs(2),
@@ -571,9 +554,14 @@ impl App {
             synthetic: false,
             ..CalibrationOptions::default()
         };
+        let client = self.calibration_client;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(handle.calibrate_via_peer(&opts).map_err(|e| e.to_string()));
+            let _ = tx.send(
+                handle
+                    .calibrate_with_peer(client, &opts)
+                    .map_err(|e| e.to_string()),
+            );
         });
         self.calibration = Some(rx);
         self.message = Some(self.s("calibrating"));
@@ -616,52 +604,62 @@ impl App {
         }
     }
 
+    /// 左侧面板：采集源、本机输出、AEC、传输与连接控制。
     fn config_panel(&mut self, ui: &mut egui::Ui) {
         let has_session = self.session.is_some();
         ui.heading(self.s("session"));
         ui.add_space(4.0);
 
-        let presets: Vec<&str> = RoutePreset::ALL.iter().map(|p| p.as_str()).collect();
-        let mut preset_sel = self.preset_sel;
-        egui::ComboBox::from_label(self.s("route_preset"))
-            .selected_text(presets[preset_sel])
-            .show_ui(ui, |ui| {
-                for (i, name) in presets.iter().enumerate() {
-                    ui.selectable_value(&mut preset_sel, i, *name);
-                }
-            });
-        if preset_sel != self.preset_sel {
-            self.preset_sel = preset_sel;
-            self.apply_preset_defaults();
+        // ---- 采集源：麦克风 or 系统回放 ----
+        ui.label(self.s("capture_source"));
+        ui.horizontal(|ui| {
+            let mic_label = self.s("source_mic");
+            let loop_label = self.s("source_loopback");
+            ui.radio_value(&mut self.source_kind, SourceKind::Mic, mic_label);
+            ui.radio_value(&mut self.source_kind, SourceKind::Loopback, loop_label);
+        });
+        if self.source_kind == SourceKind::Mic {
+            let input_label = self
+                .inputs
+                .get(self.input_sel)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.s("no_input_device"));
+            egui::ComboBox::from_label(self.s("input_device"))
+                .selected_text(input_label)
+                .show_ui(ui, |ui| {
+                    for (i, d) in self.inputs.iter().enumerate() {
+                        ui.selectable_value(&mut self.input_sel, i, &d.name);
+                    }
+                });
+        } else {
+            ui.add(egui::Label::new(egui::RichText::new(self.s("loopback_hint")).small()).wrap());
         }
-        // 预设说明：让用户看懂当前选中的预设到底做什么。
-        let desc_key = preset_desc_key(RoutePreset::ALL[self.preset_sel]);
-        ui.add(egui::Label::new(egui::RichText::new(self.s(desc_key)).small()).wrap());
-        ui.add_space(4.0);
-
-        let input_label = self
-            .inputs
-            .get(self.input_sel)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| self.s("no_input_device"));
-        egui::ComboBox::from_label(self.s("input_device"))
-            .selected_text(input_label)
-            .show_ui(ui, |ui| {
-                for (i, d) in self.inputs.iter().enumerate() {
-                    ui.selectable_value(&mut self.input_sel, i, &d.name);
-                }
-            });
 
         ui.add_space(6.0);
+        // ---- 本机输出：一份设备列表 + 用途（扬声器 / 虚拟麦克风） ----
         ui.label(self.s("output_endpoint"));
+        let output_label = self
+            .outputs
+            .get(self.output_sel)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| self.s("no_output_device"));
+        egui::ComboBox::from_label(self.s("output_device"))
+            .selected_text(output_label)
+            .show_ui(ui, |ui| {
+                for (i, d) in self.outputs.iter().enumerate() {
+                    ui.selectable_value(&mut self.output_sel, i, &d.name);
+                }
+            });
         let virtual_mic_label = self.s("write_virtual_mic");
         ui.add_enabled(
             self.virtual_mic_available,
             egui::Checkbox::new(&mut self.write_virtual_mic, virtual_mic_label),
         );
-        // 虚拟麦克风不可用（手机、缺少第三方驱动的机器）时置灰并说明原因。
         if self.virtual_mic_available {
-            ui.label(self.s("virtual_mic_enabled_hint"));
+            ui.add(
+                egui::Label::new(egui::RichText::new(self.s("virtual_mic_enabled_hint")).small())
+                    .wrap(),
+            );
         } else {
             ui.add(
                 egui::Label::new(
@@ -676,36 +674,6 @@ impl App {
                 .wrap(),
             );
         }
-
-        let output_label = self
-            .outputs
-            .get(self.output_sel)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| self.s("no_output_device"));
-        ui.add_enabled_ui(!self.write_virtual_mic, |ui| {
-            egui::ComboBox::from_label(self.s("output_device"))
-                .selected_text(output_label)
-                .show_ui(ui, |ui| {
-                    for (i, d) in self.outputs.iter().enumerate() {
-                        ui.selectable_value(&mut self.output_sel, i, &d.name);
-                    }
-                });
-        });
-
-        let virtual_mic_name = self
-            .outputs
-            .get(self.virtual_mic_sel)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| self.s("no_output_device"));
-        ui.add_enabled_ui(self.write_virtual_mic && self.virtual_mic_available, |ui| {
-            egui::ComboBox::from_label(self.s("virtual_mic_device"))
-                .selected_text(virtual_mic_name)
-                .show_ui(ui, |ui| {
-                    for (i, d) in self.outputs.iter().enumerate() {
-                        ui.selectable_value(&mut self.virtual_mic_sel, i, &d.name);
-                    }
-                });
-        });
 
         if ui.button(self.s("refresh_devices")).clicked() {
             self.refresh_devices();
@@ -807,9 +775,8 @@ impl App {
         });
         ui.horizontal(|ui| {
             let capturing = self.capture_on();
-            let ready = has_session && self.connected();
-            // 对端在采集时禁用「开始采集」，本机只做输出。
-            let can_toggle = ready && (capturing || !self.peer_capturing());
+            // 多客户端下采集完全自由：任一端随时都能采集，不再互相让位。
+            let can_toggle = has_session && self.connected();
             let label = if capturing {
                 self.s("capture_stop")
             } else {
@@ -822,9 +789,6 @@ impl App {
                 self.toggle_capture();
             }
         });
-        if has_session && self.connected() && self.peer_capturing() && !self.capture_on() {
-            ui.colored_label(COLOR_HINT, self.s("capture_peer_busy"));
-        }
 
         ui.add_space(8.0);
         if let Some(msg) = &self.message {
@@ -838,6 +802,121 @@ impl App {
             self.s("status_file"),
             self.status_path.display()
         ));
+    }
+
+    /// 「本机采集」目的地多选：这份声音推给哪些客户端。
+    fn capture_destinations(
+        &mut self,
+        ui: &mut egui::Ui,
+        edges: &[ForwardEdge],
+        clients: &[ClientStatus],
+    ) {
+        ui.heading(self.s("local_capture"));
+        ui.label(self.s("capture_dest_hint"));
+        let mut pending: Vec<(String, bool)> = Vec::new();
+        if clients.is_empty() {
+            ui.colored_label(COLOR_HINT, self.s("no_clients"));
+        }
+        for client in clients {
+            let to = format!("remote:{}", client.id);
+            let mut on = self.edge_enabled(edges, CAPTURE_ROUTE, &to);
+            let label = format!("{} {}", self.s("client_label"), client_label(client));
+            if ui.checkbox(&mut on, label).changed() {
+                pending.push((to, on));
+            }
+        }
+        for (to, on) in pending {
+            self.set_edge(CAPTURE_ROUTE, &to, on);
+        }
+    }
+
+    /// 客户端面板：每个客户端一行，独立选择它的声音去哪。
+    fn clients_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        clients: &[ClientStatus],
+        edges: &[ForwardEdge],
+    ) {
+        ui.heading(self.s("clients"));
+        if clients.is_empty() {
+            ui.colored_label(COLOR_HINT, self.s("no_clients"));
+            return;
+        }
+        let server_view = !self.is_client_session();
+        let mut pending: Vec<(String, String, bool)> = Vec::new();
+        for client in clients {
+            let from = format!("remote:{}", client.id);
+            egui::Grid::new(format!("client-{from}"))
+                .num_columns(3)
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label(client_label(client));
+                    level_meter(ui, client.level_db);
+                    ui.label(format!(
+                        "↓ {:.1} kbit/s  ↑ {:.1} kbit/s",
+                        client.rx_kbps, client.tx_kbps
+                    ));
+                    ui.end_row();
+                });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(self.s("client_destination"));
+                // 本机播放（扬声器 / 虚拟麦克风）
+                let mut play = self.edge_enabled(edges, &from, PLAYBACK_ROUTE);
+                let play_label = self.s("dest_local_output");
+                if ui.checkbox(&mut play, play_label).changed() {
+                    pending.push((from.clone(), PLAYBACK_ROUTE.to_string(), play));
+                }
+                // 服务端还可以把这份声音转给其他客户端（独立流）。
+                if server_view {
+                    for other in clients {
+                        if other.id == client.id {
+                            continue;
+                        }
+                        let to = format!("remote:{}", other.id);
+                        let mut on = self.edge_enabled(edges, &from, &to);
+                        let label =
+                            format!("{} {}", self.s("dest_forward_to"), client_label(other));
+                        if ui.checkbox(&mut on, label).changed() {
+                            pending.push((from.clone(), to, on));
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+        for (from, to, on) in pending {
+            self.set_edge(&from, &to, on);
+        }
+
+        // 回声测试目标客户端
+        ui.add_space(6.0);
+        ui.separator();
+        let selected = self
+            .calibration_client
+            .and_then(|id| clients.iter().find(|c| c.id == id))
+            .map(client_label)
+            .unwrap_or_else(|| self.s("all_clients"));
+        egui::ComboBox::from_label(self.s("echo_client"))
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.calibration_client.is_none(), self.s("all_clients"))
+                    .clicked()
+                {
+                    self.calibration_client = None;
+                }
+                for client in clients {
+                    if ui
+                        .selectable_label(
+                            self.calibration_client == Some(client.id),
+                            client_label(client),
+                        )
+                        .clicked()
+                    {
+                        self.calibration_client = Some(client.id);
+                    }
+                }
+            });
     }
 
     fn status_panel(&mut self, ui: &mut egui::Ui) {
@@ -861,6 +940,12 @@ impl App {
             status.session_format.sample_rate,
             status.session_format.channels
         ));
+        let clients = status
+            .network
+            .as_ref()
+            .map(|n| n.clients.clone())
+            .unwrap_or_default();
+        let edges = status.forwards.clone();
         ui.label(format!(
             "{}{}    {}{}",
             self.s("capture_state"),
@@ -891,7 +976,13 @@ impl App {
                 } else {
                     net.peer_addr.clone()
                 };
-                ui.label(format!("{}{}", self.s("peer_addr"), peer));
+                ui.label(format!(
+                    "{}{} · {} {}",
+                    self.s("peer_addr"),
+                    peer,
+                    self.s("clients"),
+                    net.clients.len()
+                ));
                 ui.label(format!(
                     "{}{}    {}{}    {}{}",
                     self.s("rx_frames"),
@@ -913,11 +1004,11 @@ impl App {
                         net.rx_kbps
                     ));
                     ui.add(
-                        egui::ProgressBar::new((net.tx_kbps / 128.0).clamp(0.0, 1.0) as f32)
+                        egui::ProgressBar::new((net.tx_kbps / 256.0).clamp(0.0, 1.0) as f32)
                             .desired_width(60.0),
                     );
                     ui.add(
-                        egui::ProgressBar::new((net.rx_kbps / 128.0).clamp(0.0, 1.0) as f32)
+                        egui::ProgressBar::new((net.rx_kbps / 256.0).clamp(0.0, 1.0) as f32)
                             .desired_width(60.0),
                     );
                 });
@@ -927,11 +1018,17 @@ impl App {
                     net.tx_bytes as f64 / 1024.0,
                     net.rx_bytes as f64 / 1024.0
                 ));
+                ui.add_space(8.0);
+                self.capture_destinations(ui, &edges, &clients);
+                ui.add_space(8.0);
+                self.clients_panel(ui, &clients, &edges);
             }
             None => {
                 ui.label(format!("{}{}", self.s("network"), self.s("never")));
             }
         }
+        ui.add_space(8.0);
+        ui.separator();
         ui.label(format!(
             "{}{} · {} {:.1} ms · {} {:.1} ms · ERLE {}",
             self.s("echo_cancellation"),
@@ -996,10 +1093,19 @@ impl App {
     }
 }
 
+/// 客户端行的显示名：`#1 phone (192.168.1.7:51234)`。
+fn client_label(client: &ClientStatus) -> String {
+    let name = client.name.clone().unwrap_or_default();
+    if name.is_empty() {
+        format!("#{} {}", client.id, client.addr)
+    } else {
+        format!("#{} {} ({})", client.id, name, client.addr)
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_calibration();
-        self.sync_capture();
         if self.is_running() || self.calibration.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
@@ -1032,14 +1138,16 @@ impl eframe::App for App {
         });
         egui::Panel::left("controls")
             .resizable(true)
-            .default_size(340.0)
+            .default_size(360.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.config_panel(ui);
                 });
             });
         egui::CentralPanel::default().show(ui, |ui| {
-            self.status_panel(ui);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.status_panel(ui);
+            });
         });
     }
 

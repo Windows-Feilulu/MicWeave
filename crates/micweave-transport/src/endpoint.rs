@@ -1,6 +1,6 @@
 //! Async UDP endpoint: bind, shared-key handshake, audio/keepalive send and receive.
 
-use crate::auth::{ack_payload, generate_nonce, hello_payload, verify_ack, verify_hello};
+use crate::auth::{ack_payload, generate_nonce, hello_payload_with_name, verify_ack, verify_hello};
 use crate::protocol::{FrameType, Packet};
 use micweave_core::{Error, Result};
 use std::net::SocketAddr;
@@ -127,14 +127,29 @@ impl UdpEndpoint {
 
     /// Client-side handshake. Sends `Hello` (retrying every 250 ms) until a valid `HelloAck`
     /// arrives or `auth_timeout` elapses.
+    ///
+    /// 返回服务端分配的客户端 id：服务端把 id 放在 `HelloAck` 报文头的 `stream_id` 里，
+    /// 这样 `HelloAck` 负载长度不变，旧客户端依旧能握手（它们只校验负载前缀）。
+    /// `0` 表示对端是旧实现、没有分配 id。
     pub async fn connect(
         &self,
         server: SocketAddr,
         key: Option<&[u8]>,
         auth_timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<u16> {
+        self.connect_as(server, key, auth_timeout, None).await
+    }
+
+    /// 同 [`Self::connect`]，但可以自报显示名（服务端用于「客户端列表」）。
+    pub async fn connect_as(
+        &self,
+        server: SocketAddr,
+        key: Option<&[u8]>,
+        auth_timeout: Duration,
+        name: Option<&str>,
+    ) -> Result<u16> {
         let nonce = generate_nonce();
-        let payload = hello_payload(key, &nonce);
+        let payload = hello_payload_with_name(key, &nonce, name);
         let deadline = tokio::time::Instant::now() + auth_timeout;
         let mut retry = tokio::time::interval(Duration::from_millis(250));
         let mut buf = vec![0u8; 2048];
@@ -157,7 +172,7 @@ impl UdpEndpoint {
                     match packet.header.frame_type {
                         FrameType::HelloAck => {
                             verify_ack(key, &packet.payload, &nonce)?;
-                            return Ok(());
+                            return Ok(packet.header.stream_id);
                         }
                         FrameType::Control => {
                             return Err(Error::AuthenticationFailed);
@@ -170,8 +185,17 @@ impl UdpEndpoint {
     }
 
     /// Server-side handshake: waits for a valid `Hello`, replies `HelloAck` and returns the
-    /// authenticated peer address. Invalid proofs are rejected (client receives Control/error).
-    pub async fn accept(&self, key: Option<&[u8]>) -> Result<SocketAddr> {
+    /// authenticated peer address together with its self-reported name.
+    pub async fn accept(&self, key: Option<&[u8]>) -> Result<(SocketAddr, Option<String>)> {
+        self.accept_as(key, 1).await
+    }
+
+    /// 同 [`Self::accept`]，但把 `client_id` 写进 `HelloAck` 的报文头下发给客户端。
+    pub async fn accept_as(
+        &self,
+        key: Option<&[u8]>,
+        client_id: u16,
+    ) -> Result<(SocketAddr, Option<String>)> {
         let mut buf = vec![0u8; 2048];
         loop {
             let (n, from) = self
@@ -185,30 +209,46 @@ impl UdpEndpoint {
             if packet.header.frame_type != FrameType::Hello {
                 continue;
             }
-            if self.handle_hello(from, &packet.payload, key).await {
-                return Ok(from);
+            if let Some(name) = self
+                .handle_hello(from, &packet.payload, key, client_id)
+                .await
+            {
+                return Ok((from, name));
             }
         }
     }
 
     /// Handle one `Hello` received from `from`; replies `HelloAck` when the proof is valid.
     ///
-    /// Returns `true` when the peer is authenticated. The listener calls this for *every*
-    /// hello, not just the first one: a peer that restarts (or reconnects from a new source
-    /// port) has to be able to pair again, otherwise the survivor side stays stuck on a dead
-    /// address and the other end just times out.
-    pub async fn handle_hello(&self, from: SocketAddr, payload: &[u8], key: Option<&[u8]>) -> bool {
+    /// Returns `Some(name)` when the peer is authenticated (`None` inside means "no name").
+    /// The listener calls this for *every* hello, not just the first one: a peer that restarts
+    /// (or reconnects from a new source port) has to be able to pair again, otherwise the
+    /// survivor side stays stuck on a dead address and the other end just times out.
+    pub async fn handle_hello(
+        &self,
+        from: SocketAddr,
+        payload: &[u8],
+        key: Option<&[u8]>,
+        client_id: u16,
+    ) -> Option<Option<String>> {
         match verify_hello(key, payload) {
-            Ok(nonce) => {
-                match Packet::new(0, 0, 0, FrameType::HelloAck, ack_payload(key, &nonce)) {
+            Ok((nonce, name)) => {
+                // 客户端 id 走报文头：负载仍是 nonce + mac，旧客户端不用改就能解析。
+                match Packet::new(
+                    client_id,
+                    0,
+                    0,
+                    FrameType::HelloAck,
+                    ack_payload(key, &nonce),
+                ) {
                     Ok(ack) => match self.send_packet(from, &ack).await {
-                        Ok(()) => true,
+                        Ok(()) => Some(name),
                         Err(e) => {
                             tracing::warn!(%from, error = %e, "failed to send hello ack");
-                            false
+                            None
                         }
                     },
-                    Err(_) => false,
+                    Err(_) => None,
                 }
             }
             Err(_) => {
@@ -217,7 +257,7 @@ impl UdpEndpoint {
                 {
                     let _ = self.send_packet(from, &ctrl).await;
                 }
-                false
+                None
             }
         }
     }
@@ -259,7 +299,7 @@ mod tests {
             .await
             .unwrap();
         let peer = acceptor.await.unwrap();
-        assert_eq!(peer, client.local_addr());
+        assert_eq!(peer.0, client.local_addr());
     }
 
     #[tokio::test]
@@ -292,7 +332,7 @@ mod tests {
             .await
             .unwrap();
         let peer = acceptor.await.unwrap();
-        assert_eq!(peer, client.local_addr());
+        assert_eq!(peer.0, client.local_addr());
 
         client
             .send_audio(addr, 1, 42, 9600, FrameType::Opus, &[1, 2, 3, 4])

@@ -2,7 +2,6 @@
 
 本文档对应开发排程 `2.1`，与 `micweave-transport::protocol` 的常量保持同步。
 协议头固定 19 字节，所有多字节字段为**大端序**。
-
 ## 1. 数据报布局
 
 ```text
@@ -56,12 +55,15 @@
 ## 4. 连接与鉴权（可选共享密钥）
 
 ```
-发起方                                    监听方
-  │ ── Hello(stream=0, nonce=N, proof=HMAC(K, "hello"||N)) ──▶ │
-  │ ◀── HelloAck(stream=0, nonce=N, proof=HMAC(K, "ack"||N)) ── │
-  │ ── Opus(stream=S, seq=0..) ──────────────────────────────▶ │
-  │ ◀──────────────────────────── Opus(stream=S, seq=0..) ──── │
-  │ ── Bye(stream=S) ────────────────────────────────────────▶ │
+客户端 A                                   监听方（服务端）
+  │ ── Hello(stream=0, nonce=N, proof, name?) ───────────────▶ │  分配 ClientId=1
+  │ ◀── HelloAck(stream=1, nonce=N, proof) ─────────────────── │
+  │ ── Opus(stream=1, seq=0..) ──────────────────────────────▶ │
+  │ ◀──────────── Opus(stream=<下行流编号>, seq=0..) ────────── │
+客户端 B（同时）
+  │ ── Hello(stream=0, nonce=M, proof, name?) ───────────────▶ │  分配 ClientId=2
+  │ ◀── HelloAck(stream=2, nonce=M, proof) ─────────────────── │
+  │ ── Bye(stream=2) ────────────────────────────────────────▶ │  只影响 B
 ```
 
 - `transport.shared_key` 为空时不做鉴权（仅建议在可信局域网使用）。
@@ -69,18 +71,30 @@
 - 证明使用 `HMAC-SHA256`；nonce 由发起方随机生成，防止重放。
 - 校验失败时监听端丢弃该报文并继续服务其他对端（不退出），
   由 `udp_integration::wrong_shared_key_is_rejected_and_server_survives` 覆盖。
+- **`ClientId` 走 `HelloAck` 报文头的 `stream_id`**（负载保持 `nonce | mac` 不变），
+  因此旧客户端只校验负载仍能握手，新客户端读报文头拿到自己的编号。
+- `Hello` 负载可追加可选的显示名：`nonce | mac | name_len(1) | name(≤31)`；
+  旧实现只比较固定长度的前缀，带名称的 `Hello` 对它依然合法。
 
-### 4.1 重新配对（re-pair）
+### 4.1 多客户端与重新配对（re-pair）
 
-监听端在**任何时刻**都接受新的 `Hello`：验证通过后回 `HelloAck` 并把对端地址切换为新地址，
-同时复位该接收路径的抖动缓冲（新流的 `seq` 从 0 开始，否则会被判成“过期帧”）。由此得到：
+监听端在**任何时刻**都接受新的 `Hello`：
 
-- 客户端按「断开 → 重新连接」后能立刻接上，监听端不必重启；
-- 客户端换了源端口（绑定 `0.0.0.0:0` 时每次连接都不同）也能重新配对；
-- 客户端 `Bye` 或 keepalive 超时（`3 × keepalive_ms`，最少 3 s）后，监听端回到等待状态
-  （状态里 `network.peer_addr = "waiting"`、`connected = false`），但不结束会话。
+- 从未见过的地址：分配新的 `ClientId`（1..=65535，从小到大复用空闲编号）并回 `HelloAck`；
+- 已在列表里的地址：复用原编号（客户端重发握手不会把自己变成新客户端），
+  只有真正换了地址才复位该接收路径的抖动缓冲（新流 `seq` 从 0 开始）；
+- 客户端 `Bye` 或 keepalive 超时（`3 × keepalive_ms`，最少 3 s）后，**只移除该客户端**，
+  其余客户端与会话继续运行；没有客户端时 `network.peer_addr = "waiting"`、`connected = false`。
 
-发起方（客户端）收到 `Bye` 时结束自己的会话。
+`stream_id` 的两套含义：
+
+| 方向 | `stream_id` 含义 |
+|---|---|
+| 客户端 → 服务端 | 该客户端的 `ClientId`（服务端据此区分来源） |
+| 服务端 → 客户端 | 下行流编号：本机采集路由 `1 + 源索引`，转发的客户端流 `0x1000 + ClientId` |
+
+客户端按 `(对端, stream_id)` 各建一套抖动缓冲与 Opus 解码器，因此同一客户端可以同时
+收到多条独立的转发流（不做混音广播，混音只发生在本机的播放侧）。
 
 ## 5. 抖动缓冲与丢包恢复
 

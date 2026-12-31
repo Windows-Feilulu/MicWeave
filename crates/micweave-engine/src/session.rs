@@ -1,9 +1,23 @@
-﻿//! Session orchestrator: builds routes (source → processing chain → sink), drives the
+//! Session orchestrator: builds a multi-source × multi-destination audio graph, drives the
 //! realtime pipeline, manages the network bridge and writes status/latency reports.
+//!
+//! 会话不再是「两条固定路由」，而是一张图：
+//!
+//! ```text
+//! 本机采集（麦克风 / 系统回放） ─┐
+//! 客户端 1 的上行音频 ───────────┼─▶ 目的地：本机扬声器 / 虚拟麦克风 / 指定客户端
+//! 客户端 2 的上行音频 ───────────┘
+//! ```
+//!
+//! 每条「源 → 目的地」边都可以在运行时开关（[`SessionControl::set_forward`]），因此服务端
+//! 可以决定「自己采到的声音推给哪几个客户端」「每个客户端的声音播到哪个设备或转发给谁」，
+//! 客户端则决定自己的播放设备与是否播放。转发按独立流编码（每个源一个 Opus 编码器），
+//! 不做混音广播。
 
 use crate::io_adapter::{ResamplingSink, ResamplingSource};
 use crate::network::{
-    spawn_network_bridge, InboundPacket, NetworkBridge, OutboundAudio, OutboundSender,
+    spawn_network_bridge, ClientId, ClientSnapshot, InboundPacket, NetworkBridge, OutboundAudio,
+    OutboundSender,
 };
 use micweave_aec::{create_engine, validate_aec_format, AecStage, AecTelemetry};
 #[cfg(target_os = "windows")]
@@ -16,10 +30,11 @@ use micweave_core::{
     AudioFormat, AudioSink, AudioSource, Config, EndpointConfig, Error, LatencyStats,
     LatencyTracker, ProcessingConfig, ProcessingStage, Result,
 };
-use micweave_transport::{FrameType, OpusEncoder, ReceiverPipeline};
+use micweave_transport::{DecodeKind, FrameType, OpusEncoder, ReceiverPipeline};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,13 +57,31 @@ pub struct RouteReport {
     pub level_db: f32,
 }
 
+/// 一个已配对客户端的实时状态（服务端视角；客户端视角只有一条「服务端」记录）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientStatus {
+    pub id: ClientId,
+    pub addr: String,
+    pub name: Option<String>,
+    /// True while audio from this client arrived within the last second.
+    pub capturing: bool,
+    /// Smoothed level of the audio decoded from this client, dBFS.
+    pub level_db: f32,
+    pub rx_frames: u64,
+    /// Instantaneous inbound / outbound throughput attributed to this client.
+    pub rx_kbps: f64,
+    pub tx_kbps: f64,
+    /// 这路音频的去向（本机目的地名和/或 `remote:N`，逗号分隔）。
+    pub destination: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkStatus {
     pub local_addr: String,
     pub peer_addr: String,
     /// Role this endpoint played: listen (server) or connect (client).
     pub role: String,
-    /// True while a peer is paired, i.e. calibration may be triggered manually.
+    /// True while at least one client is paired.
     pub connected: bool,
     pub dropped_outbound: u64,
     /// Audio frames received from the peer since the session started.
@@ -63,6 +96,8 @@ pub struct NetworkStatus {
     /// Instantaneous throughput in kbit/s, resampled every status write.
     pub tx_kbps: f64,
     pub rx_kbps: f64,
+    /// 每个已配对客户端的独立状态（服务端会有多条）。
+    pub clients: Vec<ClientStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +112,17 @@ pub struct AecStatus {
     pub delay_ms: f64,
     /// Live ERLE estimate in dB once the canceller has processed frames.
     pub erle_db: Option<f32>,
+}
+
+/// 一条「源 → 目的地」转发边。
+///
+/// 源的名字：本机采集路由的路由名，或 `remote:<ClientId>`（客户端声音）。
+/// 目的地的名字：本机播放路由的路由名，或 `remote:<ClientId>`（转发给该客户端）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardEdge {
+    pub from: String,
+    pub to: String,
+    pub enabled: bool,
 }
 
 /// Live view of the AEC stage created for a route, shared with the status writer.
@@ -100,6 +146,9 @@ pub struct StatusFile {
     pub tick_latency: LatencyStats,
     pub network: Option<NetworkStatus>,
     pub aec: AecStatus,
+    /// 当前所有可用的转发边（含被关闭的），界面据此渲染「去向」多选。
+    #[serde(default)]
+    pub forwards: Vec<ForwardEdge>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +159,76 @@ pub struct SessionReport {
     pub tick_latency: LatencyStats,
     pub network: Option<NetworkStatus>,
     pub aec: AecStatus,
+}
+
+/// 会话运行时控制：采集开关 + 转发边开关 + 校准目标客户端。
+///
+/// 会话线程每个 tick 检查 [`SessionControl::version`]，只有变化时才重建路由表，
+/// 因此界面上的开关是即时的，又不会在音频路径上每帧加锁。
+pub struct SessionControl {
+    capture: Arc<AtomicBool>,
+    version: AtomicU64,
+    edges: Mutex<BTreeMap<(String, String), bool>>,
+    tap_client: Mutex<Option<ClientId>>,
+}
+
+impl SessionControl {
+    pub fn new(capture: Arc<AtomicBool>) -> Self {
+        Self {
+            capture,
+            version: AtomicU64::new(1),
+            edges: Mutex::new(BTreeMap::new()),
+            tap_client: Mutex::new(None),
+        }
+    }
+
+    pub fn capture(&self) -> &Arc<AtomicBool> {
+        &self.capture
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+
+    fn bump(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 开/关一条转发边。`to`/`from` 用 [`ForwardEdge`] 里说明的名字。
+    pub fn set_forward(&self, from: &str, to: &str, enabled: bool) {
+        if let Ok(mut guard) = self.edges.lock() {
+            guard.insert((from.to_string(), to.to_string()), enabled);
+        }
+        self.bump();
+    }
+
+    /// 当前所有转发边（默认边由会话线程计算，这里只有用户显式改过的）。
+    pub fn forwards(&self) -> Vec<ForwardEdge> {
+        self.edges
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .map(|((from, to), enabled)| ForwardEdge {
+                        from: from.clone(),
+                        to: to.clone(),
+                        enabled: *enabled,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 回声延迟校准只记录这个客户端回传的音频（`None` = 所有对端）。
+    pub fn set_tap_client(&self, client: Option<ClientId>) {
+        if let Ok(mut guard) = self.tap_client.lock() {
+            *guard = client;
+        }
+    }
+
+    fn tap_client(&self) -> Option<ClientId> {
+        self.tap_client.lock().ok().and_then(|guard| *guard)
+    }
 }
 
 pub struct SessionOptions {
@@ -124,8 +243,10 @@ pub struct SessionOptions {
     pub inbound_tap: Option<Arc<Mutex<crate::calibrate::InboundTap>>>,
     /// Gate for outbound audio: while false the microphone is still drained (so the device keeps
     /// its timing) but nothing is sent. This is the "开始采集" toggle and does not restart the
-    /// session, hence the peer handshake survives.
+    /// session, hence the client handshakes survive.
     pub capture: Arc<AtomicBool>,
+    /// 运行时转发控制（由 [`SessionHandle`] 共享；直接调用 `run_session` 时可为空）。
+    pub control: Option<Arc<SessionControl>>,
 }
 
 impl SessionOptions {
@@ -139,6 +260,7 @@ impl SessionOptions {
             status_sink: None,
             inbound_tap: None,
             capture: Arc::new(AtomicBool::new(true)),
+            control: None,
         }
     }
 }
@@ -149,10 +271,6 @@ enum RouteMode {
     NetworkOut,
     NetworkIn,
 }
-
-/// Upper bound of source reads per session tick. Audio sources are drained incrementally;
-/// this keeps a single tick bounded in memory and CPU time.
-const MAX_PULLS_PER_TICK: usize = 4;
 
 impl RouteMode {
     fn as_str(&self) -> &'static str {
@@ -195,121 +313,9 @@ impl ProcessingStage for GainStage {
     }
 }
 
-struct NetSender {
-    tx: OutboundSender,
-    encoder: OpusEncoder,
-    seq: u32,
-    timestamp: u64,
-    payload: Vec<u8>,
-    frame_samples: usize,
-    channels: u16,
-    byte_counter: u64,
-}
-
-impl NetSender {
-    fn new(
-        tx: OutboundSender,
-        format: AudioFormat,
-        frame_ms: usize,
-        bitrate: u32,
-        fec: bool,
-    ) -> Result<Self> {
-        let mut encoder = OpusEncoder::new(format, frame_ms, bitrate, fec)?;
-        if fec {
-            // Opus 只有在知道预期丢包率时才会真正分配 in-band FEC 的冗余比特；
-            // 不设置的话 `fec = true` 只是白打开一个不生效的开关。
-            encoder.set_packet_loss_percent(10)?;
-        }
-        Ok(Self {
-            tx,
-            encoder,
-            seq: 0,
-            timestamp: 0,
-            payload: vec![0u8; 1500],
-            frame_samples: format.frame_samples(),
-            channels: format.channels,
-            byte_counter: 0,
-        })
-    }
-
-    fn send(&mut self, frame: &[f32]) -> Result<()> {
-        let n = self.encoder.encode(frame, &mut self.payload)?;
-        let ok = self.tx.send(OutboundAudio {
-            seq: self.seq,
-            timestamp: self.timestamp,
-            frame_type: FrameType::Opus,
-            payload: self.payload[..n].to_vec(),
-        });
-        if ok {
-            self.byte_counter += n as u64;
-        }
-        self.seq = self.seq.wrapping_add(1);
-        self.timestamp += (self.frame_samples / self.channels as usize) as u64;
-        Ok(())
-    }
-}
-
-struct NetReceiver {
-    inbound: Receiver<InboundPacket>,
-    pipeline: ReceiverPipeline,
-    clock_start: Instant,
-    frame_buf: Vec<f32>,
-    pub last_packet_ms: f64,
-    /// Audio packets received from the peer (used for the `peer_active` status flag).
-    pub rx_frames: u64,
-}
-
-impl NetReceiver {
-    fn new(
-        inbound: Receiver<InboundPacket>,
-        format: AudioFormat,
-        frame_ms: usize,
-        target_ms: u32,
-        fec: bool,
-    ) -> Result<Self> {
-        let min_ms = target_ms.saturating_sub(20).max(frame_ms as u32);
-        let max_ms = (target_ms + 20).max(80);
-        let pipeline =
-            ReceiverPipeline::new(format, frame_ms as u32, target_ms, min_ms, max_ms, fec)?;
-        let frame_samples = pipeline.frame_samples();
-        Ok(Self {
-            inbound,
-            pipeline,
-            clock_start: Instant::now(),
-            frame_buf: vec![0.0; frame_samples],
-            last_packet_ms: 0.0,
-            rx_frames: 0,
-        })
-    }
-
-    fn drain(&mut self, out: &mut Vec<f32>) {
-        let now_ms = self.clock_start.elapsed().as_secs_f64() * 1000.0;
-        while let Ok(pkt) = self.inbound.try_recv() {
-            // 网桥在对端重新握手或离开时推一个 Hello 标记：新流的序号从头开始，
-            // 必须复位抖动缓冲，否则新报文都会被判成“过期”而永远放不出来。
-            if pkt.frame_type == FrameType::Hello {
-                self.pipeline.reset();
-                self.last_packet_ms = 0.0;
-                self.rx_frames = 0;
-                continue;
-            }
-            if pkt.frame_type == FrameType::Opus {
-                self.pipeline
-                    .push(pkt.seq, pkt.timestamp, pkt.frame_type, pkt.payload, now_ms);
-                self.last_packet_ms = now_ms;
-                self.rx_frames += 1;
-            }
-        }
-        while let Some(res) = self.pipeline.pull(now_ms, &mut self.frame_buf) {
-            out.extend_from_slice(&self.frame_buf[..res.samples]);
-        }
-    }
-
-    fn concealed(&self) -> u64 {
-        let s = self.pipeline.stats();
-        s.plc + s.fec
-    }
-}
+/// Upper bound of source reads per session tick. Audio sources are drained incrementally;
+/// this keeps a single tick bounded in memory and CPU time.
+const MAX_PULLS_PER_TICK: usize = 4;
 
 /// How often the session compares the bound devices with the live device list.
 const DEVICE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
@@ -329,59 +335,251 @@ impl DeviceState {
     }
 }
 
-/// An opened endpoint together with the hardware device it resolved to.
-struct OpenedSource {
-    source: Box<dyn AudioSource>,
-    device: Option<String>,
-    is_default: bool,
-}
-
-struct OpenedSink {
-    sink: Box<dyn AudioSink>,
-    device: Option<String>,
-    is_default: bool,
-}
-
-struct RouteRunner {
-    name: String,
-    mode: RouteMode,
-    format: AudioFormat,
+/// 一个本机上行源 → 某个客户端的 Opus 编码流。
+///
+/// 每个源只有一个编码器：同一帧编码一次后发给所有目标客户端（每路独立单播，不混音）。
+struct RemoteOut {
+    stream_id: u16,
+    encoder: OpusEncoder,
+    seq: u32,
+    timestamp: u64,
     frame_samples: usize,
-    source: Option<Box<dyn AudioSource>>,
-    stages: Vec<Box<dyn ProcessingStage>>,
-    sink: Option<Box<dyn AudioSink>>,
+    channels: u16,
+    payload: Vec<u8>,
+    frames: u64,
+}
+
+impl RemoteOut {
+    fn new(
+        stream_id: u16,
+        format: AudioFormat,
+        frame_ms: usize,
+        bitrate: u32,
+        fec: bool,
+    ) -> Result<Self> {
+        let mut encoder = OpusEncoder::new(format, frame_ms, bitrate, fec)?;
+        if fec {
+            // Opus 只有在知道预期丢包率时才会真正分配 in-band FEC 的冗余比特；
+            // 不设置的话 `fec = true` 只是白打开一个不生效的开关。
+            encoder.set_packet_loss_percent(10)?;
+        }
+        Ok(Self {
+            stream_id,
+            encoder,
+            seq: 0,
+            timestamp: 0,
+            frame_samples: format.frame_samples(),
+            channels: format.channels,
+            payload: vec![0u8; 1500],
+            frames: 0,
+        })
+    }
+
+    fn send(
+        &mut self,
+        frame: &[f32],
+        targets: &BTreeSet<ClientId>,
+        tx: Option<&OutboundSender>,
+    ) -> Result<()> {
+        let n = self.encoder.encode(frame, &mut self.payload)?;
+        if let Some(tx) = tx {
+            for id in targets {
+                let _ = tx.send(OutboundAudio {
+                    target: Some(*id),
+                    stream_id: self.stream_id,
+                    seq: self.seq,
+                    timestamp: self.timestamp,
+                    frame_type: FrameType::Opus,
+                    payload: self.payload[..n].to_vec(),
+                });
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.timestamp += (self.frame_samples / self.channels as usize) as u64;
+        self.frames += 1;
+        Ok(())
+    }
+}
+
+/// 一个客户端的上行音频解码流（每个 `(客户端, 流)` 一套抖动缓冲与解码器）。
+struct RemoteIn {
+    pipeline: ReceiverPipeline,
+    clock_start: Instant,
+    frame_buf: Vec<f32>,
+    pending: Vec<f32>,
+    /// Wall-clock instant of the last audio packet from this client.
+    last_rx: Option<Instant>,
+    rx_frames: u64,
+    frames: u64,
+    samples: u64,
+    level_db: f32,
+}
+
+impl RemoteIn {
+    fn new(
+        _peer: ClientId,
+        _stream: u16,
+        format: AudioFormat,
+        frame_ms: usize,
+        target_ms: u32,
+        fec: bool,
+    ) -> Result<Self> {
+        let min_ms = target_ms.saturating_sub(20).max(frame_ms as u32);
+        let max_ms = (target_ms + 20).max(80);
+        let pipeline =
+            ReceiverPipeline::new(format, frame_ms as u32, target_ms, min_ms, max_ms, fec)?;
+        let frame_samples = pipeline.frame_samples();
+        Ok(Self {
+            pipeline,
+            clock_start: Instant::now(),
+            frame_buf: vec![0.0; frame_samples],
+            pending: Vec::with_capacity(frame_samples * 4),
+            last_rx: None,
+            rx_frames: 0,
+            frames: 0,
+            samples: 0,
+            level_db: -100.0,
+        })
+    }
+
+    fn now_ms(&self) -> f64 {
+        self.clock_start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn push(&mut self, pkt: &InboundPacket) {
+        let now_ms = self.now_ms();
+        self.pipeline.push(
+            pkt.seq,
+            pkt.timestamp,
+            pkt.frame_type,
+            pkt.payload.clone(),
+            now_ms,
+        );
+        self.last_rx = Some(Instant::now());
+        self.rx_frames += 1;
+    }
+
+    /// 距最后一包音频过去的毫秒数（`None` = 从未收到）。
+    fn since_last_packet_ms(&self) -> Option<f64> {
+        self.last_rx.map(|at| at.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn pump(&mut self) {
+        let now_ms = self.now_ms();
+        while let Some(res) = self.pipeline.pull(now_ms, &mut self.frame_buf) {
+            self.pending
+                .extend_from_slice(&self.frame_buf[..res.samples]);
+            self.frames += 1;
+            self.samples += res.samples as u64;
+            if matches!(res.kind, DecodeKind::Plc | DecodeKind::Fec) {
+                // 统计口径与旧实现一致：concealed_frames 来自 pipeline 统计。
+            }
+        }
+    }
+
+    fn concealed(&self) -> u64 {
+        let s = self.pipeline.stats();
+        s.plc + s.fec
+    }
+}
+
+/// 一个本机采集源（麦克风 / 系统回放 / 测试音）。
+struct SourceNode {
+    /// 路由名，同时是转发边里的源名字。
+    name: String,
+    ep: EndpointConfig,
+    source: Box<dyn AudioSource>,
     reference: Option<Box<dyn AudioSource>>,
+    stages: Vec<Box<dyn ProcessingStage>>,
     pending: Vec<f32>,
     read_buf: Vec<f32>,
     ref_buf: Vec<f32>,
     frame_buf: Vec<f32>,
-    net_tx: Option<NetSender>,
-    net_rx: Option<NetReceiver>,
     frames: u64,
     samples: u64,
     underruns: u64,
-    /// Endpoint definitions kept for hot-plug reattachment.
-    source_ep: Option<EndpointConfig>,
-    sink_ep: Option<EndpointConfig>,
-    synthetic: bool,
-    source_device: Option<String>,
-    source_is_default: bool,
-    source_state: DeviceState,
-    sink_device: Option<String>,
-    sink_is_default: bool,
-    sink_state: DeviceState,
+    device: Option<String>,
+    is_default: bool,
+    state: DeviceState,
     hotplug_events: u64,
     last_device_probe: Instant,
-    /// Records peer audio while a calibration measurement is armed.
-    tap: Option<Arc<Mutex<crate::calibrate::InboundTap>>>,
-    /// Outbound gate: false = drain the microphone but do not transmit.
-    capture: Arc<AtomicBool>,
-    /// Smoothed level of the last processed frame, dBFS (floor `-100.0`, i.e. digital silence).
     level_db: f32,
 }
 
-/// RMS level of one frame in dBFS. `-100.0` is the floor used for digital silence so the UI can
-/// draw a bar without special-casing zeros.
+/// 一个本机目的地（扬声器 / 虚拟麦克风）。多个源的音频在这里按帧求和后写入设备。
+struct SinkNode {
+    /// 播放路由名，同时是转发边里的目的地名字。
+    name: String,
+    ep: EndpointConfig,
+    sink: Box<dyn AudioSink>,
+    stages: Vec<Box<dyn ProcessingStage>>,
+    /// 混音累加器：所有源写入的样本按时间对齐后求和。
+    mix: Vec<f32>,
+    frame_buf: Vec<f32>,
+    frames: u64,
+    samples: u64,
+    device: Option<String>,
+    is_default: bool,
+    state: DeviceState,
+    hotplug_events: u64,
+    last_device_probe: Instant,
+    level_db: f32,
+}
+
+/// 源 → 目的地的解析结果（每 tick 复用，不在音频路径上分配）。
+#[derive(Default, Clone)]
+struct Dests {
+    sinks: Vec<usize>,
+    clients: BTreeSet<ClientId>,
+}
+
+#[derive(Default)]
+struct Routing {
+    /// 本机采集路由名 → 目的地。
+    local: HashMap<String, Dests>,
+    /// 客户端 id → 目的地。
+    remote: HashMap<ClientId, Dests>,
+    /// 客户端 id → 目的地描述（状态里给界面看）。
+    labels: HashMap<ClientId, String>,
+    /// 当前全部转发边（含被关闭的），界面据此渲染多选。
+    edges: Vec<ForwardEdge>,
+}
+
+/// 一条路由在报告里的视角。
+struct RouteView {
+    name: String,
+    mode: RouteMode,
+    /// 采集源节点索引（本机采集路由）。
+    source: Option<usize>,
+    /// 目的地节点索引（本机播放路由）。
+    sink: Option<usize>,
+    /// 网络源路由：报告汇总所有客户端解码流。
+    aggregates_remotes: bool,
+}
+
+/// 一帧的上下文：格式、网络桥与路由表。
+struct TickEnv<'a> {
+    format: AudioFormat,
+    frame_samples: usize,
+    frame_ms: usize,
+    jitter_target_ms: u32,
+    fec: bool,
+    capture: bool,
+    inbound: Option<&'a Receiver<InboundPacket>>,
+    outbound: Option<&'a OutboundSender>,
+    routing: &'a Routing,
+    tap: Option<&'a Arc<Mutex<crate::calibrate::InboundTap>>>,
+    tap_client: Option<ClientId>,
+}
+
+struct Graph {
+    sources: Vec<SourceNode>,
+    sinks: Vec<SinkNode>,
+    remotes: BTreeMap<(ClientId, u16), RemoteIn>,
+    outs: BTreeMap<String, RemoteOut>,
+    routes: Vec<RouteView>,
+}
+
 fn rms_dbfs(buf: &[f32]) -> f32 {
     if buf.is_empty() {
         return -100.0;
@@ -395,216 +593,192 @@ fn rms_dbfs(buf: &[f32]) -> f32 {
     }
 }
 
-impl RouteRunner {
-    fn tick(&mut self) -> Result<()> {
-        self.probe_devices();
-        match self.mode {
-            RouteMode::Local | RouteMode::NetworkOut => {
-                // Pull what the source can supply. The pull count is bounded per tick: a
-                // source that is never drained (synthetic tone) would otherwise loop here
-                // forever and grow `pending` until the process runs out of memory.
-                let fs = self.frame_samples;
-                {
-                    let Self {
-                        source,
-                        pending,
-                        read_buf,
-                        underruns,
-                        frames,
-                        ..
-                    } = self;
-                    let source = source.as_mut().expect("local route has a source");
-                    let mut pulls = 0usize;
-                    loop {
-                        if pulls == MAX_PULLS_PER_TICK {
-                            break;
+impl Graph {
+    fn tick(&mut self, env: &TickEnv) -> Result<()> {
+        let fs = env.frame_samples;
+        // ---- 1. 入站包：按 (客户端, 流) 分发到各自的抖动缓冲 ----
+        if let Some(inbound) = env.inbound {
+            while let Ok(pkt) = inbound.try_recv() {
+                match pkt.frame_type {
+                    FrameType::Hello => {
+                        // 复位标记：该客户端重新握手或离开，丢弃旧的解码状态。
+                        if pkt.stream == 0 {
+                            self.remotes.retain(|(peer, _), _| *peer != pkt.peer);
+                        } else {
+                            self.remotes.remove(&(pkt.peer, pkt.stream));
                         }
-                        let n = source.read(read_buf)?;
-                        if n == 0 {
-                            // Before the first frame the source simply has not filled its
-                            // first buffer yet; that is start-up latency, not an underrun.
-                            if *frames > 0 && pending.len() < fs {
-                                *underruns += 1;
-                            }
-                            break;
-                        }
-                        pulls += 1;
-                        pending.extend_from_slice(&read_buf[..n]);
-                        if n < read_buf.len() {
-                            break;
-                        }
+                        continue;
                     }
+                    FrameType::Opus => {}
+                    _ => continue,
                 }
-                // Feed far-end reference to stages that need it (AEC).
-                {
-                    let Self {
-                        reference,
-                        ref_buf,
-                        stages,
-                        ..
-                    } = self;
-                    if let Some(reference) = reference.as_mut() {
-                        let mut ref_pulls = 0usize;
-                        loop {
-                            if ref_pulls == MAX_PULLS_PER_TICK {
-                                break;
-                            }
-                            let n = reference.read(ref_buf)?;
-                            if n == 0 {
-                                break;
-                            }
-                            ref_pulls += 1;
-                            for stage in stages.iter_mut() {
-                                stage.feed_reference(&ref_buf[..n])?;
-                            }
-                            if n < ref_buf.len() {
-                                break;
-                            }
-                        }
-                    }
+                let key = (pkt.peer, pkt.stream);
+                if let std::collections::btree_map::Entry::Vacant(slot) = self.remotes.entry(key) {
+                    slot.insert(RemoteIn::new(
+                        pkt.peer,
+                        pkt.stream,
+                        env.format,
+                        env.frame_ms,
+                        env.jitter_target_ms,
+                        env.fec,
+                    )?);
                 }
-                let fs = self.frame_samples;
-                while self.pending.len() >= fs {
-                    self.frame_buf.copy_from_slice(&self.pending[..fs]);
-                    self.pending.drain(..fs);
-                    // 录音端显示的是「进 AEC 之前」的原始输入电平。
-                    let level = rms_dbfs(&self.frame_buf);
-                    self.level_db = 0.6 * self.level_db + 0.4 * level;
-                    for stage in &mut self.stages {
-                        stage.process(&mut self.frame_buf, &self.format)?;
-                    }
-                    match self.mode {
-                        RouteMode::Local => {
-                            if let Some(sink) = &mut self.sink {
-                                sink.write(&self.frame_buf)?;
-                            }
-                        }
-                        RouteMode::NetworkOut => {
-                            if self.capture.load(Ordering::Relaxed) {
-                                if let Some(tx) = &mut self.net_tx {
-                                    tx.send(&self.frame_buf)?;
-                                }
-                            }
-                        }
-                        RouteMode::NetworkIn => {}
-                    }
-                    self.frames += 1;
-                    self.samples += fs as u64;
+                if let Some(rx) = self.remotes.get_mut(&key) {
+                    rx.push(&pkt);
                 }
             }
-            RouteMode::NetworkIn => {
-                if let Some(rx) = &mut self.net_rx {
-                    rx.drain(&mut self.pending);
-                }
-                let fs = self.frame_samples;
-                while self.pending.len() >= fs {
-                    self.frame_buf.copy_from_slice(&self.pending[..fs]);
-                    self.pending.drain(..fs);
-                    for stage in &mut self.stages {
-                        stage.process(&mut self.frame_buf, &self.format)?;
-                    }
-                    // 接收端显示的是「AEC 之后」的回放电平。
-                    let level = rms_dbfs(&self.frame_buf);
-                    self.level_db = 0.6 * self.level_db + 0.4 * level;
-                    if let Some(tap) = &self.tap {
+        }
+
+        // ---- 2. 客户端音频：解码 → 转发 ----
+        for ((peer, _), rx) in self.remotes.iter_mut() {
+            rx.pump();
+            let dests = env.routing.remote.get(peer);
+            while rx.pending.len() >= fs {
+                rx.frame_buf.copy_from_slice(&rx.pending[..fs]);
+                rx.pending.drain(..fs);
+                let level = rms_dbfs(&rx.frame_buf);
+                rx.level_db = 0.6 * rx.level_db + 0.4 * level;
+                if let Some(tap) = env.tap {
+                    if env.tap_client.is_none() || env.tap_client == Some(*peer) {
                         if let Ok(mut tap) = tap.lock() {
-                            tap.push(&self.frame_buf);
+                            tap.push(&rx.frame_buf);
                         }
                     }
-                    if let Some(sink) = &mut self.sink {
-                        sink.write(&self.frame_buf)?;
+                }
+                if let Some(dests) = dests {
+                    for idx in &dests.sinks {
+                        if let Some(sink) = self.sinks.get_mut(*idx) {
+                            sink.mix.extend_from_slice(&rx.frame_buf);
+                        }
                     }
-                    self.frames += 1;
-                    self.samples += fs as u64;
+                    if !dests.clients.is_empty() {
+                        let key = remote_key(*peer);
+                        if let Some(out) = self.outs.get_mut(&key) {
+                            out.send(&rx.frame_buf, &dests.clients, env.outbound)?;
+                        }
+                    }
                 }
             }
+        }
+
+        // ---- 3. 本机采集：读取 → 处理 → 转发 ----
+        for src in self.sources.iter_mut() {
+            src.read_available();
+            let dests = env.routing.local.get(&src.name);
+            while src.pending.len() >= fs {
+                src.frame_buf.copy_from_slice(&src.pending[..fs]);
+                src.pending.drain(..fs);
+                // 录音端显示的是「进 AEC 之前」的原始输入电平。
+                let level = rms_dbfs(&src.frame_buf);
+                src.level_db = 0.6 * src.level_db + 0.4 * level;
+                for stage in &mut src.stages {
+                    stage.process(&mut src.frame_buf, &env.format)?;
+                }
+                src.frames += 1;
+                src.samples += fs as u64;
+                if let Some(dests) = dests {
+                    for idx in &dests.sinks {
+                        if let Some(sink) = self.sinks.get_mut(*idx) {
+                            sink.mix.extend_from_slice(&src.frame_buf);
+                        }
+                    }
+                    if env.capture && !dests.clients.is_empty() {
+                        if let Some(out) = self.outs.get_mut(&src.name) {
+                            out.send(&src.frame_buf, &dests.clients, env.outbound)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- 4. 目的地混音：按帧写入设备 ----
+        for sink in self.sinks.iter_mut() {
+            sink.flush(&env.format)?;
         }
         Ok(())
     }
+}
 
-    /// Detect device loss / default-device changes and rebuild or degrade the affected leg.
-    ///
-    /// Synthetic sessions (tests, CI) have no hardware binding and skip the probe entirely.
-    fn probe_devices(&mut self) {
-        if self.synthetic || self.last_device_probe.elapsed() < DEVICE_PROBE_INTERVAL {
-            return;
-        }
-        self.last_device_probe = Instant::now();
+fn remote_key(peer: ClientId) -> String {
+    format!("remote:{peer}")
+}
 
-        if let (Some(ep), Some(recorded)) = (self.source_ep.clone(), self.source_device.clone()) {
-            if device_binding_changed(&recorded, self.source_is_default, true) {
-                match build_source(&ep, self.format, false, &self.name) {
-                    Ok(opened) => {
-                        if self.source_state == DeviceState::Degraded {
-                            tracing::info!(route = %self.name, device = ?opened.device, "capture device reattached");
-                        }
-                        self.source = Some(opened.source);
-                        self.source_device = opened.device;
-                        self.source_is_default = opened.is_default;
-                        self.source_state = DeviceState::Ok;
-                        self.hotplug_events += 1;
-                    }
-                    Err(e) => {
-                        if self.source_state == DeviceState::Ok {
-                            self.source_state = DeviceState::Degraded;
-                            self.hotplug_events += 1;
-                            self.source = Some(paced(Box::new(SilenceSource::new(self.format))));
-                            tracing::warn!(route = %self.name, device = %recorded, error = %e, "capture device lost; route degraded to silence");
-                        }
-                    }
+impl SourceNode {
+    fn read_available(&mut self) {
+        let mut pulls = 0usize;
+        let frame_samples = self.frame_buf.len();
+        loop {
+            if pulls == MAX_PULLS_PER_TICK {
+                break;
+            }
+            let n = match self.source.read(&mut self.read_buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(source = %self.name, error = %e, "capture read failed");
+                    break;
                 }
+            };
+            if n == 0 {
+                // Before the first frame the source simply has not filled its first buffer
+                // yet; that is start-up latency, not an underrun.
+                if self.frames > 0 && self.pending.len() < frame_samples {
+                    self.underruns += 1;
+                }
+                break;
+            }
+            pulls += 1;
+            self.pending.extend_from_slice(&self.read_buf[..n]);
+            if n < self.read_buf.len() {
+                break;
             }
         }
-
-        if let (Some(ep), Some(recorded)) = (self.sink_ep.clone(), self.sink_device.clone()) {
-            if device_binding_changed(&recorded, self.sink_is_default, false) {
-                match build_sink(&ep, self.format, false, &self.name) {
-                    Ok(opened) => {
-                        if self.sink_state == DeviceState::Degraded {
-                            tracing::info!(route = %self.name, device = ?opened.device, "playback device reattached");
-                        }
-                        self.sink = Some(opened.sink);
-                        self.sink_device = opened.device;
-                        self.sink_is_default = opened.is_default;
-                        self.sink_state = DeviceState::Ok;
-                        self.hotplug_events += 1;
-                    }
-                    Err(e) => {
-                        if self.sink_state == DeviceState::Ok {
-                            self.sink_state = DeviceState::Degraded;
-                            self.hotplug_events += 1;
-                            self.sink = Some(Box::new(NullSink::new(self.format)));
-                            tracing::warn!(route = %self.name, device = %recorded, error = %e, "playback device lost; route degraded to null sink");
-                        }
-                    }
+        // Feed far-end reference to stages that need it (AEC).
+        if let Some(reference) = self.reference.as_mut() {
+            let mut ref_pulls = 0usize;
+            loop {
+                if ref_pulls == MAX_PULLS_PER_TICK {
+                    break;
+                }
+                let n = reference.read(&mut self.ref_buf).unwrap_or_default();
+                if n == 0 {
+                    break;
+                }
+                ref_pulls += 1;
+                for stage in self.stages.iter_mut() {
+                    let _ = stage.feed_reference(&self.ref_buf[..n]);
+                }
+                if n < self.ref_buf.len() {
+                    break;
                 }
             }
         }
     }
+}
 
-    fn report(&self) -> RouteReport {
-        let state = if self.source_state == DeviceState::Degraded
-            || self.sink_state == DeviceState::Degraded
-        {
-            DeviceState::Degraded
-        } else {
-            DeviceState::Ok
-        };
-        RouteReport {
-            name: self.name.clone(),
-            mode: self.mode.as_str().to_string(),
-            frames: self.frames,
-            samples: self.samples,
-            underruns: self.underruns,
-            concealed_frames: self.net_rx.as_ref().map(|r| r.concealed()).unwrap_or(0),
-            device: self
-                .source_device
-                .clone()
-                .or_else(|| self.sink_device.clone()),
-            device_state: state.as_str().to_string(),
-            hotplug_events: self.hotplug_events,
-            level_db: self.level_db,
+impl SinkNode {
+    fn flush(&mut self, format: &AudioFormat) -> Result<()> {
+        let fs = self.frame_buf.len();
+        while self.mix.len() >= fs {
+            self.frame_buf.copy_from_slice(&self.mix[..fs]);
+            self.mix.drain(..fs);
+            for stage in &mut self.stages {
+                stage.process(&mut self.frame_buf, format)?;
+            }
+            // 接收端显示的是「AEC 之后」的回放电平。
+            let level = rms_dbfs(&self.frame_buf);
+            self.level_db = 0.6 * self.level_db + 0.4 * level;
+            self.sink.write(&self.frame_buf)?;
+            self.frames += 1;
+            self.samples += fs as u64;
         }
+        // 没有任何源供数时不要让混音缓冲无限增长（例如对端掉线）。
+        let cap = fs * 25;
+        if self.mix.len() > cap {
+            let excess = self.mix.len() - fs * 5;
+            self.mix.drain(..excess);
+            tracing::debug!(sink = %self.name, "playback mix buffer overflow, dropping oldest samples");
+        }
+        Ok(())
     }
 }
 
@@ -635,12 +809,13 @@ type BuiltStages = (Vec<Box<dyn ProcessingStage>>, Option<AecRuntime>);
 
 fn build_stages(
     cfg: &Config,
-    route: &micweave_core::RouteConfig,
-    format: AudioFormat,
+    route_name: &str,
+    processing: &[ProcessingConfig],
 ) -> Result<BuiltStages> {
+    let format = AudioFormat::new(cfg.session.sample_rate, cfg.session.channels);
     let mut stages: Vec<Box<dyn ProcessingStage>> = Vec::new();
     let mut aec: Option<AecRuntime> = None;
-    for p in &route.processing {
+    for p in processing {
         match p {
             ProcessingConfig::Aec => {
                 validate_aec_format(&format)?;
@@ -665,8 +840,8 @@ fn build_stages(
                 if let Some(rate) = target_rate {
                     if *rate != format.sample_rate {
                         return Err(Error::Unsupported(format!(
-                            "route '{}': route-level resample to {rate} Hz differs from session rate {} Hz; set session.sample_rate instead (device format adapters handle hardware conversion)",
-                            route.name, format.sample_rate
+                            "route '{route_name}': route-level resample to {rate} Hz differs from session rate {} Hz; set session.sample_rate instead (device format adapters handle hardware conversion)",
+                            format.sample_rate
                         )));
                     }
                 }
@@ -679,8 +854,7 @@ fn build_stages(
             }
             ProcessingConfig::DriftCompensation => {
                 return Err(Error::Unsupported(format!(
-                    "route '{}': drift compensation is controlled by the resampler ratio inside the network receiver; remove the explicit stage",
-                    route.name
+                    "route '{route_name}': drift compensation is controlled by the resampler ratio inside the network receiver; remove the explicit stage"
                 )));
             }
         }
@@ -936,17 +1110,17 @@ fn input_device_present(wanted: &str) -> bool {
 
 fn open_reference(
     cfg: &Config,
-    route: &micweave_core::RouteConfig,
+    processing: &[ProcessingConfig],
+    source: &EndpointConfig,
     synthetic: bool,
 ) -> Result<Option<Box<dyn AudioSource>>> {
-    let has_aec = route
-        .processing
+    let has_aec = processing
         .iter()
         .any(|p| matches!(p, ProcessingConfig::Aec));
     if !has_aec || synthetic || !cfg.aec.use_loopback_reference {
         return Ok(None);
     }
-    if !matches!(route.source, EndpointConfig::Mic { .. }) {
+    if !matches!(source, EndpointConfig::Mic { .. }) {
         return Ok(None);
     }
     #[cfg(target_os = "windows")]
@@ -994,6 +1168,19 @@ fn open_reference(
     }
 }
 
+/// An opened endpoint together with the hardware device it resolved to.
+struct OpenedSource {
+    source: Box<dyn AudioSource>,
+    device: Option<String>,
+    is_default: bool,
+}
+
+struct OpenedSink {
+    sink: Box<dyn AudioSink>,
+    device: Option<String>,
+    is_default: bool,
+}
+
 /// Report returned when a session is cancelled before the pipeline started (e.g. the user
 /// pressed "断开连接" while a listener was still waiting for its first client).
 fn empty_report(cfg: &Config) -> SessionReport {
@@ -1030,6 +1217,7 @@ struct RateSampler {
     last_rx: u64,
     tx_kbps: f64,
     rx_kbps: f64,
+    clients: HashMap<ClientId, (u64, u64, f64, f64)>,
 }
 
 impl RateSampler {
@@ -1049,6 +1237,37 @@ impl RateSampler {
         self.last_tx = tx;
         self.last_rx = rx;
         (self.tx_kbps, self.rx_kbps)
+    }
+
+    /// 每个客户端的实时吞吐（按各自累计字节数算增量）。
+    fn sample_clients(&mut self, clients: &[ClientSnapshot]) -> HashMap<ClientId, (f64, f64)> {
+        let mut out = HashMap::new();
+        for c in clients {
+            let entry = self.clients.entry(c.id).or_insert((0, 0, 0.0, 0.0));
+            let (last_tx, last_rx, tx_kbps, rx_kbps) = *entry;
+            let secs = 1.0;
+            let _ = secs;
+            let tx_delta = c.tx_bytes.saturating_sub(last_tx);
+            let rx_delta = c.rx_bytes.saturating_sub(last_rx);
+            // 状态每秒写一次，这里直接用 1 s 窗口换算 kbit/s。
+            let tx = if last_tx == 0 && c.tx_bytes == tx_delta {
+                0.0
+            } else {
+                tx_delta as f64 * 8.0 / 1000.0
+            };
+            let rx = if last_rx == 0 && c.rx_bytes == rx_delta {
+                0.0
+            } else {
+                rx_delta as f64 * 8.0 / 1000.0
+            };
+            let new_tx = if tx_delta == 0 { tx_kbps } else { tx };
+            let new_rx = if rx_delta == 0 { rx_kbps } else { rx };
+            *entry = (c.tx_bytes, c.rx_bytes, new_tx, new_rx);
+            out.insert(c.id, (new_tx, new_rx));
+        }
+        self.clients
+            .retain(|id, _| clients.iter().any(|c| c.id == *id));
+        out
     }
 }
 
@@ -1083,6 +1302,83 @@ extern "system" {
     fn timeBeginPeriod(period: u32) -> u32;
 }
 
+/// 由配置 + 当前客户端 + 运行时开关算出每条边的最终去留。
+fn build_routing(
+    routes: &[RouteView],
+    sinks_by_name: &HashMap<String, usize>,
+    clients: &[ClientId],
+    edges: &BTreeMap<(String, String), bool>,
+) -> Routing {
+    let mut effective: BTreeMap<(String, String), bool> = BTreeMap::new();
+    for view in routes {
+        match (view.mode, view.source.is_some()) {
+            (RouteMode::NetworkOut, _) => {
+                // 本机采集 → 默认推给所有客户端。
+                for c in clients {
+                    effective.insert((view.name.clone(), remote_key(*c)), true);
+                }
+            }
+            (RouteMode::NetworkIn, _) => {
+                // 客户端声音 → 默认写到本机目的地。
+                for c in clients {
+                    effective.insert((remote_key(*c), view.name.clone()), true);
+                }
+            }
+            (RouteMode::Local, _) => {
+                // local→local 路由：源和目的地同名，固定直连。
+                effective.insert((view.name.clone(), view.name.clone()), true);
+            }
+        }
+    }
+    for (key, enabled) in edges {
+        effective.insert(key.clone(), *enabled);
+    }
+
+    let mut routing = Routing::default();
+    for ((from, to), enabled) in &effective {
+        routing.edges.push(ForwardEdge {
+            from: from.clone(),
+            to: to.clone(),
+            enabled: *enabled,
+        });
+    }
+    for ((from, to), enabled) in effective {
+        if !enabled {
+            continue;
+        }
+        let remote_from = from
+            .strip_prefix("remote:")
+            .and_then(|v| v.parse::<u16>().ok());
+        let remote_to = to
+            .strip_prefix("remote:")
+            .and_then(|v| v.parse::<u16>().ok());
+        let dests = match remote_from {
+            Some(peer) => routing.remote.entry(peer).or_default(),
+            None => routing.local.entry(from.clone()).or_default(),
+        };
+        match remote_to {
+            Some(id) => {
+                dests.clients.insert(id);
+            }
+            None => {
+                if let Some(idx) = sinks_by_name.get(&to) {
+                    if !dests.sinks.contains(idx) {
+                        dests.sinks.push(*idx);
+                    }
+                }
+            }
+        }
+        if let Some(peer) = remote_from {
+            let labels = routing.labels.entry(peer).or_default();
+            if !labels.is_empty() {
+                labels.push_str(", ");
+            }
+            labels.push_str(&to);
+        }
+    }
+    routing
+}
+
 /// Run a session until `stop` is signalled or `duration` elapses.
 pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     let cfg = &opts.config;
@@ -1107,6 +1403,10 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let control = opts
+        .control
+        .clone()
+        .unwrap_or_else(|| Arc::new(SessionControl::new(opts.capture.clone())));
 
     let needs_network = cfg.routes.iter().any(|r| {
         matches!(r.source, EndpointConfig::Network) || matches!(r.sink, EndpointConfig::Network)
@@ -1125,24 +1425,44 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     } else {
         None
     };
-    let network_status = bridge.as_ref().map(|b| NetworkStatus {
-        local_addr: b.local_addr.to_string(),
-        peer_addr: b.peer_display(),
-        role: b.role.to_string(),
-        connected: b.peer_connected(),
-        dropped_outbound: b.dropped_outbound.load(Ordering::Relaxed),
-        rx_frames: 0,
-        last_packet_ms: None,
-        peer_active: false,
-        tx_bytes: 0,
-        rx_bytes: 0,
-        tx_kbps: 0.0,
-        rx_kbps: 0.0,
-    });
+    let inbound = bridge.as_mut().and_then(|b| b.inbound.take());
 
-    let mut runners: Vec<RouteRunner> = Vec::new();
-    let mut inbound_taken = false;
+    // ---- 组装图：先建目的地（索引稳定），再建源，最后建路由视图 ----
+    let mut graph = Graph {
+        sources: Vec::new(),
+        sinks: Vec::new(),
+        remotes: BTreeMap::new(),
+        outs: BTreeMap::new(),
+        routes: Vec::new(),
+    };
+    let mut sinks_by_name: HashMap<String, usize> = HashMap::new();
     let mut aec_runtime: Option<AecRuntime> = None;
+    for route in &cfg.routes {
+        if !matches!(route.sink, EndpointConfig::Network) {
+            let (stages, route_aec) = build_stages(cfg, &route.name, &route.processing)?;
+            if aec_runtime.is_none() {
+                aec_runtime = route_aec;
+            }
+            let opened = build_sink(&route.sink, format, opts.synthetic, &route.name)?;
+            sinks_by_name.insert(route.name.clone(), graph.sinks.len());
+            graph.sinks.push(SinkNode {
+                name: route.name.clone(),
+                ep: route.sink.clone(),
+                sink: opened.sink,
+                stages,
+                mix: Vec::with_capacity(frame_samples * 8),
+                frame_buf: vec![0.0; frame_samples],
+                frames: 0,
+                samples: 0,
+                device: opened.device,
+                is_default: opened.is_default,
+                state: DeviceState::Ok,
+                hotplug_events: 0,
+                last_device_probe: Instant::now(),
+                level_db: -100.0,
+            });
+        }
+    }
     for route in &cfg.routes {
         let src_network = matches!(route.source, EndpointConfig::Network);
         let sink_network = matches!(route.sink, EndpointConfig::Network);
@@ -1157,114 +1477,48 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 )))
             }
         };
-        let (stages, route_aec) = build_stages(cfg, route, format)?;
-        if aec_runtime.is_none() {
-            aec_runtime = route_aec;
-        }
-        let reference = if matches!(mode, RouteMode::Local | RouteMode::NetworkOut) {
-            open_reference(cfg, route, opts.synthetic)?
+        let mut source_idx = None;
+        let mut sink_idx = None;
+        if src_network {
+            sink_idx = sinks_by_name.get(&route.name).copied();
         } else {
-            None
-        };
-        let opened_source = if matches!(mode, RouteMode::Local | RouteMode::NetworkOut) {
-            Some(build_source(
-                &route.source,
-                format,
-                opts.synthetic,
-                &route.name,
-            )?)
-        } else {
-            None
-        };
-        let opened_sink = if matches!(mode, RouteMode::Local | RouteMode::NetworkIn) {
-            Some(build_sink(
-                &route.sink,
-                format,
-                opts.synthetic,
-                &route.name,
-            )?)
-        } else {
-            None
-        };
-        let net_tx = if mode == RouteMode::NetworkOut {
-            let bridge = bridge.as_ref().expect("network bridge not initialised");
-            Some(NetSender::new(
-                bridge.outbound.clone(),
-                format,
-                cfg.session.frame_ms,
-                cfg.transport.bitrate_bps,
-                cfg.transport.fec,
-            )?)
-        } else {
-            None
-        };
-        let net_rx = if mode == RouteMode::NetworkIn {
-            if inbound_taken {
-                return Err(Error::InvalidConfig(
-                    "multiple network-source routes are not supported in one session".into(),
-                ));
+            let (stages, route_aec) = build_stages(cfg, &route.name, &route.processing)?;
+            if aec_runtime.is_none() {
+                aec_runtime = route_aec;
             }
-            inbound_taken = true;
-            let rx = bridge
-                .as_mut()
-                .ok_or_else(|| Error::Transport("network bridge not initialised".into()))?
-                .inbound
-                .take()
-                .ok_or_else(|| {
-                    Error::InvalidConfig("network inbound stream already claimed".into())
-                })?;
-            Some(NetReceiver::new(
-                rx,
-                format,
-                cfg.session.frame_ms,
-                cfg.transport.jitter_target_ms,
-                cfg.transport.fec,
-            )?)
-        } else {
-            None
-        };
-
-        let buf_len = 2048.max(frame_samples) / format.channels as usize * format.channels as usize;
-        let (source, source_device, source_is_default) = match opened_source {
-            Some(opened) => (Some(opened.source), opened.device, opened.is_default),
-            None => (None, None, false),
-        };
-        let (sink, sink_device, sink_is_default) = match opened_sink {
-            Some(opened) => (Some(opened.sink), opened.device, opened.is_default),
-            None => (None, None, false),
-        };
-        runners.push(RouteRunner {
+            let reference = open_reference(cfg, &route.processing, &route.source, opts.synthetic)?;
+            let opened = build_source(&route.source, format, opts.synthetic, &route.name)?;
+            source_idx = Some(graph.sources.len());
+            graph.sources.push(SourceNode {
+                name: route.name.clone(),
+                ep: route.source.clone(),
+                source: opened.source,
+                reference,
+                stages,
+                pending: Vec::with_capacity(frame_samples * 4),
+                read_buf: vec![0.0; 2048.max(frame_samples)],
+                ref_buf: vec![0.0; 2048.max(frame_samples)],
+                frame_buf: vec![0.0; frame_samples],
+                frames: 0,
+                samples: 0,
+                underruns: 0,
+                device: opened.device,
+                is_default: opened.is_default,
+                state: DeviceState::Ok,
+                hotplug_events: 0,
+                last_device_probe: Instant::now(),
+                level_db: -100.0,
+            });
+            if !sink_network {
+                sink_idx = sinks_by_name.get(&route.name).copied();
+            }
+        }
+        graph.routes.push(RouteView {
             name: route.name.clone(),
             mode,
-            format,
-            frame_samples,
-            source,
-            stages,
-            sink,
-            reference,
-            pending: Vec::with_capacity(frame_samples * 4),
-            read_buf: vec![0.0; buf_len],
-            ref_buf: vec![0.0; buf_len],
-            frame_buf: vec![0.0; frame_samples],
-            net_tx,
-            net_rx,
-            frames: 0,
-            samples: 0,
-            underruns: 0,
-            source_ep: Some(route.source.clone()),
-            sink_ep: Some(route.sink.clone()),
-            synthetic: opts.synthetic,
-            source_device,
-            source_is_default,
-            source_state: DeviceState::Ok,
-            sink_device,
-            sink_is_default,
-            sink_state: DeviceState::Ok,
-            hotplug_events: 0,
-            last_device_probe: Instant::now(),
-            tap: opts.inbound_tap.clone(),
-            capture: opts.capture.clone(),
-            level_db: -100.0,
+            source: source_idx,
+            sink: sink_idx,
+            aggregates_remotes: src_network,
         });
     }
 
@@ -1287,70 +1541,86 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         erle_db: aec_runtime.as_ref().and_then(|rt| rt.telemetry.erle_db()),
     };
 
+    let tick_period = Duration::from_millis(2);
     let mut tracker = LatencyTracker::new(16_384);
     let session_start = Instant::now();
     let mut last_status_write = Instant::now();
     let status_path = opts.status_path.clone();
-    let status_name = cfg.session.name.clone();
-
-    let make_status = |running: bool,
-                       runners: &[RouteRunner],
-                       tick: &LatencyStats,
-                       elapsed: Duration,
-                       net: &Option<NetworkStatus>| StatusFile {
-        pid: std::process::id(),
-        name: status_name.clone(),
-        running,
-        started_at_unix,
-        uptime_secs: elapsed.as_secs_f64(),
-        session_format: format,
-        routes: runners.iter().map(|r| r.report()).collect(),
-        tick_latency: *tick,
-        network: net.clone(),
-        aec: build_aec_status(),
-    };
-
-    // Peer liveness comes from the network-in route, so it has to be sampled per status write
-    // instead of once at startup. The peer address and throughput come from the bridge, which
-    // is what lets a listener report "waiting" after its client left and re-paired.
-    let net_snapshot = |base: &Option<NetworkStatus>,
-                        runners: &[RouteRunner],
-                        bridge: Option<&NetworkBridge>,
-                        rates: (f64, f64)|
-     -> Option<NetworkStatus> {
-        base.as_ref().map(|n| {
-            let rx = runners.iter().find_map(|r| r.net_rx.as_ref());
-            let (tx_bytes, rx_bytes) = bridge
-                .map(|b| (b.counters.tx_bytes(), b.counters.rx_bytes()))
-                .unwrap_or((0, 0));
-            NetworkStatus {
-                connected: bridge.map(|b| b.peer_connected()).unwrap_or(false),
-                peer_addr: bridge
-                    .map(|b| b.peer_display())
-                    .unwrap_or_else(|| n.peer_addr.clone()),
-                rx_frames: rx.map(|r| r.rx_frames).unwrap_or(0),
-                last_packet_ms: rx.filter(|r| r.rx_frames > 0).map(|r| r.last_packet_ms),
-                peer_active: rx
-                    .map(|r| r.rx_frames > 0 && r.last_packet_ms < 1000.0)
-                    .unwrap_or(false),
-                tx_bytes,
-                rx_bytes,
-                tx_kbps: rates.0,
-                rx_kbps: rates.1,
-                ..n.clone()
-            }
-        })
-    };
-
-    // Throughput is a delta over the status interval: instantaneous kbit/s per direction.
     let mut rate_sampler = RateSampler::default();
+    let mut routing = Routing::default();
+    let mut routing_version = u64::MAX;
+    let mut routing_clients: Vec<ClientId> = Vec::new();
 
-    let tick_period = Duration::from_millis(2);
     loop {
-        let tick_started = Instant::now();
-        for runner in &mut runners {
-            runner.tick()?;
+        // 路由表只在开关或客户端集合变化时重建。
+        let clients: Vec<ClientId> = bridge
+            .as_ref()
+            .map(|b| b.clients().into_iter().map(|c| c.id).collect())
+            .unwrap_or_default();
+        let version = control.version();
+        if version != routing_version || clients != routing_clients {
+            let edges: BTreeMap<(String, String), bool> = control
+                .forwards()
+                .into_iter()
+                .map(|e| ((e.from, e.to), e.enabled))
+                .collect();
+            routing = build_routing(&graph.routes, &sinks_by_name, &clients, &edges);
+            routing_version = version;
+            routing_clients = clients.clone();
+            // 每条需要发往客户端的源都要有自己的编码器（独立流）。
+            for (idx, src) in graph.sources.iter().enumerate() {
+                let needed = routing
+                    .local
+                    .get(&src.name)
+                    .map(|d| !d.clients.is_empty())
+                    .unwrap_or(false);
+                if needed && !graph.outs.contains_key(&src.name) {
+                    let out = RemoteOut::new(
+                        (idx as u16).saturating_add(1),
+                        format,
+                        cfg.session.frame_ms,
+                        cfg.transport.bitrate_bps,
+                        cfg.transport.fec,
+                    )?;
+                    graph.outs.insert(src.name.clone(), out);
+                }
+            }
+            for peer in &clients {
+                let name = remote_key(*peer);
+                let needed = routing
+                    .remote
+                    .get(peer)
+                    .map(|d| !d.clients.is_empty())
+                    .unwrap_or(false);
+                if needed && !graph.outs.contains_key(&name) {
+                    let out = RemoteOut::new(
+                        (0x1000u16).wrapping_add(*peer),
+                        format,
+                        cfg.session.frame_ms,
+                        cfg.transport.bitrate_bps,
+                        cfg.transport.fec,
+                    )?;
+                    graph.outs.insert(name, out);
+                }
+            }
         }
+
+        let tick_started = Instant::now();
+        let env = TickEnv {
+            format,
+            frame_samples,
+            frame_ms: cfg.session.frame_ms,
+            jitter_target_ms: cfg.transport.jitter_target_ms,
+            fec: cfg.transport.fec,
+            capture: opts.capture.load(Ordering::Relaxed),
+            inbound: inbound.as_ref(),
+            outbound: bridge.as_ref().map(|b| &b.outbound),
+            routing: &routing,
+            tap: opts.inbound_tap.as_ref(),
+            tap_client: control.tap_client(),
+        };
+        graph.tick(&env)?;
+        probe_devices(&mut graph, cfg, opts.synthetic);
         tracker.push(tick_started.elapsed().as_secs_f64() * 1000.0);
 
         let elapsed = session_start.elapsed();
@@ -1361,8 +1631,19 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         if last_status_write.elapsed() >= Duration::from_secs(1) {
             last_status_write = Instant::now();
             let rates = rate_sampler.sample(bridge.as_ref());
-            let net = net_snapshot(&network_status, &runners, bridge.as_ref(), rates);
-            let status = make_status(true, &runners, &tracker.stats(), elapsed, &net);
+            let (status, _) = make_status(
+                cfg,
+                &graph,
+                &routing,
+                bridge.as_ref(),
+                &mut rate_sampler,
+                &tracker,
+                elapsed,
+                started_at_unix,
+                true,
+                rates,
+                &build_aec_status(),
+            );
             publish_status(&status_path, opts.status_sink.as_ref(), &status);
         }
         let spent = tick_started.elapsed();
@@ -1372,37 +1653,262 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     }
 
     let elapsed = session_start.elapsed();
-    let routes: Vec<RouteReport> = runners.iter().map(|r| r.report()).collect();
     let tick_latency = tracker.stats();
     let final_rates = rate_sampler.sample(bridge.as_ref());
-    let mut net_final = net_snapshot(&network_status, &runners, bridge.as_ref(), final_rates);
-    if let Some(net) = &mut net_final {
-        net.connected = false;
-        net.peer_active = false;
-        net.last_packet_ms = None;
+    let (final_status, report) = make_status(
+        cfg,
+        &graph,
+        &routing,
+        bridge.as_ref(),
+        &mut rate_sampler,
+        &tracker,
+        elapsed,
+        started_at_unix,
+        false,
+        final_rates,
+        &build_aec_status(),
+    );
+    publish_status(&opts.status_path, opts.status_sink.as_ref(), &final_status);
+    let _ = tick_latency;
+    Ok(report)
+}
+
+/// 探测设备丢失 / 默认设备切换，重建受影响的一侧。
+fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool) {
+    if synthetic {
+        return;
     }
-    let final_status = StatusFile {
+    let format = AudioFormat::new(cfg.session.sample_rate, cfg.session.channels);
+    for src in &mut graph.sources {
+        if src.last_device_probe.elapsed() < DEVICE_PROBE_INTERVAL {
+            continue;
+        }
+        src.last_device_probe = Instant::now();
+        let Some(recorded) = src.device.clone() else {
+            continue;
+        };
+        if !device_binding_changed(&recorded, src.is_default, true) {
+            continue;
+        }
+        match build_source(&src.ep, format, false, &src.name) {
+            Ok(opened) => {
+                if src.state == DeviceState::Degraded {
+                    tracing::info!(route = %src.name, device = ?opened.device, "capture device reattached");
+                }
+                src.source = opened.source;
+                src.device = opened.device;
+                src.is_default = opened.is_default;
+                src.state = DeviceState::Ok;
+                src.hotplug_events += 1;
+            }
+            Err(e) => {
+                if src.state == DeviceState::Ok {
+                    src.state = DeviceState::Degraded;
+                    src.hotplug_events += 1;
+                    src.source = paced(Box::new(SilenceSource::new(format)));
+                    tracing::warn!(route = %src.name, device = %recorded, error = %e, "capture device lost; route degraded to silence");
+                }
+            }
+        }
+    }
+    for sink in &mut graph.sinks {
+        if sink.last_device_probe.elapsed() < DEVICE_PROBE_INTERVAL {
+            continue;
+        }
+        sink.last_device_probe = Instant::now();
+        let Some(recorded) = sink.device.clone() else {
+            continue;
+        };
+        if !device_binding_changed(&recorded, sink.is_default, false) {
+            continue;
+        }
+        match build_sink(&sink.ep, format, false, &sink.name) {
+            Ok(opened) => {
+                if sink.state == DeviceState::Degraded {
+                    tracing::info!(route = %sink.name, device = ?opened.device, "playback device reattached");
+                }
+                sink.sink = opened.sink;
+                sink.device = opened.device;
+                sink.is_default = opened.is_default;
+                sink.state = DeviceState::Ok;
+                sink.hotplug_events += 1;
+            }
+            Err(e) => {
+                if sink.state == DeviceState::Ok {
+                    sink.state = DeviceState::Degraded;
+                    sink.hotplug_events += 1;
+                    sink.sink = Box::new(NullSink::new(format));
+                    tracing::warn!(route = %sink.name, device = %recorded, error = %e, "playback device lost; route degraded to null sink");
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_status(
+    cfg: &Config,
+    graph: &Graph,
+    routing: &Routing,
+    bridge: Option<&NetworkBridge>,
+    rates: &mut RateSampler,
+    tracker: &LatencyTracker,
+    elapsed: Duration,
+    started_at_unix: u64,
+    running: bool,
+    totals: (f64, f64),
+    aec: &AecStatus,
+) -> (StatusFile, SessionReport) {
+    let snapshots = bridge.map(|b| b.clients()).unwrap_or_default();
+    let per_client = rates.sample_clients(&snapshots);
+
+    let mut routes = Vec::with_capacity(graph.routes.len());
+    for view in &graph.routes {
+        let mut report = RouteReport {
+            name: view.name.clone(),
+            mode: view.mode.as_str().to_string(),
+            frames: 0,
+            samples: 0,
+            underruns: 0,
+            concealed_frames: 0,
+            device: None,
+            device_state: DeviceState::Ok.as_str().to_string(),
+            hotplug_events: 0,
+            level_db: -100.0,
+        };
+        if let Some(idx) = view.source {
+            if let Some(src) = graph.sources.get(idx) {
+                report.frames = src.frames;
+                report.samples = src.samples;
+                report.underruns = src.underruns;
+                report.device = src.device.clone();
+                report.level_db = src.level_db;
+                report.hotplug_events = src.hotplug_events;
+                if src.state == DeviceState::Degraded {
+                    report.device_state = DeviceState::Degraded.as_str().into();
+                }
+            }
+        }
+        if let Some(idx) = view.sink {
+            if let Some(sink) = graph.sinks.get(idx) {
+                if view.source.is_none() {
+                    report.frames = sink.frames;
+                    report.samples = sink.samples;
+                    report.level_db = sink.level_db;
+                }
+                if report.device.is_none() {
+                    report.device = sink.device.clone();
+                }
+                report.hotplug_events = report.hotplug_events.max(sink.hotplug_events);
+                if sink.state == DeviceState::Degraded {
+                    report.device_state = DeviceState::Degraded.as_str().into();
+                }
+            }
+        }
+        if view.aggregates_remotes {
+            // 网络源路由：汇总所有客户端的解码流。
+            let mut frames = 0;
+            let mut samples = 0;
+            let mut concealed = 0;
+            let mut level = -100.0f32;
+            for rx in graph.remotes.values() {
+                frames += rx.frames;
+                samples += rx.samples;
+                concealed += rx.concealed();
+                level = level.max(rx.level_db);
+            }
+            if frames > 0 {
+                report.frames = frames;
+                report.samples = samples;
+                report.concealed_frames = concealed;
+                report.level_db = level;
+            }
+        }
+        routes.push(report);
+    }
+
+    let network = bridge.map(|b| {
+        let mut clients = Vec::with_capacity(snapshots.len());
+        let mut peer_active = false;
+        let mut last_packet: Option<f64> = None;
+        let mut total_rx_frames = 0u64;
+        for snap in &snapshots {
+            let (mut frames, mut level, mut age) = (0u64, -100.0f32, None);
+            for ((peer, _), rx) in &graph.remotes {
+                if *peer == snap.id {
+                    frames += rx.rx_frames;
+                    level = level.max(rx.level_db);
+                    if let Some(ms) = rx.since_last_packet_ms() {
+                        age = Some(match age {
+                            Some(prev) => f64::min(prev, ms),
+                            None => ms,
+                        });
+                    }
+                }
+            }
+            let capturing = frames > 0 && age.map(|ms| ms < 1000.0).unwrap_or(false);
+            peer_active |= capturing;
+            if frames > 0 {
+                total_rx_frames += frames;
+                if let Some(ms) = age {
+                    last_packet = Some(match last_packet {
+                        Some(prev) => f64::min(prev, ms),
+                        None => ms,
+                    });
+                }
+            }
+            let (rx_kbps, tx_kbps) = per_client.get(&snap.id).copied().unwrap_or((0.0, 0.0));
+            clients.push(ClientStatus {
+                id: snap.id,
+                addr: snap.addr.clone(),
+                name: snap.name.clone(),
+                capturing,
+                level_db: level,
+                rx_frames: frames,
+                rx_kbps,
+                tx_kbps,
+                destination: routing.labels.get(&snap.id).cloned(),
+            });
+        }
+        NetworkStatus {
+            local_addr: b.local_addr.to_string(),
+            peer_addr: b.peer_display(),
+            role: b.role.to_string(),
+            connected: b.peer_connected(),
+            dropped_outbound: b.dropped_outbound.load(Ordering::Relaxed),
+            rx_frames: total_rx_frames,
+            last_packet_ms: last_packet,
+            peer_active,
+            tx_bytes: b.counters.tx_bytes(),
+            rx_bytes: b.counters.rx_bytes(),
+            tx_kbps: totals.0,
+            rx_kbps: totals.1,
+            clients,
+        }
+    });
+
+    let status = StatusFile {
         pid: std::process::id(),
         name: cfg.session.name.clone(),
-        running: false,
+        running,
         started_at_unix,
         uptime_secs: elapsed.as_secs_f64(),
-        session_format: format,
+        session_format: AudioFormat::new(cfg.session.sample_rate, cfg.session.channels),
         routes: routes.clone(),
-        tick_latency,
-        network: net_final.clone(),
-        aec: build_aec_status(),
+        tick_latency: tracker.stats(),
+        network: network.clone(),
+        aec: aec.clone(),
+        forwards: routing.edges.clone(),
     };
-    publish_status(&opts.status_path, opts.status_sink.as_ref(), &final_status);
-
-    Ok(SessionReport {
+    let report = SessionReport {
         name: cfg.session.name.clone(),
         duration_secs: elapsed.as_secs_f64(),
         routes,
-        tick_latency,
-        network: net_final,
-        aec: build_aec_status(),
-    })
+        tick_latency: tracker.stats(),
+        network,
+        aec: aec.clone(),
+    };
+    (status, report)
 }
 
 /// Write the status file and mirror it into the in-memory sink (if any).
@@ -1423,6 +1929,7 @@ pub struct SessionHandle {
     status: Arc<Mutex<StatusFile>>,
     tap: Arc<Mutex<crate::calibrate::InboundTap>>,
     capture: Arc<AtomicBool>,
+    control: Arc<SessionControl>,
     /// First fatal error from the session thread (e.g. handshake timeout). Needed because a
     /// failed session otherwise just stops updating its status, with no visible reason.
     error: Arc<Mutex<Option<String>>>,
@@ -1439,6 +1946,11 @@ impl SessionHandle {
             )))
         });
         opts.inbound_tap = Some(tap.clone());
+        let control = opts
+            .control
+            .clone()
+            .unwrap_or_else(|| Arc::new(SessionControl::new(opts.capture.clone())));
+        opts.control = Some(control.clone());
         let status = Arc::new(Mutex::new(StatusFile {
             pid: std::process::id(),
             name: opts.config.session.name.clone(),
@@ -1471,6 +1983,7 @@ impl SessionHandle {
                 delay_ms: opts.config.aec.delay_ms,
                 erle_db: None,
             },
+            forwards: Vec::new(),
         }));
         opts.status_sink = Some(status.clone());
         let capture = opts.capture.clone();
@@ -1493,6 +2006,7 @@ impl SessionHandle {
             status,
             tap,
             capture,
+            control,
             error,
             join: Some(join),
         })
@@ -1503,7 +2017,7 @@ impl SessionHandle {
         self.error.lock().ok().and_then(|e| e.clone())
     }
 
-    /// Start/stop transmitting the local microphone ("开始采集" toggle).
+    /// Start/stop transmitting the local audio ("开始采集" toggle).
     pub fn set_capture(&self, enabled: bool) {
         self.capture.store(enabled, Ordering::Relaxed);
     }
@@ -1513,10 +2027,44 @@ impl SessionHandle {
         self.capture.load(Ordering::Relaxed)
     }
 
+    /// 运行时增删一条转发边。`from` / `to` 见 [`ForwardEdge`]。
+    pub fn set_forward(&self, from: &str, to: &str, enabled: bool) {
+        self.control.set_forward(from, to, enabled);
+    }
+
+    /// 当前转发边（含用户显式关闭的）。
+    pub fn forwards(&self) -> Vec<ForwardEdge> {
+        self.status
+            .lock()
+            .ok()
+            .map(|s| s.forwards.clone())
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| self.control.forwards())
+    }
+
+    /// 当前已连接客户端（服务端返回全部，客户端返回服务端一条）。
+    pub fn clients(&self) -> Vec<ClientStatus> {
+        self.status
+            .lock()
+            .ok()
+            .and_then(|s| s.network.clone())
+            .map(|n| n.clients)
+            .unwrap_or_default()
+    }
+
     /// Echo-delay calibration over the live call: play the probe locally, detect it in the audio
     /// the peer keeps sending back. Requires the peer to be capturing.
     pub fn calibrate_via_peer(
         &self,
+        opts: &crate::calibrate::CalibrationOptions,
+    ) -> Result<crate::calibrate::CalibrationReport> {
+        self.calibrate_with_peer(None, opts)
+    }
+
+    /// 同 [`Self::calibrate_via_peer`]，但只采信 `client` 回传的音频（`None` = 所有对端）。
+    pub fn calibrate_with_peer(
+        &self,
+        client: Option<ClientId>,
         opts: &crate::calibrate::CalibrationOptions,
     ) -> Result<crate::calibrate::CalibrationReport> {
         let connected = self
@@ -1529,7 +2077,10 @@ impl SessionHandle {
                 "会话尚未连接对端，无法做回声延迟测量".into(),
             ));
         }
-        crate::calibrate::run_remote_calibration(self.tap.clone(), opts)
+        self.control.set_tap_client(client);
+        let result = crate::calibrate::run_remote_calibration(self.tap.clone(), opts);
+        self.control.set_tap_client(None);
+        result
     }
 
     /// Ask the session loop to stop.
@@ -1580,6 +2131,21 @@ mod tests {
         std::env::temp_dir().join(format!("micweave-test-{}-{name}.json", std::process::id()))
     }
 
+    fn run(cfg: Config, name: &str, ms: u64) -> SessionReport {
+        run_session(SessionOptions {
+            config: cfg,
+            synthetic: true,
+            duration: Some(Duration::from_millis(ms)),
+            status_path: temp_status(name),
+            stop: Arc::new(AtomicBool::new(false)),
+            status_sink: None,
+            inbound_tap: None,
+            capture: Arc::new(AtomicBool::new(true)),
+            control: None,
+        })
+        .unwrap()
+    }
+
     #[test]
     fn synthetic_local_session_processes_frames() {
         let cfg = Config {
@@ -1606,6 +2172,7 @@ mod tests {
             status_sink: None,
             inbound_tap: None,
             capture: Arc::new(AtomicBool::new(true)),
+            control: None,
         })
         .unwrap();
         assert!(
@@ -1654,17 +2221,7 @@ mod tests {
                 sink: EndpointConfig::Speaker { device: None },
             }],
         };
-        let report = run_session(SessionOptions {
-            config: cfg,
-            synthetic: true,
-            duration: Some(Duration::from_millis(200)),
-            status_path: temp_status("aec"),
-            stop: Arc::new(AtomicBool::new(false)),
-            status_sink: None,
-            inbound_tap: None,
-            capture: Arc::new(AtomicBool::new(true)),
-        })
-        .unwrap();
+        let report = run(cfg, "aec", 200);
         assert!(report.routes[0].frames > 0);
     }
 
@@ -1687,17 +2244,30 @@ mod tests {
                 sink: EndpointConfig::Null,
             }],
         };
-        let report = run_session(SessionOptions {
-            config: cfg,
-            synthetic: true,
-            duration: Some(Duration::from_millis(120)),
-            status_path: temp_status("stereo"),
-            stop: Arc::new(AtomicBool::new(false)),
-            status_sink: None,
-            inbound_tap: None,
-            capture: Arc::new(AtomicBool::new(true)),
-        })
-        .unwrap();
+        let report = run(cfg, "stereo", 120);
         assert!(report.routes[0].frames > 0);
+    }
+
+    #[test]
+    fn split_capture_and_playback_routes_reach_the_sink() {
+        // 新模型下「本机采集 → 网络」与「网络 → 本机播放」是两条独立路由，
+        // local→local 的拆分同样要能跑通（源与目的地同名直连）。
+        let cfg = Config {
+            session: SessionConfig::default(),
+            transport: TransportConfig::default(),
+            aec: AecConfig::default(),
+            routes: vec![RouteConfig {
+                name: "monitor".into(),
+                source: EndpointConfig::TestTone {
+                    frequency_hz: 440.0,
+                    amplitude: 0.2,
+                },
+                processing: vec![],
+                sink: EndpointConfig::Null,
+            }],
+        };
+        let report = run(cfg, "monitor", 150);
+        assert!(report.routes[0].frames > 0);
+        assert!(report.routes[0].level_db > -40.0);
     }
 }

@@ -73,7 +73,7 @@ loopback，经 Opus/UDP 送到另一端，再输出到扬声器或虚拟麦克�
 | FR-22 | 虚拟声卡管理 | `micweave-platform`、CLI `virtual` | 各平台如实报告已装/未装 |
 | FR-23 | 日志与诊断导出 | `micweave-cli diag`、状态文件 | 默认不落盘音频，IP/家目录脱敏 |
 | FR-24 | 配置持久化 | `micweave-core::config` | TOML 读写往返一致 |
-| FR-25 | 桌面最小 UI | `micweave-gui`（eframe/egui） | 设备/预设/AEC/CPU-GPU/状态与延迟 |
+| FR-25 | 桌面最小 UI | `micweave-gui`（eframe/egui） | 设备/本机采集目的地/客户端面板/AEC/CPU-GPU/状态与延迟 |
 | FR-26 | 回声时间校准 | `micweave-engine::calibrate`、CLI `calibrate`、GUI「Measure echo delay」 | 播放 chirp + 回采，包络粗估 + 采样级互相关细化；合成回环中 35 ms / 420 ms 已知延迟误差 < 2 ms |
 | FR-27 | 采集/播放设备选择 | CLI `--input-device` / `--output-device`、GUI 下拉、端点 `device` | 选择被写入端点并回显实际解析到的设备名 |
 

@@ -12,7 +12,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
@@ -66,6 +68,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var captureButton: Button
     private lateinit var devicesButton: Button
     private lateinit var langButton: Button
+    /// 客户端面板：每个已连接客户端一行（电平、网速、本机播放 / 推送采集两个开关）。
+    private lateinit var clientPanel: LinearLayout
 
     companion object {
         private const val TAG = "MicWeave"
@@ -156,6 +160,10 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 24, 0, 24)
         }
         statusView = TextView(this).apply { textSize = 12f }
+        clientPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
 
         root.addView(titleView)
         root.addView(langButton)
@@ -167,6 +175,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(stopButton)
         root.addView(captureButton)
         root.addView(devicesButton)
+        root.addView(clientPanel)
         root.addView(stateView)
         root.addView(statusView)
         setContentView(root)
@@ -300,7 +309,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             """
             [[routes]]
-            name = "mic-to-network"
+            name = "capture-to-network"
             source = { kind = "mic" }
             processing = [ { kind = "aec" } ]
             sink = { kind = "network" }
@@ -308,7 +317,7 @@ class MainActivity : AppCompatActivity() {
         }
         val playRoute = """
             [[routes]]
-            name = "network-to-speaker"
+            name = "playback"
             source = { kind = "network" }
             sink = { kind = "speaker" }
         """.trimIndent()
@@ -410,10 +419,7 @@ class MainActivity : AppCompatActivity() {
     private fun toggleCapture(force: Boolean? = null) {
         if (handle == 0L) return
         val next = force ?: !capturing
-        if (next && peerCapturing) {
-            statusView.text = Strings.t(lang, "state_peer_capturing")
-            return
-        }
+        // 多客户端下采集完全自由：对端在采集也不影响本机，两边可以同时发。
         if (!MicWeaveBridge.setCapture(handle, next)) {
             statusView.text = MicWeaveBridge.lastError(handle)
             return
@@ -490,8 +496,69 @@ class MainActivity : AppCompatActivity() {
         }
         stateView.text = text
         stateView.setTextColor(color)
-        captureButton.isEnabled = handle != 0L && connected && (capturing || !peerCapturing)
+        // 任一端随时都能采集，不再因为对端在采集而禁用按钮。
+        captureButton.isEnabled = handle != 0L && connected
         captureButton.text = Strings.t(lang, if (capturing) "capture_stop" else "capture_start")
+    }
+
+    /** 客户端面板：每个客户端一行，带电平、实时网速和两个转发开关。 */
+    private fun renderClients(status: JSONObject, network: JSONObject?) {
+        val clients = network?.optJSONArray("clients")
+        val edges = status.optJSONArray("forwards")
+        fun edgeOn(from: String, to: String): Boolean {
+            if (edges == null) return false
+            for (i in 0 until edges.length()) {
+                val edge = edges.optJSONObject(i) ?: continue
+                if (edge.optString("from") == from && edge.optString("to") == to) {
+                    return edge.optBoolean("enabled")
+                }
+            }
+            return false
+        }
+        clientPanel.removeAllViews()
+        if (clients == null || clients.length() == 0) {
+            clientPanel.visibility = View.GONE
+            return
+        }
+        clientPanel.visibility = View.VISIBLE
+        for (i in 0 until clients.length()) {
+            val client = clients.optJSONObject(i) ?: continue
+            val id = client.optInt("id")
+            val name = client.optString("name")
+            val addr = client.optString("addr")
+            val who = if (name.isBlank()) addr else "$name ($addr)"
+            val header = TextView(this).apply {
+                textSize = 12f
+                text = String.format(
+                    "#%d %s · %s · ↑ %.1f / ↓ %.1f kbit/s",
+                    id,
+                    who,
+                    levelBar(client.optDouble("level_db", -100.0)),
+                    client.optDouble("tx_kbps", 0.0),
+                    client.optDouble("rx_kbps", 0.0),
+                )
+            }
+            clientPanel.addView(header)
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val play = CheckBox(this).apply {
+                text = Strings.t(lang, "client_play_local")
+                // 先设状态再挂监听，避免构造期间的赋值触发一次 setForward。
+                isChecked = edgeOn("remote:$id", "playback")
+                setOnCheckedChangeListener { _, checked ->
+                    MicWeaveBridge.setForward(handle, "remote:$id", "playback", checked)
+                }
+            }
+            val push = CheckBox(this).apply {
+                text = Strings.t(lang, "client_push_capture")
+                isChecked = edgeOn("capture-to-network", "remote:$id")
+                setOnCheckedChangeListener { _, checked ->
+                    MicWeaveBridge.setForward(handle, "capture-to-network", "remote:$id", checked)
+                }
+            }
+            row.addView(play)
+            row.addView(push)
+            clientPanel.addView(row)
+        }
     }
 
     /** 把状态 JSON 翻译成可读信息（不再直接展示 JSON）。 */
@@ -499,11 +566,8 @@ class MainActivity : AppCompatActivity() {
         val network = status.optJSONObject("network")
         lastNetwork = network
         peerCapturing = network?.optBoolean("peer_active") == true
-        if (capturing && peerCapturing) {
-            // 对端开始采集后本机自动让出采集（避免双方同时发送）。
-            toggleCapture(false)
-        }
         renderState()
+        renderClients(status, network)
 
         val lines = mutableListOf<String>()
         val t = { key: String -> Strings.t(lang, key) }
@@ -526,7 +590,8 @@ class MainActivity : AppCompatActivity() {
             lines += "${t("st_network")}: ${t("st_routerole")} $roleText · " +
                 "${t("st_listen")} ${network.optString("local_addr")} · " +
                 "${t("st_peer")} $peer · " +
-                "${t("st_rx")} ${network.optLong("rx_frames")} ${t("st_frames")}"
+                "${t("st_rx")} ${network.optLong("rx_frames")} ${t("st_frames")} · " +
+                "${t("st_clients")} ${network.optJSONArray("clients")?.length() ?: 0}"
             // 实时网速：状态约每 0.5 s 轮询一次，数值由引擎每秒重采样一次。
             lines += String.format(
                 "%s: ↑ %.1f kbit/s · ↓ %.1f kbit/s",
@@ -542,12 +607,13 @@ class MainActivity : AppCompatActivity() {
                 val route = routes.optJSONObject(i) ?: continue
                 val name = route.optString("name")
                 val mode = route.optString("mode")
-                val label = when {
-                    name.startsWith("mic") -> t("st_capture")
-                    mode == "network-in" -> t("st_playback")
+                // 路由改名后按方向判断：network-out = 本机采集，network-in = 播放。
+                val label = when (mode) {
+                    "network-out" -> t("st_capture")
+                    "network-in" -> t("st_playback")
                     else -> name
                 }
-                val state = if (name.startsWith("mic")) {
+                val state = if (mode == "network-out") {
                     if (capturing) t("st_on") else t("st_off")
                 } else {
                     t("st_on")

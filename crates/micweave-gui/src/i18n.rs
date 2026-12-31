@@ -46,56 +46,45 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("running", "运行中", "running"),
     ("stopped", "已停止", "stopped"),
     ("session", "会话", "Session"),
-    ("route_preset", "路由预设", "Route preset"),
-    // 预设说明：逐条解释当前预设到底做什么（采集源 / 发送方向 / 对端声音默认输出）。
+    ("capture_source", "采集源：", "Capture source:"),
+    ("source_mic", "麦克风", "Microphone"),
+    ("source_loopback", "系统输出（loopback）", "System output (loopback)"),
     (
-        "preset_desc_mic_to_virtual_mic",
-        "采集本机麦克风（可选 AEC 消除对端回放），发送给对端；对端声音默认写入虚拟麦克风。",
-        "Captures the local microphone (optional AEC) and sends it to the peer; peer audio goes to a virtual microphone by default.",
+        "loopback_hint",
+        "采集系统正在播放的声音（Windows: WASAPI loopback；Linux: PipeWire monitor）。",
+        "Captures what the system is playing (Windows: WASAPI loopback; Linux: PipeWire monitor).",
     ),
+    ("local_capture", "本机采集", "Local capture"),
     (
-        "preset_desc_mic_to_speaker",
-        "采集本机麦克风（可选 AEC 消除对端回放），发送给对端；对端声音默认从扬声器播放。",
-        "Captures the local microphone (optional AEC) and sends it to the peer; peer audio is played on the speakers by default.",
+        "capture_dest_hint",
+        "勾选这份声音要推给哪些客户端（服务端可随时增删，不影响已建立的连接）。",
+        "Tick the clients this audio is forwarded to; changes apply live without reconnecting.",
     ),
-    (
-        "preset_desc_speaker_to_virtual_mic",
-        "采集系统正在播放的声音（loopback）发送给对端；对端声音默认写入虚拟麦克风。",
-        "Captures system playback (loopback) and sends it to the peer; peer audio goes to a virtual microphone by default.",
-    ),
-    (
-        "preset_desc_speaker_to_speaker",
-        "采集系统正在播放的声音（loopback）发送给对端；对端声音默认从扬声器播放。",
-        "Captures system playback (loopback) and sends it to the peer; peer audio is played on the speakers by default.",
-    ),
-    (
-        "preset_desc_local_loopback",
-        "本机自测：麦克风采集后发送给对端，对端声音从扬声器播放（不写入虚拟麦克风）。",
-        "Local self test: microphone audio is sent to the peer and peer audio is played on the speakers (no virtual microphone).",
-    ),
-    (
-        "preset_desc_network_to_virtual_mic",
-        "纯接收：只把对端声音写入虚拟麦克风；本机不点「开始采集」就不会向外发送麦克风。",
-        "Receive only: peer audio is written to a virtual microphone; nothing is sent unless you press \"Start capture\".",
-    ),
+    ("clients", "客户端", "Clients"),
+    ("no_clients", "当前没有客户端连接。", "No client connected yet."),
+    ("client_label", "客户端", "client"),
+    ("client_destination", "去向：", "destination:"),
+    ("dest_local_output", "本机输出", "local output"),
+    ("dest_forward_to", "转发给", "forward to"),
+    ("all_clients", "所有客户端", "all clients"),
+    ("echo_client", "回声测试客户端：", "Echo test client:"),
     ("input_device", "采集设备（麦克风）", "Capture device (microphone)"),
-    ("output_device", "输出设备（扬声器）", "Output device (speakers)"),
+    ("output_device", "输出设备（扬声器 / 虚拟麦克风）", "Output device (speakers / virtual mic)"),
     ("no_input_device", "<无输入设备>", "<no input device>"),
     ("no_output_device", "<无输出设备>", "<no output device>"),
     ("refresh_devices", "刷新设备", "Refresh devices"),
-    ("output_endpoint", "对端声音输出：", "Peer audio output:"),
+    ("output_endpoint", "本机输出：", "Local output:"),
     (
         "write_virtual_mic",
-        "写入虚拟麦克风（把对端声音当作麦克风给其他应用）",
-        "Write to a virtual microphone (expose peer audio as a microphone)",
+        "写入虚拟麦克风（把收到的声音当作麦克风给其他应用）",
+        "Write to a virtual microphone (expose received audio as a microphone)",
     ),
-    ("virtual_mic_device", "虚拟麦克风设备：", "Virtual microphone device:"),
     (
         "virtual_mic_unavailable",
         "当前平台/环境不能写入虚拟麦克风（已改用扬声器输出）：",
         "A virtual microphone is not available here (falling back to speakers):",
     ),
-    ("virtual_mic_enabled_hint", "对端声音写入所选虚拟麦克风，扬声器输出关闭。", "Peer audio goes to the selected virtual microphone; speakers stay silent."),
+    ("virtual_mic_enabled_hint", "收到的声音写入所选虚拟麦克风，扬声器输出关闭。", "Received audio goes to the selected virtual microphone; speakers stay silent."),
     ("echo_cancellation", "回声消除", "Echo cancellation"),
     ("enable_aec", "启用 AEC（远端参考信号）", "Enable AEC (far-end reference)"),
     ("backend_cpu", "CPU（NLMS / LocalVQE CPU）", "CPU (NLMS / LocalVQE CPU)"),
@@ -261,21 +250,5 @@ mod tests {
     fn toggle_flips_language() {
         assert_eq!(Lang::Zh.toggle(), Lang::En);
         assert_eq!(Lang::En.toggle(), Lang::Zh);
-    }
-
-    #[test]
-    fn every_preset_has_a_description() {
-        // 每个路由预设都要有中英说明，界面上才能解释清楚它做什么。
-        for key in [
-            "preset_desc_mic_to_virtual_mic",
-            "preset_desc_mic_to_speaker",
-            "preset_desc_speaker_to_virtual_mic",
-            "preset_desc_speaker_to_speaker",
-            "preset_desc_local_loopback",
-            "preset_desc_network_to_virtual_mic",
-        ] {
-            assert_ne!(t(Lang::Zh, key), key, "{key} has no Chinese text");
-            assert_ne!(t(Lang::En, key), key, "{key} has no English text");
-        }
     }
 }

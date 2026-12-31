@@ -1,7 +1,12 @@
-﻿//! Tokio UDP bridge isolating network I/O from the audio pipeline threads.
+//! Tokio UDP bridge isolating network I/O from the audio pipeline threads.
+//!
+//! 服务端（`listen`）可以在同一个端口上同时接入多个客户端：每个 `Hello` 分配一个
+//! `ClientId`（1..=65535），并通过 `HelloAck` 报文头的 `stream_id` 下发。上行音频用
+//! `stream_id = ClientId` 区分来源，下行音频由 `OutboundAudio::target` 指定收件客户端。
 
 use micweave_core::{Error, Result, TransportConfig, TransportRole};
 use micweave_transport::{FrameType, Packet, UdpEndpoint};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -9,8 +14,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 
+/// 服务端给客户端分配的编号（1..=65535）。`0` 保留给「对端是服务端」。
+pub type ClientId = u16;
+
+/// 客户端视角里服务端的编号：客户端只连一个服务端，用固定编号表示它。
+pub const SERVER_PEER: ClientId = 0;
+
 #[derive(Debug, Clone)]
 pub struct OutboundAudio {
+    /// 收件客户端；`None` = 发给所有已配对客户端（客户端角色时只有服务端一个对端）。
+    pub target: Option<ClientId>,
+    /// 下行流的编号（服务端按「源」分配）；客户端角色由网桥改写成本端 ClientId。
+    pub stream_id: u16,
     pub seq: u32,
     pub timestamp: u64,
     pub frame_type: FrameType,
@@ -19,6 +34,10 @@ pub struct OutboundAudio {
 
 #[derive(Debug, Clone)]
 pub struct InboundPacket {
+    /// 发送方编号：服务端视角是客户端 id；客户端视角是 [`SERVER_PEER`]。
+    pub peer: ClientId,
+    /// 发送方使用的流编号（服务端视角等于该客户端的 `ClientId`）。
+    pub stream: u16,
     pub seq: u32,
     pub timestamp: u64,
     pub frame_type: FrameType,
@@ -46,14 +65,13 @@ impl NetworkCounters {
 #[derive(Clone)]
 pub struct OutboundSender {
     tx: tokio_mpsc::Sender<OutboundAudio>,
-    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl OutboundSender {
     pub fn send(&self, msg: OutboundAudio) -> bool {
         if self.tx.try_send(msg).is_err() {
-            self.dropped
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
             false
         } else {
             true
@@ -61,24 +79,88 @@ impl OutboundSender {
     }
 }
 
+/// 已配对客户端的只读快照（界面用）。
+#[derive(Debug, Clone)]
+pub struct ClientSnapshot {
+    pub id: ClientId,
+    pub addr: String,
+    pub name: Option<String>,
+    /// 该客户端自会话开始累计收发的负载字节数。
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ClientRecord {
+    id: ClientId,
+    addr: SocketAddr,
+    name: Option<String>,
+    last_rx: Instant,
+    tx_bytes: u64,
+    rx_bytes: u64,
+}
+
+impl ClientRecord {
+    fn new(id: ClientId, addr: SocketAddr, name: Option<String>) -> Self {
+        Self {
+            id,
+            addr,
+            name,
+            last_rx: Instant::now(),
+            tx_bytes: 0,
+            rx_bytes: 0,
+        }
+    }
+
+    fn snapshot(&self) -> ClientSnapshot {
+        ClientSnapshot {
+            id: self.id,
+            addr: self.addr.to_string(),
+            name: self.name.clone(),
+            tx_bytes: self.tx_bytes,
+            rx_bytes: self.rx_bytes,
+        }
+    }
+}
+
+type Registry = Arc<Mutex<BTreeMap<ClientId, ClientRecord>>>;
+
 pub struct NetworkBridge {
     pub outbound: OutboundSender,
     pub inbound: Option<Receiver<InboundPacket>>,
     pub local_addr: SocketAddr,
-    /// Authenticated peer; `None` while a listener waits for (or has lost) its client.
-    peer: Arc<Mutex<Option<SocketAddr>>>,
+    /// 当前已配对的客户端（服务端角色）或服务端（客户端角色，编号 [`SERVER_PEER`]）。
+    clients: Registry,
     /// Role this endpoint actually played (`listen` = server, `connect` = client).
     pub role: &'static str,
-    pub dropped_outbound: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// 本端在服务端侧登记的编号（客户端角色由握手得到；服务端为 `0`）。
+    pub self_id: ClientId,
+    pub dropped_outbound: Arc<AtomicU64>,
     pub counters: Arc<NetworkCounters>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl NetworkBridge {
-    /// Current peer address; `None` when a listener has no authenticated client right now.
+    /// 已配对的客户端列表（按编号排序）。
+    pub fn clients(&self) -> Vec<ClientSnapshot> {
+        match self.clients.lock() {
+            Ok(guard) => guard.values().map(|c| c.snapshot()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 客户端数量（服务端视角）。
+    pub fn client_count(&self) -> usize {
+        self.clients.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// 第一个已配对客户端的地址；`None` 表示当前没有对端。
     pub fn peer_addr(&self) -> Option<SocketAddr> {
-        self.peer.lock().ok().and_then(|p| *p)
+        self.clients
+            .lock()
+            .ok()
+            .and_then(|g| g.values().next().map(|c| c.addr))
     }
 
     /// Whether a peer is currently paired (drives the `connected` status flag).
@@ -88,9 +170,15 @@ impl NetworkBridge {
 
     /// Address shown in the UI: the live peer, or `waiting` when a listener is alone again.
     pub fn peer_display(&self) -> String {
-        self.peer_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|| "waiting".into())
+        match self.clients.lock() {
+            Ok(guard) if guard.len() == 1 => guard
+                .values()
+                .next()
+                .map(|c| c.addr.to_string())
+                .unwrap_or_else(|| "waiting".into()),
+            Ok(guard) if guard.len() > 1 => format!("{} clients", guard.len()),
+            _ => "waiting".into(),
+        }
     }
 }
 
@@ -116,16 +204,15 @@ pub fn spawn_network_bridge(
     transport: &TransportConfig,
     stop: Arc<AtomicBool>,
 ) -> Result<NetworkBridge> {
-    let (out_tx, mut out_rx) = tokio_mpsc::channel::<OutboundAudio>(256);
-    let (in_tx, in_rx) = mpsc::sync_channel::<InboundPacket>(512);
-    let (init_tx, init_rx) =
-        mpsc::sync_channel::<Result<(SocketAddr, SocketAddr, &'static str)>>(1);
-    let dropped_outbound = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (out_tx, mut out_rx) = tokio_mpsc::channel::<OutboundAudio>(1024);
+    let (in_tx, in_rx) = mpsc::sync_channel::<InboundPacket>(1024);
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<(SocketAddr, &'static str, ClientId)>>(1);
+    let dropped_outbound = Arc::new(AtomicU64::new(0));
     let counters = Arc::new(NetworkCounters::default());
-    let peer_slot: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+    let registry: Registry = Arc::new(Mutex::new(BTreeMap::new()));
     let cfg = transport.clone();
     let thread_stop = stop.clone();
-    let thread_peer = peer_slot.clone();
+    let thread_registry = registry.clone();
     let thread_counters = counters.clone();
     let thread_dropped = dropped_outbound.clone();
     let thread = std::thread::Builder::new()
@@ -159,9 +246,11 @@ pub fn spawn_network_bridge(
                 let key = cfg.shared_key.as_ref().map(|k| k.as_bytes().to_vec());
                 let role = cfg.effective_role();
                 let mut watchdog = tokio::time::interval(Duration::from_millis(100));
+                let mut next_id: ClientId = 1;
+                let mut self_id: ClientId = 0;
 
                 // ---- handshake (interruptible: a user may stop while waiting) ----
-                let first_peer = match role {
+                match role {
                     TransportRole::Connect => {
                         let Some(raw) = cfg.peer.clone() else {
                             let _ = init_tx.send(Err(Error::Transport(
@@ -181,13 +270,18 @@ pub fn spawn_network_bridge(
                         // watchdog tick would generate a fresh nonce each time and the ack of a
                         // previous hello would then fail verification.
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                        let handshake = endpoint.connect(addr, key.as_deref(), Duration::from_secs(5));
+                        let handshake = endpoint.connect_as(
+                            addr,
+                            key.as_deref(),
+                            Duration::from_secs(5),
+                            cfg.client_name.as_deref(),
+                        );
                         tokio::pin!(handshake);
-                        loop {
+                        let assigned = loop {
                             tokio::select! {
                                 res = &mut handshake => {
                                     match res {
-                                        Ok(()) => break addr,
+                                        Ok(id) => break id,
                                         Err(e) => {
                                             let _ = init_tx.send(Err(e));
                                             return;
@@ -204,12 +298,26 @@ pub fn spawn_network_bridge(
                                     }
                                 }
                             }
+                        };
+                        self_id = if assigned == 0 { cfg.stream_id } else { assigned };
+                        // 客户端只连一个服务端，用固定编号登记，界面上显示成「服务端」。
+                        if let Ok(mut guard) = thread_registry.lock() {
+                            guard.insert(
+                                SERVER_PEER,
+                                ClientRecord::new(SERVER_PEER, addr, Some("server".into())),
+                            );
                         }
                     }
                     _ => loop {
                         tokio::select! {
-                            res = endpoint.accept(key.as_deref()) => match res {
-                                Ok(peer) => break peer,
+                            res = endpoint.accept_as(key.as_deref(), next_id) => match res {
+                                Ok((peer, name)) => {
+                                    if let Ok(mut guard) = thread_registry.lock() {
+                                        guard.insert(next_id, ClientRecord::new(next_id, peer, name));
+                                    }
+                                    next_id = next_id.wrapping_add(1).max(1);
+                                    break;
+                                }
                                 Err(e) => {
                                     let _ = init_tx.send(Err(e));
                                     return;
@@ -222,46 +330,61 @@ pub fn spawn_network_bridge(
                             }
                         }
                     },
-                };
-                if let Ok(mut slot) = thread_peer.lock() {
-                    *slot = Some(first_peer);
                 }
-                if init_tx
-                    .send(Ok((local, first_peer, role.as_str())))
-                    .is_err()
-                {
+                if init_tx.send(Ok((local, role.as_str(), self_id))).is_err() {
                     return;
                 }
-                tracing::info!(%local, peer = %first_peer, role = role.as_str(), "network bridge established");
+                tracing::info!(%local, role = role.as_str(), self_id, "network bridge established");
 
-                let stream_id = cfg.stream_id;
                 let keepalive_ms = cfg.keepalive_ms.max(100);
                 let mut ticker = tokio::time::interval(Duration::from_millis(keepalive_ms));
                 // A peer that stops sending keepalives is considered gone; the listener then
-                // waits for a fresh hello instead of blasting audio into a dead address.
+                // drops it instead of blasting audio into a dead address.
                 let peer_timeout = Duration::from_millis((keepalive_ms * 3).max(3_000));
-                let mut last_rx = Instant::now();
                 let mut ka_seq: u32 = 0;
                 loop {
                     tokio::select! {
                         outbound = out_rx.recv() => {
                             let Some(msg) = outbound else { break };
-                            let dest = thread_peer.lock().ok().and_then(|p| *p);
-                            let Some(dest) = dest else {
+                            let targets: Vec<(ClientId, SocketAddr)> = match thread_registry.lock() {
+                                Ok(guard) => match msg.target {
+                                    Some(id) => guard
+                                        .get(&id)
+                                        .map(|c| vec![(c.id, c.addr)])
+                                        .unwrap_or_default(),
+                                    None => guard.values().map(|c| (c.id, c.addr)).collect(),
+                                },
+                                Err(_) => Vec::new(),
+                            };
+                            if targets.is_empty() {
                                 thread_dropped.fetch_add(1, Ordering::Relaxed);
                                 continue;
+                            }
+                            // 客户端角色：上行流编号必须是自己被分配的 ClientId。
+                            let stream_id = if role == TransportRole::Connect {
+                                self_id
+                            } else {
+                                msg.stream_id
                             };
                             let bytes = msg.payload.len() as u64;
-                            if let Ok(packet) = Packet::new(
-                                stream_id,
-                                msg.seq,
-                                msg.timestamp,
-                                msg.frame_type,
-                                msg.payload,
-                            ) {
+                            for (id, dest) in targets {
+                                let Ok(packet) = Packet::new(
+                                    stream_id,
+                                    msg.seq,
+                                    msg.timestamp,
+                                    msg.frame_type,
+                                    msg.payload.clone(),
+                                ) else {
+                                    continue;
+                                };
                                 match endpoint.send_packet(dest, &packet).await {
                                     Ok(()) => {
                                         thread_counters.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                        if let Ok(mut guard) = thread_registry.lock() {
+                                            if let Some(record) = guard.get_mut(&id) {
+                                                record.tx_bytes += bytes;
+                                            }
+                                        }
                                     }
                                     Err(e) => tracing::debug!(error = %e, "udp send failed"),
                                 }
@@ -271,37 +394,57 @@ pub fn spawn_network_bridge(
                             let Ok((from, pkt)) = received else { continue };
                             match pkt.header.frame_type {
                                 FrameType::Hello => {
-                                    // Only a listener re-pairs. This is what makes a client
-                                    // restart work: the surviving side keeps listening instead
-                                    // of staying pinned to the old address.
-                                    if role == TransportRole::Listen
-                                        && endpoint
-                                            .handle_hello(from, &pkt.payload, key.as_deref())
-                                            .await
+                                    // 只有服务端接受握手。每个 hello 都分配（或复用）一个
+                                    // 客户端编号，因此新客户端随时能加入，不影响别人。
+                                    if role != TransportRole::Listen {
+                                        continue;
+                                    }
+                                    let existing = thread_registry.lock().ok().and_then(|g| {
+                                        g.iter()
+                                            .find(|(_, c)| c.addr == from)
+                                            .map(|(id, _)| *id)
+                                    });
+                                    let id = existing.unwrap_or(next_id);
+                                    if let Some(name) = endpoint
+                                        .handle_hello(from, &pkt.payload, key.as_deref(), id)
+                                        .await
                                     {
-                                        let switched = switch_peer(&thread_peer, Some(from));
-                                        last_rx = Instant::now();
-                                        if switched {
-                                            tracing::info!(%from, "peer paired; resetting the receive path");
-                                            reset_receive_path(&in_tx);
+                                        if existing.is_none() {
+                                            next_id = next_id.wrapping_add(1).max(1);
+                                        }
+                                        if let Ok(mut guard) = thread_registry.lock() {
+                                            let record = guard.entry(id).or_insert_with(|| {
+                                                ClientRecord::new(id, from, name.clone())
+                                            });
+                                            record.last_rx = Instant::now();
+                                            if record.name.is_none() {
+                                                record.name = name;
+                                            }
+                                        }
+                                        tracing::info!(%from, client = id, "client paired");
+                                        // 只有真正换了地址才复位接收路径：客户端握手会重发
+                                        // 同一个 hello，重复复位会让抖动缓冲一直重建。
+                                        if existing.is_none() {
+                                            reset_receive_path(&in_tx, id);
                                         }
                                     }
                                     continue;
                                 }
                                 FrameType::HelloAck | FrameType::Keepalive => {
-                                    if peer_is(&thread_peer, from) {
-                                        last_rx = Instant::now();
-                                    }
+                                    mark_seen(&thread_registry, from);
                                     continue;
                                 }
                                 FrameType::Bye => {
-                                    if !peer_is(&thread_peer, from) {
-                                        continue;
+                                    let id = thread_registry.lock().ok().and_then(|g| {
+                                        g.values().find(|c| c.addr == from).map(|c| c.id)
+                                    });
+                                    let Some(id) = id else { continue };
+                                    if let Ok(mut guard) = thread_registry.lock() {
+                                        guard.remove(&id);
                                     }
                                     if role == TransportRole::Listen {
-                                        switch_peer(&thread_peer, None);
-                                        tracing::info!(%from, "peer disconnected; waiting for a new client");
-                                        reset_receive_path(&in_tx);
+                                        tracing::info!(%from, client = id, "client said goodbye");
+                                        reset_receive_path(&in_tx, id);
                                     } else {
                                         break;
                                     }
@@ -309,14 +452,22 @@ pub fn spawn_network_bridge(
                                 }
                                 _ => {}
                             }
-                            if !peer_is(&thread_peer, from) {
-                                continue;
-                            }
-                            last_rx = Instant::now();
+                            let id = thread_registry.lock().ok().and_then(|mut g| {
+                                g.values_mut()
+                                    .find(|c| c.addr == from)
+                                    .map(|c| {
+                                        c.last_rx = Instant::now();
+                                        c.rx_bytes += pkt.payload.len() as u64;
+                                        c.id
+                                    })
+                            });
+                            let Some(id) = id else { continue };
                             thread_counters
                                 .rx_bytes
                                 .fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
                             let inbound = InboundPacket {
+                                peer: id,
+                                stream: pkt.header.stream_id,
                                 seq: pkt.header.seq,
                                 timestamp: pkt.header.timestamp,
                                 frame_type: pkt.header.frame_type,
@@ -327,35 +478,54 @@ pub fn spawn_network_bridge(
                             }
                         }
                         _ = ticker.tick() => {
-                            if let Some(dest) = thread_peer.lock().ok().and_then(|p| *p) {
+                            let stream_id = if role == TransportRole::Connect { self_id } else { cfg.stream_id };
+                            let targets: Vec<SocketAddr> = thread_registry
+                                .lock()
+                                .map(|g| g.values().map(|c| c.addr).collect())
+                                .unwrap_or_default();
+                            for dest in targets {
                                 let _ = endpoint.send_keepalive(dest, stream_id, ka_seq, 0).await;
-                                ka_seq = ka_seq.wrapping_add(1);
                             }
+                            ka_seq = ka_seq.wrapping_add(1);
                         }
                         _ = watchdog.tick() => {
                             if net_stop.load(Ordering::Relaxed) {
                                 break;
                             }
-                            if role == TransportRole::Listen
-                                && last_rx.elapsed() > peer_timeout
-                            {
-                                if switch_peer(&thread_peer, None) {
-                                    tracing::info!("peer silent; waiting for a new client");
-                                    reset_receive_path(&in_tx);
+                            if role == TransportRole::Listen {
+                                let stale: Vec<ClientId> = thread_registry
+                                    .lock()
+                                    .map(|g| {
+                                        g.values()
+                                            .filter(|c| c.last_rx.elapsed() > peer_timeout)
+                                            .map(|c| c.id)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                for id in stale {
+                                    if let Ok(mut guard) = thread_registry.lock() {
+                                        guard.remove(&id);
+                                    }
+                                    tracing::info!(client = id, "client silent; dropped");
+                                    reset_receive_path(&in_tx, id);
                                 }
-                                last_rx = Instant::now();
                             }
                         }
                     }
                 }
                 // Say goodbye so the other side can return to its waiting state immediately.
-                if let Some(peer) = thread_peer.lock().ok().and_then(|p| *p) {
-                    let _ = endpoint.send_packet(peer, &Packet::bye(stream_id)).await;
+                let stream_id = if role == TransportRole::Connect { self_id } else { cfg.stream_id };
+                let targets: Vec<SocketAddr> = thread_registry
+                    .lock()
+                    .map(|g| g.values().map(|c| c.addr).collect())
+                    .unwrap_or_default();
+                for dest in targets {
+                    let _ = endpoint.send_packet(dest, &Packet::bye(stream_id)).await;
                 }
             });
         })
         .map_err(|e| Error::Transport(format!("spawn network thread: {e}")))?;
-    let (local_addr, _peer_addr, role) = init_rx
+    let (local_addr, role, self_id) = init_rx
         .recv_timeout(Duration::from_secs(10))
         .map_err(|_| Error::Timeout)??;
     Ok(NetworkBridge {
@@ -365,8 +535,9 @@ pub fn spawn_network_bridge(
         },
         inbound: Some(in_rx),
         local_addr,
-        peer: peer_slot,
+        clients: registry,
         role,
+        self_id,
         dropped_outbound,
         counters,
         stop,
@@ -374,29 +545,20 @@ pub fn spawn_network_bridge(
     })
 }
 
-/// Replace the paired peer; returns `true` when the address actually changed.
-fn switch_peer(slot: &Arc<Mutex<Option<SocketAddr>>>, next: Option<SocketAddr>) -> bool {
-    match slot.lock() {
-        Ok(mut guard) => {
-            if *guard == next {
-                false
-            } else {
-                *guard = next;
-                true
-            }
+fn mark_seen(registry: &Registry, addr: SocketAddr) {
+    if let Ok(mut guard) = registry.lock() {
+        if let Some(record) = guard.values_mut().find(|c| c.addr == addr) {
+            record.last_rx = Instant::now();
         }
-        Err(_) => false,
     }
 }
 
-fn peer_is(slot: &Arc<Mutex<Option<SocketAddr>>>, addr: SocketAddr) -> bool {
-    slot.lock().ok().and_then(|p| *p) == Some(addr)
-}
-
-/// Tell the receive route that the stream restarted (new peer, or none): the jitter buffer has
-/// to re-anchor its sequence numbers, otherwise every packet of the new stream looks "too old".
-fn reset_receive_path(in_tx: &mpsc::SyncSender<InboundPacket>) {
+/// Tell the receive path that one client's stream restarted (re-paired or left): its jitter
+/// buffer has to re-anchor its sequence numbers, otherwise every packet looks "too old".
+fn reset_receive_path(in_tx: &mpsc::SyncSender<InboundPacket>, peer: ClientId) {
     let _ = in_tx.try_send(InboundPacket {
+        peer,
+        stream: 0,
         seq: 0,
         timestamp: 0,
         frame_type: FrameType::Hello,

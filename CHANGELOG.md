@@ -6,6 +6,52 @@
 
 首个可用版本：Rust workspace + CLI + 实时音频管线 + 传输层 + AEC 框架 + 平台虚拟声卡适配。
 
+### 本轮（2026-12-31）：多客户端「多源 × 多目的地」重构
+
+对应需求 5–11，按 `docs/multi-client-routing.md` 的 P0–P5 分阶段落地。
+
+**网络层（P0）**
+
+- 服务端（`listen`）可在同一端口同时接入**多个客户端**：每个 `Hello` 分配一个
+  `ClientId`（1..=65535），通过 `HelloAck` 的**报文头 `stream_id`** 下发——负载仍是
+  `nonce + mac`，旧客户端不受影响；`Hello` 尾部新增可选的显示名段
+  （`name_len + name`，≤31 字节），供服务端的客户端列表显示。
+- 每个客户端独立维护：地址、最后收包时间、收发字节数、抖动缓冲、Opus 解码器、下行编码器。
+  `Bye` 或 keepalive 超时只剔除该客户端，其他客户端不受影响。
+- `OutboundAudio.target` 指定收件客户端（`None` = 全部）。
+
+**会话图（P1）**
+
+- 会话从「两条固定路由」改为「多源 × 多目的地」：本机采集与每个客户端的上行音频都是源；
+  本机扬声器/虚拟麦克风与每个客户端都是目的地；源与目的地之间是可在运行时开关的转发边。
+- 转发**按独立流单播**（每个源一个 Opus 编码器），不做混音广播；本机播放侧多源按帧求和。
+- 删除「一方采集，另一方自动让位」的互斥规则：任一端随时可以采集。
+- 旧 `[[routes]]` 配置继续有效：`network` 端点展开为「所有已配对客户端」。
+
+**运行时控制与状态（P2）**
+
+- `SessionHandle::set_forward(from, to, enabled)`：即时增删转发边，不重建会话；
+  `forwards()` / `clients()` / `calibrate_with_peer(client, opts)`。
+- `StatusFile.forwards` + `network.clients[]`（`capturing / level_db / rx_frames /
+  rx_kbps / tx_kbps / destination`），网速按客户端独立统计。
+- 修复 `peer_active` 判据：之前用「接收路径运行时长」当“距上一包时间”，连续播放 1 s 后
+  就会误报对端未采集；现在按最后一包的真实时间差判断。
+
+**GUI / Android（P3/P4）**
+
+- GUI 删除「路由预设」下拉与说明，`RoutePreset` 不再被 GUI 引用；「输出设备」与
+  「虚拟麦克风」两个一模一样的下拉合并为**一份设备列表 + 用途勾选框**；新增
+  「本机采集 → 目的地多选」与「客户端面板」（每客户电平、↑/↓ 网速、去向多选、
+  转发给其他客户、回声测试客户端选择）。
+- Android 对齐：显示客户端数与每客户电平/网速，提供「本机播放」「推送本机采集」开关
+  （新增 FFI `micweave_session_set_forward`），并去掉互斥限制。
+
+**验证**
+
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace --all-targets`（192 用例）全绿。
+- 新增 e2e：一个服务端 + 两个客户端同时通话、客户端 A→B 转发、服务端采集只推给选中客户端。
+
 ### 本轮（2026-12-31）：重连、端口复用、音质与实时网速
 
 **修复**

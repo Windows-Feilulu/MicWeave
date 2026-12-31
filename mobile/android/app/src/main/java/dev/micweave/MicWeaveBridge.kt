@@ -43,6 +43,12 @@ object MicWeaveBridge {
     /** 开启/关闭本机采集并发送（「开始采集」开关）；不会重建会话，对端握手保持不变。 */
     @JvmStatic external fun setCapture(handle: Long, enabled: Boolean): Boolean
 
+    /**
+     * 开关一条转发边：`from`/`to` 用引擎状态里的名字（本机采集路由名 / `playback` /
+     * `remote:<客户端编号>`）。运行中即时生效，不重建会话。
+     */
+    @JvmStatic external fun setForward(handle: Long, from: String, to: String, enabled: Boolean): Boolean
+
     @JvmStatic external fun stopSession(handle: Long)
 
     @JvmStatic external fun destroySession(handle: Long)

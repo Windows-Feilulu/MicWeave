@@ -1,216 +1,144 @@
-# 多客户端「多源 × 多目的地」路由模型设计（待确认）
+# 多客户端「多源 × 多目的地」路由模型（已实施）
 
-> 状态：**设计稿，等用户确认后再改引擎**。对应开发需求 5–11。
-> 目标：把现在「一对一、两条固定路由」的模型换成「多个源 × 多个目的地」，
-> 同时不破坏已有的单客户端用法、CLI 与既有测试。
+> 状态：**P0–P5 已实施**（2026-12-31），对应需求 5–11。
+> 本文记录最终落地的模型、协议细节与验证方式；实施过程中对原设计稿的调整都写在
+> 「与原设计稿的差异」一节。
 
-## 1. 现状与问题
+## 1. 问题回顾
 
-当前一个会话固定包含两条路由（GUI/Android 都是如此）：
-
-```
-采集设备 → [处理链] → network
-network  → 扬声器 / 虚拟麦克风
-```
-
-由此带来四个问题：
+旧模型一个会话固定两条路由（`采集设备 → 处理链 → network`、
+`network → 扬声器 / 虚拟麦克风`），由此带来：
 
 | 编号 | 现象 | 根因 |
 |---|---|---|
-| 5 | 「路由映射 / 路由预设」这一整套概念没意义 | 预设只是替用户拼这两条固定路由 |
-| 6 | 「输出设备」与「虚拟麦克风」两个下拉框列表一模一样 | 两者都来自 `list_output_devices()`，本质是同一个列表 |
-| 7 | 客户端/服务端无法各自采集「输入设备」与「系统输出设备」 | 采集源由预设写死，不是显式选择 |
-| 8–10 | 不能把客户 1 的音频转发给客户 2，也不能为每个客户单独选播放设备 | 网络层只有**一个对端**，接收侧只允许一条 `network` 源路由 |
-| 11 | 回声测试不能指定播放设备与指定客户 | 校准只认「唯一对端 + 当前默认输出」 |
+| 5 | 「路由预设」概念没意义 | 预设只是替用户拼这两条固定路由 |
+| 6 | 「输出设备」与「虚拟麦克风」两个下拉列表一模一样 | 两者都来自 `list_output_devices()` |
+| 7 | 不能分别采集「输入设备」与「系统输出设备」 | 采集源由预设写死 |
+| 8–10 | 不能把客户 1 的音频转给客户 2，也不能为每个客户单独选播放设备 | 网络层只有一个对端 |
+| 11 | 回声测试不能指定客户与设备 | 校准只认「唯一对端 + 默认输出」 |
 
-## 2. 目标能力 → 模型映射
+## 2. 落地的模型
 
-| 需求 | 模型里的表达 |
-|---|---|
-| 7 任一端的采集源可选输入设备或系统输出设备 | `Source{ kind: mic \| loopback, device }` |
-| 8 客户 1 → 客户 2 转发，由客户 2 决定写输入还是输出 | 服务端 `Forward{ from: remote:1, to: remote:2 }`；客户 2 本机 `Forward{ from: remote:server, to: speaker \| virtual_mic }` |
-| 9 服务端自采集并转发给指定客户 | 服务端 `Forward{ from: mic, to: remote:N }` |
-| 10 服务端为每个正在采集的客户单独选播放设备 | 服务端 `Forward{ from: remote:N, to: <本机设备> }`（每个客户一条） |
-| 11 回声测试指定客户与播放设备 | `calibrate(client: ClientId, output_device: String)` |
-
-关键点：**设备永远由「本端」决定**。服务端只能决定「这段音频转发给哪个客户端」，
-不能远程改客户的设备；客户收到音频后按自己界面上的选择写入输入（虚拟麦克风）或输出（扬声器）。
-
-## 3. 数据模型（会话内运行时）
+会话内部是一张图，边（`ForwardEdge`）可在运行时开关：
 
 ```text
-Source                         Sink
-├ id: SourceId                ├ id: SinkId
-├ Mic{ device }               ├ Speaker{ device }        # 真实输出设备
-├ Loopback{ device }          ├ VirtualMic{ device }     # 虚拟设备（写入端）
-└ Remote{ client: ClientId }  └ Remote{ client: ClientId }# 编码后单播给该客户
-
-Forward { from: SourceId, to: SinkId, processing: Vec<ProcessingConfig>, gain_db: f32 }
-
-Client {
-  id: ClientId,                 # 服务端在 HelloAck 里分配，1..=65535
-  addr: SocketAddr,
-  name: Option<String>,         # 客户端自报显示名
-  capturing: bool,              # 是否正在发音频（按 last_packet 判定）
-  level_db: f32, rx_kbps: f32,  # 界面用
-}
+本机采集（麦克风 / 系统回放） ─┐
+客户端 1 的上行音频 ───────────┼─▶ 目的地：本机扬声器 / 虚拟麦克风 / 指定客户端
+客户端 2 的上行音频 ───────────┘
 ```
 
-约束：
+命名规则（`from` / `to` 都用字符串，界面与 FFI 直接使用）：
 
-- 一个 `Source` 只打开一次硬件（不管有几条 `Forward`），编解码按「目的地种类」复用：
-  本机 `Sink` 用 PCM，`Remote` 用 Opus。
-- 每个客户端最多一条上行流 → `ClientId` 等价于 `stream_id`。
-- `Forward` 是幂等集合，运行时增删；同 `(from, to)` 只保留一条。
-- AEC 参考信号 = **本机所有发往 `Speaker` 目的地的音频混音**（`PlaybackMixBus`），
-  每个采集源各自持有 AEC 阶段；写到虚拟麦克风的音频**不**进参考（不会被喇叭放出来）。
-
-## 4. 配置 schema（v2，向后兼容 v1）
-
-```toml
-[session]
-name = "desk"
-sample_rate = 48000
-channels = 1
-frame_ms = 20
-
-[transport]
-bind = "0.0.0.0:47777"
-role = "listen"          # listen = 服务端；connect = 客户端（配 peer）
-
-[[source]]
-id = "mic"
-kind = "mic"             # device 省略 = 系统默认输入
-
-[[source]]
-id = "desktop"
-kind = "loopback"        # 系统输出（Windows: WASAPI loopback）
-
-[[sink]]
-id = "headset"
-kind = "speaker"
-device = "..."           # 省略 = 默认输出
-
-[[sink]]
-id = "vcable"
-kind = "virtual_mic"     # 只写入，不播放
-
-# 本机采集 → 转发给客户 2
-[[forward]]
-from = "mic"
-to = ["remote:2"]
-processing = ["aec"]
-
-# 客户 1 的声音 → 本机耳机
-[[forward]]
-from = "remote:1"
-to = ["headset"]
-
-# 客户 1 的声音 → 再转发给客户 2（客户 2 自己决定写输入还是输出）
-[[forward]]
-from = "remote:1"
-to = ["remote:2"]
-```
-
-兼容策略：
-
-- 旧的 `[[routes]]`（`source = { kind = ... }` 形式）继续解析，内部转换为等价的
-  `source/sink/forward`（`network` → `remote:*`，单客户端时 `*` 唯一）。
-  已有 CLI 用例、`session_e2e` 测试、Android `buildConfig()` 都不需要改。
-- `route_preset` 概念**从 GUI 删除**；`micweave-cli` 的 `presets` 子命令先保留并标注
-  `obsolete`（CLI 不是发布物），避免一次性删掉文档里所有引用；下一版删除。
-- `micweave_core::RoutePreset` / `config_from_presets` 保留一个版本（测试与 CLI 用），
-  但 GUI 不再依赖。
-
-## 5. 协议改动（v1 → v2，兼容 v1 客户端）
-
-`stream_id` 就是 `ClientId`（协议里已有这个字段，见 [protocol.md](protocol.md)）：
-
-- `Hello` 载荷扩展：`nonce(16) | mac(32，可选) | name_len(1) | name(≤31)`，
-  旧实现只读前 16/48 字节，因此旧端仍可握手。
-- `HelloAck` 载荷扩展：`nonce | mac | client_id(2)`；旧客户端忽略尾部。
-- 服务端为每个客户端**各自维护**：`peer addr`、`last_rx`、抖动缓冲、Opus 解码器、下行 Opus 编码器。
-- 断开语义（本次已实现的部分）：对端 `Bye` 或 keepalive 超时后，服务端**回到等待状态**并
-  接受新的 `Hello` 重新配对；一个客户端的进出不影响其他客户端。
-- 不做远程设备控制帧：设备选择只在本端界面生效（避免隐私与权限问题）。
-  如果后续要「服务端统一下发播放设备」，再引入 `Control` JSON 帧（预留）。
-
-## 6. 引擎改动
-
-新增（不改 `AudioSource`/`AudioSink`/`ProcessingStage` trait）：
-
-```
-SessionGraph {
-    sources: HashMap<SourceId, SourceNode>,   // 采集/解码 + AEC
-    sinks:   HashMap<SinkId, SinkNode>,       // 播放/编码/单播
-    forwards: Vec<Forward>,
-    playback_mix: PlaybackMixBus,             // 本机 Speaker 混音 + AEC 参考
-}
-```
-
-`SessionHandle` 新增运行时接口：
-
-```
-clients() -> Vec<ClientInfo>
-set_forward(from, to, enabled)          // 增删转发
-set_source_device(id, device)
-set_sink_device(id, device)
-calibrate(client: Option<ClientId>, output_device: Option<String>)
-```
-
-`StatusFile` 扩展：
-
-```json
-"clients": [
-  {"id": 1, "addr": "192.168.1.7:51234", "name": "phone", "capturing": true,
-   "level_db": -38.2, "rx_kbps": 48.3, "tx_kbps": 0.0, "destination": "headset"}
-]
-```
-
-旧的 `routes` 数组继续输出（映射为「源→目的地」条目），避免 GUI/Android 旧版本解析失败。
-
-## 7. GUI / Android 改动（需求 5、6、10）
-
-删除：
-
-- 「路由预设」下拉框与说明、`RoutePreset` 依赖；
-- 「输出设备」和「虚拟麦克风」两个重复下拉。
-
-新增左侧两个面板：
-
-```
-本机采集
-  ├ 采集源：[系统输出（loopback）| 麦克风 <设备>]
-  ├ 目的地：multi-select [ 本机耳机 / 虚拟麦克风 CABLE / 客户 2 ]
-  └ AEC 开关（参考 = 本机播放混音）
-
-客户端（服务端才显示）
-  ├ #1 192.168.1.7  phone  采集 -38 dBFS  ↓48 kbps
-  │    去向：[ 不转发 | 本机耳机 | 虚拟麦克风 | 客户 2 ]
-  ├ #2 ...
-  └ 回声测试：客户 [ #1 ] · 播放设备 [ 耳机 ]  → 测量
-```
-
-Android 端同样只保留一份「设备」下拉：本机采集源 + 本端目的地，并列出已连接客户的数量。
-
-## 8. 分阶段实施（每阶段结束跑全量测试）
-
-| 阶段 | 内容 | 验收 |
+| 角色 | 名字 | 例子 |
 |---|---|---|
-| P0 | 网络层多客户端：`stream_id = ClientId`、多 peer 状态、每客户独立抖动缓冲/编解码 | 新 e2e：一个服务端 + 两个客户端同时通话 |
-| P1 | 引擎 `SessionGraph`（源/目的地/转发），旧 `[[routes]]` 自动转换 | 既有 187 个测试全绿 + 新增转发测试（客户1→客户2） |
-| P2 | `SessionHandle` 运行时 API + `StatusFile.clients` + 实时网速/电平按客户展示 | 状态 JSON 用例 |
-| P3 | GUI 改造（删预设、单设备列表、客户端面板） | 手工冒烟 + 截图 |
-| P4 | Android UI 对齐（客户列表、目的地选择） | 模拟器冒烟（真机听感待人工） |
-| P5 | 回声测试按客户/设备 | `calibrate` 单元测试 + 双进程实测 |
+| 源：本机采集 | 路由名 | `capture-to-network` |
+| 源：客户端声音 | `remote:<ClientId>` | `remote:2` |
+| 目的地：本机输出 | 播放路由名 | `playback` |
+| 目的地：客户端 | `remote:<ClientId>` | `remote:3` |
 
-## 9. 待确认的问题
+- **设备永远由本端决定**：服务端只能决定「这段音频转给谁」，不能远程改客户端的设备；
+  客户端收到音频后按自己的界面选择扬声器或虚拟麦克风，也可以整个关掉。
+- 每个源只有一个 Opus 编码器：同一帧编码一次，**按独立流单播**给若干客户端，
+  不做混音广播（需求 4）。客户端把所有下行流各自解码后在本机播放侧求和。
+- 本机播放侧多源按帧求和（`SinkNode::mix`），写完设备后按 `level_db` 上报电平。
+- 一个源只打开一次硬件（不管有几条转发边）；AEC 参考信号仍是系统回环（`aec.use_loopback_reference`）。
 
-1. **互斥规则**：现在还保留「一方开始采集，另一方自动让位」的约束。多客户端下建议改为
-   **完全自由**（任何一端随时可采集），否则客户 2 无法在客户 1 采集时也采集。
-2. **转发目的地语义**：按本设计，服务端只能选「转发给哪个客户」，客户自己的设备由客户选。
-   是否需要「服务端远程指定客户播放设备」？
-3. **预设清理力度**：GUI 全删（本文档默认），CLI 的 `presets` 是否也立刻删除？
-   （CLI 不是发布物，删除不影响用户。）
-4. **服务端是否需要「混音后统一广播」**：即客户 1 + 服务端麦克风混成一路给所有客户，
-   还是保持「每个源独立转发」（本文档按独立转发设计）。独立转发更灵活，但带宽随转发条数线性增长。
+## 3. 协议
+
+`stream_id` 的双重含义（报文头字段复用，不需要新版本号）：
+
+- **客户端 → 服务端**：`stream_id = ClientId`（服务端在上行方向上用它区分来源）。
+- **服务端 → 客户端**：`stream_id` 标识「哪一路音频」——本机采集路由 `1 + 源索引`，
+  被转发的客户端流 `0x1000 + ClientId`。客户端按 `(对端, stream_id)` 各建一套抖动缓冲与解码器。
+
+握手扩展（向后兼容）：
+
+- `Hello` 负载：`nonce(16) | mac(32，可选) | name_len(1) | name(≤31)`；旧实现只比较固定
+  长度的前缀，因此带名称的 `Hello` 遇到旧服务端仍可用。
+- `HelloAck` 负载不变（`nonce | mac`），**`ClientId` 放在报文头的 `stream_id`** 里下发；
+  旧客户端忽略该字段（它只校验负载），因此不在协议版本上做破坏性变更。
+- 服务端对每个客户端独立维护：地址、最后收包时间、抖动缓冲、Opus 解码器、下行编码器。
+- `Bye` 或 keepalive 超时（`3 × keepalive_ms`，最少 3 s）只剔除**该**客户端，
+  其余客户端与会话本身继续运行。
+
+## 4. 配置
+
+**没有引入 schema v2**：旧的 `[[routes]]` 语义原样保留，`network` 端点展开为
+「所有已配对客户端」，因此 CLI、`session_e2e` 与 Android `buildConfig()` 都不用改。
+
+- `mic → network`：本机采集默认推给所有客户端（可运行时按客户关闭）。
+- `network → speaker/virtual_mic`：所有客户端的声音默认写到该目的地（可运行时按客户改去向
+  或关闭）。
+- `local → local`：源与目的地同名直连。
+- 客户端 → 客户端的转发（需求 8）没有配置项，只能由服务端在运行时增删——这是有意的：
+  它属于「服务端指定哪路音频去哪」的运行时决策。
+
+GUI 侧固定生成两条路由：`capture-to-network`（采集源 + 可选 AEC）与 `playback`
+（网络 → 本机设备）。Android 同样使用这两个名字。
+
+## 5. 引擎实现
+
+```rust
+SessionControl { capture, version, edges: Mutex<BTreeMap<(String,String),bool>>, tap_client }
+Graph {
+    sources: Vec<SourceNode>,                  // 本机采集 + AEC
+    sinks:   Vec<SinkNode>,                    // 本机播放/写入 + 混音
+    remotes: BTreeMap<(ClientId,u16), RemoteIn>, // 每个客户端流的抖动缓冲与解码器
+    outs:    BTreeMap<String, RemoteOut>,      // 每个源一条下行 Opus 流
+    routes:  Vec<RouteView>,                   // 状态文件里的路由视图
+}
+Routing { local: HashMap<String,Dests>, remote: HashMap<ClientId,Dests>, labels, edges }
+```
+
+- 会话线程每 tick 检查 `SessionControl::version`（以及客户端集合），只有变化时才重建
+  `Routing`，音频路径上没有锁；界面开关即时生效。
+- `Dests { sinks: Vec<usize>, clients: BTreeSet<ClientId> }`：一个源可以去多个本机目的地
+  和多个客户端。
+- 状态：`StatusFile.forwards` 列出全部边（含关闭的），`network.clients[]` 给出
+  `capturing / level_db / rx_frames / rx_kbps / tx_kbps / destination`。
+
+## 6. 界面
+
+GUI（`micweave-gui`）：
+
+- 删除「路由预设」下拉与全部预设说明；`RoutePreset` 不再被 GUI 引用。
+- 「输出设备」与「虚拟麦克风」合并成**一份设备列表 + 一个用途勾选框**。
+- 「本机采集」面板：采集源（麦克风 / 系统输出）+ 目的地多选（每个客户端一个勾选框）。
+- 「客户端」面板：每客户一行（`#id 名字 (地址)`、电平条、↑/↓ kbit/s），
+  「去向」多选 = 本机输出 + 转发给其他客户端；「回声测试客户端」下拉。
+
+Android（`mobile/android`）：
+
+- 显示客户端数、每客户电平与网速；
+- 每客户两个开关：「本机播放」`remote:N → playback`、「推送本机采集」
+  `capture-to-network → remote:N`（新增 FFI `micweave_session_set_forward`）；
+- 去掉「对端在采集就禁用本机采集」的互斥限制。
+
+## 7. 验证
+
+| 阶段 | 验收 | 结果 |
+|---|---|---|
+| P0 | 一个服务端 + 两个客户端同时通话 | `session_e2e::one_server_serves_two_clients_at_the_same_time` ✅ |
+| P1 | 客户 1 → 客户 2 转发；服务端采集只推给选中客户 | `session_e2e::server_relays_one_clients_audio_to_another`、`server_capture_goes_only_to_the_selected_clients` ✅ |
+| P1 | 既有 187 个用例全绿 | 全量 192 用例通过 ✅ |
+| P2 | `forwards` / `clients[]` 状态 | 上述 e2e 用例断言 `rx_frames`、`clients.len()`、`destination` ✅ |
+| P3/P4 | GUI / Android 冒烟 | GUI 编译通过并在两个 Windows 进程上跑通；Android APK 构建与签名校验通过 ✅ |
+| P5 | 按客户回声测试 | `calibrate_with_peer(Some(client))` 只采信该客户回传的音频；真实听感需真机，未验证 ⚠️ |
+
+## 8. 与原设计稿的差异
+
+1. **没有 `[[source]]/[[sink]]/[[forward]]` v2 配置**：改为「路由即节点 + 运行时边」，
+   旧配置零改动，少一层迁移与兼容代码。
+2. **`HelloAck` 的 `ClientId` 走报文头**而不是负载尾部：这样 `HelloAck` 负载长度不变，
+   旧客户端校验（要求固定长度）也不会失败。
+3. **客户端不区分下行流语义**：所有收到的流都混合后送到本端选定的设备，
+   不需要协议级的「流描述」帧。
+4. **`presets` 子命令保留**：CLI 不是发布物，删除它不影响用户，但会牵动文档引用；
+   下个版本再清理（GUI 已完全不依赖）。
+
+## 9. 已知限制
+
+- 没有 NAT 穿透，跨公网需端口映射或隧道（与之前一致）。
+- 服务端的「每个客户端一个播放设备」通过**给每个客户单独选目的地**实现；同一客户端
+  同时收多路流时会在本机混音，不做分轨播放。
+- 真实手机上多客户端 + 回声校准的听感仍需人工验收（本环境无真机、无回放设备）。
