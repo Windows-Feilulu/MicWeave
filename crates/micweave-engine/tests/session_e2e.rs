@@ -30,6 +30,14 @@ fn options(config: Config) -> SessionOptions {
     SessionOptions::new(config, status_path(&tag))
 }
 
+/// 合成端点：不打开真实声卡（CI runner 上没有音频设备），
+/// `mic` 变正弦源、`virtual_mic`/`speaker` 变空 sink，只保留网络收发与编解码。
+fn synthetic_options(config: Config) -> SessionOptions {
+    let mut opts = options(config);
+    opts.synthetic = true;
+    opts
+}
+
 #[test]
 fn network_session_pair_delivers_audio_end_to_end() {
     let port = free_udp_port();
@@ -76,9 +84,9 @@ fn network_session_pair_delivers_audio_end_to_end() {
     }
 
     // The receiver blocks in the UDP accept until the sender's hello arrives.
-    let recv = SessionHandle::spawn(options(recv_cfg)).unwrap();
+    let recv = SessionHandle::spawn(synthetic_options(recv_cfg)).unwrap();
     std::thread::sleep(Duration::from_millis(300));
-    let send = SessionHandle::spawn(options(send_cfg)).unwrap();
+    let send = SessionHandle::spawn(synthetic_options(send_cfg)).unwrap();
     std::thread::sleep(Duration::from_millis(2_200));
 
     let send_report = send.shutdown().unwrap();

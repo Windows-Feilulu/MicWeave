@@ -130,6 +130,15 @@
 
 ### 修复
 
+- **CI（测试）**：`network_session_pair_delivers_audio_end_to_end` 之前用真实默认输入设备，
+  runner 没有声卡会报 `Device("default input config: ... no longer available")`；
+  改为用新增的 `synthetic_options()`（`SessionOptions.synthetic = true`），
+  `mic` 走正弦源、`virtual_mic` 走空 sink，只保留网络收发与编解码，无声卡环境可稳定通过。
+- **CI（macOS）**：`audiopus_sys` 用 autotools 构建 libopus，macOS runner 没有 `autoreconf`
+  导致 `autogen.sh: line 14: autoreconf: command not found`；macOS job 增加
+  `brew install autoconf automake libtool`（Linux job 的镜像自带 autotools，保持不变）。
+- **依赖清理**：`micweave-core` 声明了未使用的 `tracing`，删掉以消除 warning。
+
 - **CI（ubuntu clippy）**：`micweave-gui` 的 `eframe` 关闭了默认 feature，Linux 下 winit
   报 `compile_error!("The platform ... is not supported by winit")`；
   显式打开 `x11`/`wayland`。
