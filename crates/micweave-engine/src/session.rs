@@ -115,7 +115,7 @@ pub struct NetworkStatus {
     pub clients: Vec<ClientStatus>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AecStatus {
     pub enabled: bool,
     pub bypassed: bool,
@@ -127,6 +127,34 @@ pub struct AecStatus {
     pub delay_ms: f64,
     /// Live ERLE estimate in dB once the canceller has processed frames.
     pub erle_db: Option<f32>,
+    /// ERLE 的最小 / 最大 / 均值（dB），诊断报告用来判断「收敛了没有」。
+    #[serde(default)]
+    pub erle_min_db: Option<f32>,
+    #[serde(default)]
+    pub erle_max_db: Option<f32>,
+    #[serde(default)]
+    pub erle_mean_db: Option<f32>,
+    /// 参与统计的 ERLE 样本数（AEC hop 数）。
+    #[serde(default)]
+    pub erle_samples: u64,
+    /// 最近一帧远端参考电平（dBFS）。
+    #[serde(default)]
+    pub reference_level_db: Option<f32>,
+    /// 参考信号里全静音帧的占比（0..=1）。接近 1 说明对端根本在放空。
+    #[serde(default)]
+    pub reference_silent_ratio: f64,
+    /// 最近一帧麦克风电平（dBFS，进 AEC 之前）。
+    #[serde(default)]
+    pub mic_level_db: Option<f32>,
+    /// 是否真的收到过有声音的远端参考（false = 整条 AEC 在透传）。
+    #[serde(default)]
+    pub reference_seen: bool,
+    /// 当前是否在真正跑 AEC 处理（false = 无参考透传）。
+    #[serde(default)]
+    pub processing: bool,
+    /// AEC 已处理的 hop 数。
+    #[serde(default)]
+    pub hops: u64,
 }
 
 /// 一条「源 → 目的地」转发边。
@@ -1655,7 +1683,7 @@ fn empty_report(cfg: &Config) -> SessionReport {
             backend: "not started".into(),
             algorithmic_latency_ms: 0.0,
             delay_ms: cfg.aec.delay_ms,
-            erle_db: None,
+            ..AecStatus::default()
         },
         pipeline: empty_diagnostics(cfg.session.frame_ms),
     }
@@ -2015,23 +2043,54 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         });
     }
 
-    let build_aec_status = || AecStatus {
-        enabled: cfg.aec.enabled,
-        bypassed: cfg.aec.bypass,
-        backend: match (&aec_runtime, cfg.aec.enabled) {
-            (Some(rt), _) => rt.backend.clone(),
-            (None, true) => "configured (no route uses aec)".into(),
-            (None, false) => "disabled".into(),
-        },
-        algorithmic_latency_ms: aec_runtime
+    let build_aec_status = || {
+        let stats = aec_runtime
             .as_ref()
-            .map(|rt| rt.algorithmic_latency_ms)
-            .unwrap_or(0.0),
-        delay_ms: aec_runtime
-            .as_ref()
-            .map(|rt| rt.delay_ms)
-            .unwrap_or(cfg.aec.delay_ms),
-        erle_db: aec_runtime.as_ref().and_then(|rt| rt.telemetry.erle_db()),
+            .and_then(|rt| rt.telemetry.erle_stats());
+        AecStatus {
+            enabled: cfg.aec.enabled,
+            bypassed: cfg.aec.bypass,
+            backend: match (&aec_runtime, cfg.aec.enabled) {
+                (Some(rt), _) => rt.backend.clone(),
+                (None, true) => "configured (no route uses aec)".into(),
+                (None, false) => "disabled".into(),
+            },
+            algorithmic_latency_ms: aec_runtime
+                .as_ref()
+                .map(|rt| rt.algorithmic_latency_ms)
+                .unwrap_or(0.0),
+            delay_ms: aec_runtime
+                .as_ref()
+                .map(|rt| rt.delay_ms)
+                .unwrap_or(cfg.aec.delay_ms),
+            erle_db: stats.map(|s| s.last_db),
+            erle_min_db: stats.map(|s| s.min_db),
+            erle_max_db: stats.map(|s| s.max_db),
+            erle_mean_db: stats.map(|s| s.mean_db),
+            erle_samples: stats.map(|s| s.samples).unwrap_or(0),
+            reference_level_db: aec_runtime
+                .as_ref()
+                .and_then(|rt| rt.telemetry.reference_level_db()),
+            reference_silent_ratio: aec_runtime
+                .as_ref()
+                .map(|rt| rt.telemetry.reference_silent_ratio())
+                .unwrap_or(0.0),
+            mic_level_db: aec_runtime
+                .as_ref()
+                .and_then(|rt| rt.telemetry.mic_level_db()),
+            reference_seen: aec_runtime
+                .as_ref()
+                .map(|rt| rt.telemetry.reference_seen())
+                .unwrap_or(false),
+            processing: aec_runtime
+                .as_ref()
+                .map(|rt| rt.telemetry.processing())
+                .unwrap_or(false),
+            hops: aec_runtime
+                .as_ref()
+                .map(|rt| rt.telemetry.hops())
+                .unwrap_or(0),
+        }
     };
 
     let tick_period = Duration::from_millis(2);
@@ -2333,15 +2392,120 @@ fn stats_line(label: &str, stats: &LatencyStats) -> String {
     )
 }
 
-/// 把状态文件渲染成一份可直接阅读的 Markdown 报告（末尾附完整 JSON）。
+/// 回声抑制量的档位判读（ERLE，dB）。
+fn erle_band(erle_db: f32) -> &'static str {
+    if erle_db >= 20.0 {
+        "很强（≥20 dB，回声基本消失）"
+    } else if erle_db >= 12.0 {
+        "良好（12–20 dB，正常通话水平）"
+    } else if erle_db >= 6.0 {
+        "偏弱（6–12 dB，可能还能听到残留回声）"
+    } else if erle_db >= 2.0 {
+        "很弱（2–6 dB，回声明显）"
+    } else {
+        "几乎没消（<2 dB，等同于透传）"
+    }
+}
+
+/// 一句话结论：回声没消掉时，先看 AEC 有没有在工作，再看参考，最后看 ERLE。
+fn echo_verdict(aec: &AecStatus) -> String {
+    if !aec.enabled {
+        return "AEC 未启用：本机外放的声音会原样回到对端，请先勾选「启用 AEC」".into();
+    }
+    if aec.bypassed {
+        return "AEC 被显式旁路（bypass）：处理链整段跳过，回声不会被抑制".into();
+    }
+    if !aec.reference_seen {
+        return "从未收到有声音的远端参考：整条 AEC 在透传（对端没在放音，或本端没在播放对端声音）"
+            .into();
+    }
+    if aec.reference_silent_ratio > 0.98 {
+        return "远端参考几乎全是静音：AEC 没有可对齐的参考，实际仍在透传".into();
+    }
+    match aec.erle_mean_db.or(aec.erle_db) {
+        None => "AEC 已收到参考但还没产出 ERLE：再让它跑十几秒后重新导出".into(),
+        Some(erle) => {
+            if erle < 6.0 {
+                format!(
+                    "回声抑制量只有 {erle:.1} dB（{}）：最可能是 `aec.delay_ms` 与真实回声路径不匹配，\
+                     其次是对端外放音量太低/麦克风离扬声器太远",
+                    erle_band(erle)
+                )
+            } else if erle < 12.0 {
+                format!(
+                    "回声抑制量 {erle:.1} dB（{}）：已生效但不理想，建议重跑回声测试微调参考延迟",
+                    erle_band(erle)
+                )
+            } else {
+                format!(
+                    "回声抑制量 {erle:.1} dB（{}），AEC 工作正常",
+                    erle_band(erle)
+                )
+            }
+        }
+    }
+}
+
+/// 依据状态给出可执行的下一步（按重要性排序，最多几条）。
+fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
+    let mut actions = Vec::new();
+    if !aec.enabled {
+        actions.push("启用 AEC（界面勾选「启用 AEC」），并确认采集路由挂了 `aec` 处理阶段".into());
+        return actions;
+    }
+    if aec.bypassed {
+        actions.push("关闭 AEC 旁路（配置 `aec.bypass = false`）".into());
+    }
+    if !aec.reference_seen {
+        actions.push(
+            "先让对端「开始采集」并播放声音，本端把对端声音放出来：没有参考信号，AEC 无从下手"
+                .into(),
+        );
+    } else if aec.reference_silent_ratio > 0.9 {
+        actions.push(format!(
+            "远端参考有 {:.0}% 的帧是静音：确认对端真的在放音（通话音量、是否静音、输出设备是否正确）",
+            aec.reference_silent_ratio * 100.0
+        ));
+    }
+    if aec.reference_seen && aec.erle_mean_db.unwrap_or(0.0) < 6.0 {
+        actions.push(
+            "重跑回声测试（「客户端」面板里对应客户端那一行），把推荐值写入该客户端的「远端参考延迟」"
+                .into(),
+        );
+        if aec.delay_ms <= 0.5 {
+            actions.push(
+                "`aec.delay_ms` 现在是 0：外放→麦克风的往返延迟通常有几十到几百毫秒，必须实测后填入"
+                    .into(),
+            );
+        }
+    }
+    if let (Some(mic), Some(reference)) = (aec.mic_level_db, aec.reference_level_db) {
+        if reference - mic < -20.0 {
+            actions.push(format!(
+                "参考比麦克风低 {:.0} dB：对端外放音量偏小或麦克风离扬声器太远，回声弱到测不准，也会让 ERLE 失真",
+                mic - reference
+            ));
+        }
+    }
+    if diag.capture.realtime_ratio < 0.9 {
+        actions.push(format!(
+            "采集实时比只有 {:.2}：AEC 的输入本身是断续的，先把采集跑满实时（1.0）再评估消回效果",
+            diag.capture.realtime_ratio
+        ));
+    }
+    actions
+}
+
+/// 把状态文件渲染成一份**回声消除**诊断报告（末尾附完整 JSON）。
 ///
-/// 用户只需要把这一份文件发出来，就能看出音频到底断在哪一级：采集帧率、传输断流、
-/// 解码补偿占比、播放欠载、会话线程卡顿各有一节。
+/// 这份报告只回答一个问题：回声为什么没消掉。所以它按回声链路的因果顺序组织——
+/// **回声路径延迟 → 消回效果（ERLE）→ 参考信号质量 → 建议动作**，通用管线指标压缩成
+/// 一张附表，只用来排除「根本没收/没发」这类前置故障。
 pub fn diagnostics_markdown(status: &StatusFile) -> String {
     let mut out = String::with_capacity(8192);
-    out.push_str("# MicWeave 管线诊断报告\n\n");
+    out.push_str("# MicWeave 回声消除诊断报告\n\n");
     out.push_str(&format!(
-        "- 会话：{}（pid {}）\n- 运行时长：{:.1} s\n- 版本：{} / {} {}\n- 帧格式：{} Hz · {} ch · {} ms\n",
+        "- 会话：{}（pid {}）\n- 运行时长：{:.1} s\n- 版本：{} / {} {}\n- 帧格式：{} Hz · {} ch · {} ms\n- 网络角色：{}\n",
         status.name,
         status.pid,
         status.uptime_secs,
@@ -2355,119 +2519,131 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
             .as_ref()
             .map(|p| p.frame_ms)
             .unwrap_or(micweave_core::FRAME_MS),
+        status
+            .network
+            .as_ref()
+            .map(|n| n.role.as_str())
+            .unwrap_or("local"),
     ));
     let Some(diag) = status.pipeline.as_ref() else {
         out.push_str("\n> 会话尚未产出管线指标。\n");
         return out;
     };
-    out.push_str(&format!("\n## 结论\n\n> {}\n\n", diag.verdict));
-
-    out.push_str("## 会话循环\n\n");
+    out.push_str(&format!("\n## 结论\n\n> {}\n\n", echo_verdict(&status.aec)));
+    let aec = &status.aec;
+    out.push_str("## 回声路径\n\n");
     out.push_str(&format!(
-        "- tick 速率：{:.1} 次/秒（慢 tick {} 次，最长 {:.0} ms，最慢阶段 `{}`）\n",
-        diag.loop_stats.ticks_per_sec,
-        diag.loop_stats.slow_ticks,
-        diag.loop_stats.longest_stall_ms,
-        if diag.loop_stats.longest_stall_stage.is_empty() {
-            "unknown"
+        "- AEC：{}（enabled {}，bypass {}，backend `{}`）\n",
+        if aec.processing {
+            "正在消回"
         } else {
-            &diag.loop_stats.longest_stall_stage
-        }
+            "当前透传"
+        },
+        aec.enabled,
+        aec.bypassed,
+        aec.backend
     ));
-    out.push_str(&stats_line("tick 耗时", &diag.loop_stats.tick_ms));
-    out.push_str(&stats_line(
-        "状态写盘提交",
-        &diag.loop_stats.status_write_ms,
+    out.push_str(&format!(
+        "- 配置的远端参考延迟（`aec.delay_ms`）：{:.1} ms —— 该值必须等于「外放 → 麦克风」的实际往返延迟；\n  超出自适应滤波器尾部（几十 ms）的延迟不会被自动吸收，必须在这里写明\n",
+        aec.delay_ms
     ));
-    out.push_str(&stats_line("设备探活", &diag.loop_stats.device_probe_ms));
-    out.push_str(&stats_line(
-        "客户端注册表读取",
-        &diag.loop_stats.registry_lock_ms,
+    out.push_str(&format!(
+        "- AEC 算法延迟：{:.2} ms（重采样往返 + 一个 hop）\n",
+        aec.algorithmic_latency_ms
+    ));
+    out.push_str(&format!(
+        "- 端到端回声延迟参考：{:.1} ms（= 参考延迟 + 算法延迟；界面「测试回声」给出的推荐值直接写进 `aec.delay_ms`）\n",
+        aec.delay_ms + aec.algorithmic_latency_ms
+    ));
+    out.push_str(&format!(
+        "- 处理进度：{} 个 hop{}；参考是否到达过：{}\n",
+        aec.hops,
+        if aec.hops == 0 {
+            "（AEC 还没跑起来：对端没放音或本端没在播放）"
+        } else {
+            ""
+        },
+        if aec.reference_seen { "是" } else { "否" }
     ));
 
-    out.push_str("\n## 采集侧\n\n");
+    out.push_str("\n## 消回效果（ERLE）\n\n");
+    match (aec.erle_db, aec.erle_mean_db) {
+        (Some(last), Some(mean)) => {
+            out.push_str(&format!(
+                "- 当前 {:.1} dB · 均值 {:.1} dB · 最小 {:.1} dB · 最大 {:.1} dB（{} 个样本）\n",
+                last,
+                mean,
+                aec.erle_min_db.unwrap_or(mean),
+                aec.erle_max_db.unwrap_or(mean),
+                aec.erle_samples
+            ));
+            out.push_str(&format!(
+                "- 判读：{}；{}\n",
+                erle_band(mean),
+                if aec.erle_max_db.unwrap_or(mean) - aec.erle_min_db.unwrap_or(mean) > 12.0 {
+                    "极差偏大，说明只在部分时段收敛（参考断续或延迟不匹配）"
+                } else {
+                    "波动正常，收敛稳定"
+                }
+            ));
+        }
+        _ => out.push_str("- 尚无 ERLE 样本：AEC 还没处理过任何一帧（见上一节「处理进度」）\n"),
+    }
+
+    out.push_str("\n## 参考信号质量\n\n");
     out.push_str(&format!(
-        "- 实时比：{:.3}（1.0 = 跑满实时，0.1 = 只有十分之一）\n- 帧率：{:.1} 帧/秒（期望 {:.1}），累计 {} 帧 / {} 样本\n- 读设备：{} 次调用，其中 {} 次读到 0；设备回调丢弃 {} 样本，设备错误 {} 次\n- 设备环形缓冲剩余 {:.0} ms；打开设备 {} 次（失败 {} 次）；积压主动丢弃 {} 样本\n",
-        diag.capture.realtime_ratio,
+        "- 远端参考电平：{} · 麦克风电平（进 AEC 前）：{}\n",
+        aec.reference_level_db
+            .map(|v| format!("{v:.1} dBFS"))
+            .unwrap_or_else(|| "无样本".into()),
+        aec.mic_level_db
+            .map(|v| format!("{v:.1} dBFS"))
+            .unwrap_or_else(|| "无样本".into()),
+    ));
+    out.push_str(&format!(
+        "- 参考静音占比：{:.0}%（接近 100% = 对端根本没在放音，AEC 无参考可消）\n",
+        aec.reference_silent_ratio * 100.0
+    ));
+    if let (Some(mic), Some(reference)) = (aec.mic_level_db, aec.reference_level_db) {
+        out.push_str(&format!(
+            "- 参考-麦克风电平差：{:+.1} dB（回声比本机声音弱太多时，消回后的残留更容易被听出来）\n",
+            reference - mic
+        ));
+    }
+    let actions = echo_actions(aec, diag);
+    if !actions.is_empty() {
+        out.push_str("\n## 建议动作\n\n");
+        for action in actions {
+            out.push_str(&format!("- {action}\n"));
+        }
+    }
+
+    out.push_str("\n## 附：链路快照\n\n");
+    out.push_str(
+        "> 回声诊断成立的前提是音频链路本身正常；下面几项用来排除「根本没收/没发」。\n\n",
+    );
+    out.push_str(&format!(
+        "- 采集：{:.1} 帧/秒（期望 {:.1}），实时比 {:.3}，设备丢弃 {} 样本\n",
         diag.capture.frames_per_sec,
         diag.capture.expected_frames_per_sec,
-        diag.capture.frames,
-        diag.capture.samples,
-        diag.capture.read_calls,
-        diag.capture.empty_reads,
-        diag.capture.device_dropped_samples,
-        diag.capture.device_errors,
-        diag.capture.ring_depth_ms,
-        diag.capture.open_attempts,
-        diag.capture.open_failures,
-        diag.capture.backlog_dropped_samples
+        diag.capture.realtime_ratio,
+        diag.capture.device_dropped_samples
     ));
-    out.push_str(&stats_line("采集帧间隔", &diag.capture.frame_interval_ms));
-    out.push_str(&stats_line("读设备耗时", &diag.capture.read_ms));
-    out.push_str(&stats_line("处理链（AEC 等）", &diag.capture.processing_ms));
-    out.push_str(&stats_line("打开设备耗时", &diag.capture.open_ms));
-
-    out.push_str("\n## 发送侧\n\n");
+    out.push_str(&stats_line("AEC 等处理链耗时", &diag.capture.processing_ms));
     out.push_str(&format!(
-        "- 已发 {} 包 / {} 字节，最近 {:.1} 包/秒；出站队列丢弃 {} 包，探测包 {} 个\n",
-        diag.send.packets,
-        diag.send.bytes,
-        diag.send.packets_per_sec,
-        diag.send.queue_dropped,
-        diag.send.link_test_packets
+        "- 传输：发 {:.1} 包/秒 · 收 {:.1} 包/秒，>500 ms 断流 {} 次\n",
+        diag.send.packets_per_sec, diag.receive.packets_per_sec, diag.receive.gaps_gt_500ms
     ));
-    out.push_str(&stats_line("编码耗时", &diag.send.encode_ms));
-
-    out.push_str("\n## 接收侧\n\n");
     out.push_str(&format!(
-        "- 已收 {} 包 / {} 字节，最近 {:.1} 包/秒；最大间隔 {:.0} ms，>500 ms 断流 {} 次，入站队列丢弃 {} 包\n",
-        diag.receive.packets,
-        diag.receive.bytes,
-        diag.receive.packets_per_sec,
-        diag.receive.max_gap_ms,
-        diag.receive.gaps_gt_500ms,
-        diag.receive.queue_dropped
-    ));
-    out.push_str(&stats_line("包到达间隔", &diag.receive.inter_arrival_ms));
-
-    out.push_str("\n## 解码侧\n\n");
-    out.push_str(&format!(
-        "- 解码 {} 帧（{:.1} 帧/秒）：正常 {} / FEC {} / PLC {}，补偿占比 {:.1}%\n- 抖动缓冲：排队 {} ms（真实待播时长）/ 目标 {:.0} ms，缺包 {} 次，溢出 {} 次\n- 抖动缓冲明细：入队 {}、重复 {}、过期 {}、队首过期 {}、裁剪 {}、重对齐 {}，队列 {} 包，队首偏移 {} 帧\n",
-        diag.decode.frames,
-        diag.decode.frames_per_sec,
-        diag.decode.normal,
-        diag.decode.fec,
-        diag.decode.plc,
-        diag.decode.conceal_ratio * 100.0,
-        diag.decode.jitter_depth_ms,
-        diag.decode.jitter_target_ms,
-        diag.decode.jitter_missing,
-        diag.decode.jitter_overflows,
-        diag.decode.jitter_received,
-        diag.decode.jitter_duplicates,
-        diag.decode.jitter_late,
-        diag.decode.jitter_stale,
-        diag.decode.jitter_trimmed,
-        diag.decode.jitter_resyncs,
-        diag.decode.jitter_pending_packets,
-        diag
-            .decode
-            .jitter_head_offset_frames
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "-".into()),
-    ));
-    out.push_str(&stats_line("解码耗时", &diag.decode.decode_ms));
-
-    out.push_str("\n## 播放侧\n\n");
-    out.push_str(&format!(
-        "- 写入设备 {} 帧（{:.1} 帧/秒），播放缓冲深度 {:.0} ms，硬件欠载 {} 次，设备错误 {} 次\n",
-        diag.playback.frames,
+        "- 播放：{:.1} 帧/秒，缓冲 {:.0} ms，欠载 {} 次；抖动缓冲 {} ms（目标 {:.0} ms），PLC 占比 {:.1}%\n",
         diag.playback.frames_per_sec,
         diag.playback.ring_depth_ms,
         diag.playback.underruns,
-        diag.playback.errors
+        diag.decode.jitter_depth_ms,
+        diag.decode.jitter_target_ms,
+        diag.decode.conceal_ratio * 100.0
     ));
-    out.push_str(&stats_line("写设备耗时", &diag.playback.write_ms));
+    out.push_str(&stats_line("会话 tick 耗时", &diag.loop_stats.tick_ms));
 
     out.push_str("\n## 路由\n\n");
     for route in &status.routes {
@@ -3031,7 +3207,7 @@ impl SessionHandle {
                 backend: "starting".into(),
                 algorithmic_latency_ms: 0.0,
                 delay_ms: opts.config.aec.delay_ms,
-                erle_db: None,
+                ..AecStatus::default()
             },
             forwards: Vec::new(),
             link_test: None,
@@ -3370,12 +3546,22 @@ mod tests {
             },
             network: None,
             aec: AecStatus {
-                enabled: false,
+                enabled: true,
                 bypassed: false,
-                backend: "disabled".into(),
-                algorithmic_latency_ms: 0.0,
-                delay_ms: 0.0,
-                erle_db: None,
+                backend: "nlms-cpu".into(),
+                algorithmic_latency_ms: 8.0,
+                delay_ms: 120.0,
+                erle_db: Some(18.0),
+                erle_min_db: Some(11.0),
+                erle_max_db: Some(22.0),
+                erle_mean_db: Some(16.5),
+                erle_samples: 640,
+                reference_level_db: Some(-21.0),
+                reference_silent_ratio: 0.12,
+                mic_level_db: Some(-34.0),
+                reference_seen: true,
+                processing: true,
+                hops: 640,
             },
             forwards: Vec::new(),
             link_test: None,
@@ -3403,30 +3589,55 @@ mod tests {
         );
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("md"));
         let text = std::fs::read_to_string(&path).expect("read report");
-        assert!(text.contains("# MicWeave 管线诊断报告"));
+        assert!(text.contains("# MicWeave 回声消除诊断报告"));
         assert!(text.contains("## 结论"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn diagnostics_report_lists_every_stage() {
+    fn echo_report_covers_path_erle_and_reference_quality() {
         let status = sample_status();
         let md = diagnostics_markdown(&status);
         for section in [
-            "# MicWeave 管线诊断报告",
+            "# MicWeave 回声消除诊断报告",
             "## 结论",
-            "## 会话循环",
-            "## 采集侧",
-            "## 发送侧",
-            "## 接收侧",
-            "## 解码侧",
-            "## 播放侧",
+            "## 回声路径",
+            "## 消回效果（ERLE）",
+            "## 参考信号质量",
+            "## 建议动作",
+            "## 附：链路快照",
             "## 原始状态（JSON）",
         ] {
             assert!(md.contains(section), "missing section {section}");
         }
+        // 报告围绕回声延迟/ERLE/参考信号三件事，数值都要在正文里出现。
+        assert!(md.contains("120.0 ms"), "reference delay missing");
+        assert!(md.contains("16.5 dB"), "ERLE mean missing");
+        assert!(md.contains("-21.0 dBFS"), "reference level missing");
         // 报告是「一份」完整文件：正文 + 附录 JSON 都在里面。
         assert!(md.contains("\"pipeline\""));
+    }
+
+    #[test]
+    fn echo_verdict_explains_a_bypassed_or_reference_less_stage() {
+        let mut aec = AecStatus {
+            enabled: false,
+            ..AecStatus::default()
+        };
+        assert!(echo_verdict(&aec).contains("未启用"));
+        aec.enabled = true;
+        aec.bypassed = true;
+        assert!(echo_verdict(&aec).contains("旁路"));
+        aec.bypassed = false;
+        aec.reference_seen = false;
+        assert!(echo_verdict(&aec).contains("参考"));
+        // 参考有了但 ERLE 很低 → 指向参考延迟不匹配。
+        aec.reference_seen = true;
+        aec.reference_silent_ratio = 0.1;
+        aec.erle_mean_db = Some(2.0);
+        let verdict = echo_verdict(&aec);
+        assert!(verdict.contains("2.0 dB"), "{verdict}");
+        assert!(verdict.contains("aec.delay_ms"), "{verdict}");
     }
 
     #[test]

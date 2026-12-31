@@ -7,6 +7,7 @@ use crate::controller::validate_aec_format;
 use crate::engine::AecEngine;
 use micweave_core::resample::SincResampler;
 use micweave_core::{AudioFormat, Error, ProcessingStage, Result, AEC_HOP, AEC_SAMPLE_RATE};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,16 +26,49 @@ const REFERENCE_SILENCE: f32 = 1e-4;
 ///
 /// The stage runs on the pipeline thread while the status file is written from the session
 /// loop, so values are exchanged through atomics (f32 stored as raw bits).
+///
+/// 这些计数器就是「回声消除诊断报告」的数据源：ERLE 的当前/最小/最大/均值、参考与麦克风
+/// 电平、参考静音占比、是否真的在跑 AEC。只有管线线程写，读侧只做 relaxed load。
 #[derive(Debug, Default)]
 pub struct AecTelemetry {
     erle_db_bits: AtomicU32,
     erle_valid: AtomicU64,
     hops: AtomicU64,
+    erle_min_bits: AtomicU32,
+    erle_max_bits: AtomicU32,
+    erle_sum_bits: AtomicU64,
+    erle_samples: AtomicU64,
+    mic_level_bits: AtomicU32,
+    reference_level_bits: AtomicU32,
+    reference_frames: AtomicU64,
+    reference_silent_frames: AtomicU64,
+    /// 1 = 收到过有声音的远端参考（AEC 真的在跑），0 = 一直在透传。
+    reference_seen: AtomicU64,
+    /// 1 = 当前走的是真正跑 AEC 的处理路径。
+    processing: AtomicU64,
+}
+
+/// ERLE（回声抑制量）的分布，单位 dB。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ErleStats {
+    pub last_db: f32,
+    pub min_db: f32,
+    pub max_db: f32,
+    pub mean_db: f32,
+    pub samples: u64,
 }
 
 impl AecTelemetry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn store_db(slot: &AtomicU32, value: f32) {
+        slot.store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    fn load_db(slot: &AtomicU32) -> f32 {
+        f32::from_bits(slot.load(Ordering::Relaxed))
     }
 
     /// Latest ERLE estimate in dB (`None` until the engine has produced one).
@@ -45,8 +79,79 @@ impl AecTelemetry {
         Some(f32::from_bits(self.erle_db_bits.load(Ordering::Relaxed)))
     }
 
+    /// ERLE 的当前/最小/最大/均值（`None` 直到引擎给出第一个有效值）。
+    pub fn erle_stats(&self) -> Option<ErleStats> {
+        let samples = self.erle_samples.load(Ordering::Relaxed);
+        let last = self.erle_db()?;
+        if samples == 0 {
+            return Some(ErleStats {
+                last_db: last,
+                min_db: last,
+                max_db: last,
+                mean_db: last,
+                samples: 0,
+            });
+        }
+        Some(ErleStats {
+            last_db: last,
+            min_db: Self::load_db(&self.erle_min_bits),
+            max_db: Self::load_db(&self.erle_max_bits),
+            mean_db: (f64::from_bits(self.erle_sum_bits.load(Ordering::Relaxed)) / samples as f64)
+                as f32,
+            samples,
+        })
+    }
+
     pub fn hops(&self) -> u64 {
         self.hops.load(Ordering::Relaxed)
+    }
+
+    /// 最近一帧远端参考的电平（dBFS）。
+    pub fn reference_level_db(&self) -> Option<f32> {
+        let frames = self.reference_frames.load(Ordering::Relaxed);
+        (frames > 0).then(|| Self::load_db(&self.reference_level_bits))
+    }
+
+    /// 参考信号里「全静音」帧的占比（0..=1）。持续接近 1 说明对端根本没在放音。
+    pub fn reference_silent_ratio(&self) -> f64 {
+        let frames = self.reference_frames.load(Ordering::Relaxed);
+        if frames == 0 {
+            return 0.0;
+        }
+        self.reference_silent_frames.load(Ordering::Relaxed) as f64 / frames as f64
+    }
+
+    /// 最近一帧麦克风信号的电平（dBFS，进 AEC 之前）。
+    pub fn mic_level_db(&self) -> Option<f32> {
+        (self.hops() > 0).then(|| Self::load_db(&self.mic_level_bits))
+    }
+
+    pub fn reference_seen(&self) -> bool {
+        self.reference_seen.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn processing(&self) -> bool {
+        self.processing.load(Ordering::Relaxed) != 0
+    }
+
+    fn record_reference(&self, far_end: &[f32]) {
+        self.reference_frames.fetch_add(1, Ordering::Relaxed);
+        let level = dbfs(far_end);
+        Self::store_db(&self.reference_level_bits, level);
+        if level <= dbfs_threshold(REFERENCE_SILENCE) {
+            self.reference_silent_frames.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.reference_seen.store(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_mic(&self, mic: &[f32]) {
+        Self::store_db(&self.mic_level_bits, dbfs(mic));
+    }
+
+    fn set_processing(&self, processing: bool) {
+        self.processing
+            .store(u64::from(processing), Ordering::Relaxed);
     }
 
     fn record(&self, erle_db: Option<f32>) {
@@ -54,8 +159,46 @@ impl AecTelemetry {
         if let Some(v) = erle_db.filter(|v| v.is_finite()) {
             self.erle_db_bits.store(v.to_bits(), Ordering::Relaxed);
             self.erle_valid.store(1, Ordering::Relaxed);
+            // 只有管线线程会写这三个累计量，读侧不需要一致性快照。
+            if self.erle_samples.load(Ordering::Relaxed) == 0 {
+                Self::store_db(&self.erle_min_bits, v);
+                Self::store_db(&self.erle_max_bits, v);
+            } else {
+                let min = Self::load_db(&self.erle_min_bits).min(v);
+                let max = Self::load_db(&self.erle_max_bits).max(v);
+                Self::store_db(&self.erle_min_bits, min);
+                Self::store_db(&self.erle_max_bits, max);
+            }
+            let sum = f64::from_bits(self.erle_sum_bits.load(Ordering::Relaxed)) + v as f64;
+            self.erle_sum_bits.store(sum.to_bits(), Ordering::Relaxed);
+            self.erle_samples.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// 一段样本的 RMS 电平（dBFS，-100 表示静音）。
+fn dbfs(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return -100.0;
+    }
+    let sum = samples
+        .iter()
+        .map(|s| (*s as f64) * (*s as f64))
+        .sum::<f64>();
+    let rms = (sum / samples.len() as f64).sqrt() as f32;
+    if rms <= 1e-10 {
+        -100.0
+    } else {
+        (20.0 * rms.log10()).clamp(-100.0, 0.0)
+    }
+}
+
+/// 幅度阈值换算成 dBFS（用于判断参考帧是否算「静音」）。
+fn dbfs_threshold(amplitude: f32) -> f32 {
+    if amplitude <= 0.0 {
+        return -100.0;
+    }
+    20.0 * amplitude.log10()
 }
 
 pub struct AecStage {
@@ -233,6 +376,8 @@ impl AecStage {
         if !self.reference_seen && far_end.iter().any(|v| v.abs() > REFERENCE_SILENCE) {
             self.reference_seen = true;
         }
+        // 参考信号质量（电平 / 静音占比）是回声诊断的核心指标，逐帧记账。
+        self.telemetry.record_reference(far_end);
         if let Some(down) = &mut self.down {
             self.down_buf.clear();
             self.down_buf.resize(4096, 0.0);
@@ -293,8 +438,11 @@ impl ProcessingStage for AecStage {
         if self.bypassed || !self.reference_seen {
             // 没收到过远端参考（对方没说话 / 本端没在放音）时整条 AEC 无事可做：
             // 原样透传，省掉重采样与 NLMS 的 2–19 ms/帧 算力。
+            self.telemetry.set_processing(false);
             return Ok(());
         }
+        self.telemetry.record_mic(buf);
+        self.telemetry.set_processing(true);
         let n_out = buf.len();
         if !self.processing {
             // 从「透传」切回「处理」的第一帧：用当前帧给输出 FIFO 打底，

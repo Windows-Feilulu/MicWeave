@@ -20,6 +20,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -198,7 +199,13 @@ class MainActivity : AppCompatActivity() {
         root.addView(clientPanel)
         root.addView(stateView)
         root.addView(statusView)
-        setContentView(root)
+        // 手机屏幕放不下这么长的控件列表（尤其展开客户端面板与诊断之后），必须可滚动，
+        // 否则下半部分永远看不到。ScrollView 只留一个直接子 View，所以整块 LinearLayout 装进去。
+        val scroller = ScrollView(this).apply {
+            isFillViewport = true
+            addView(root)
+        }
+        setContentView(scroller)
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         // AAudio/oboe 需要 JavaVM + Context，必须在任何采集/播放流创建之前注入。
@@ -679,15 +686,19 @@ class MainActivity : AppCompatActivity() {
                     MicWeaveBridge.setForward(handle, "remote:$id", "playback", checked)
                 }
             }
-            val push = CheckBox(this).apply {
-                text = Strings.t(lang, "client_push_capture")
-                isChecked = edgeOn("capture-to-network", "remote:$id")
-                setOnCheckedChangeListener { _, checked ->
-                    MicWeaveBridge.setForward(handle, "capture-to-network", "remote:$id", checked)
-                }
-            }
             row.addView(play)
-            row.addView(push)
+            // 采集方向的开关只在「本机是服务端 + 已经在采集」时出现：
+            // 客户端形态下采集只有一个去向（服务端），不需要也不该让用户选。
+            if (!clientRadio.isChecked && capturing) {
+                val push = CheckBox(this).apply {
+                    text = Strings.t(lang, "client_push_capture")
+                    isChecked = edgeOn("capture-to-network", "remote:$id")
+                    setOnCheckedChangeListener { _, checked ->
+                        MicWeaveBridge.setForward(handle, "capture-to-network", "remote:$id", checked)
+                    }
+                }
+                row.addView(push)
+            }
             clientPanel.addView(row)
         }
     }

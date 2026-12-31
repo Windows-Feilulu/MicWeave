@@ -147,21 +147,24 @@ fn is_virtual_device(name: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// 采集源类型：麦克风还是系统回放。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SourceKind {
-    Mic,
-    Loopback,
+/// 一个可采集设备：界面里的一行，直接对应一个采集端点。
+///
+/// 界面上**只有一个下拉框**，麦克风与系统回放（桌面混音）排在同一个列表里——
+/// 用户只关心「从哪采」，不需要先选「哪一类」。
+#[derive(Clone, PartialEq)]
+struct CaptureChoice {
+    label: String,
+    endpoint: EndpointConfig,
 }
 
 struct App {
     inputs: Vec<DeviceInfo>,
     outputs: Vec<DeviceInfo>,
-    input_sel: usize,
+    /// 可采集设备（麦克风 + 系统回放），由 [`App::capture_sel`] 选中。
+    capture_devices: Vec<CaptureChoice>,
+    capture_sel: usize,
     /// 本机输出设备（扬声器 / 虚拟麦克风共用一份列表）。
     output_sel: usize,
-    /// 采集源：麦克风 or 系统回放。
-    source_kind: SourceKind,
     /// 当前平台是否检测到虚拟声卡（只用于提示：没有该设备时写入麦克风的效果无从谈起）。
     virtual_mic_available: bool,
     virtual_mic_detail: String,
@@ -195,9 +198,9 @@ impl App {
         let mut app = Self {
             inputs: Vec::new(),
             outputs: Vec::new(),
-            input_sel: 0,
+            capture_devices: Vec::new(),
+            capture_sel: 0,
             output_sel: 0,
-            source_kind: SourceKind::Mic,
             virtual_mic_available: false,
             virtual_mic_detail: String::new(),
             aec_enabled: false,
@@ -242,7 +245,6 @@ impl App {
         match micweave_audio::list_input_devices() {
             Ok(devices) => {
                 self.inputs = devices;
-                self.input_sel = self.inputs.iter().position(|d| d.is_default).unwrap_or(0);
             }
             Err(e) => {
                 let prefix = self.s("device_error");
@@ -262,6 +264,47 @@ impl App {
                 });
             }
         }
+        self.rebuild_capture_devices();
+    }
+
+    /// 把「麦克风列表 + 系统回放」合并成一个下拉框的数据源。
+    ///
+    /// 系统回放（WASAPI loopback / PipeWire monitor）在 Windows 上固定采默认渲染端点，
+    /// 所以它只占一行；麦克风按设备逐条列出。
+    fn rebuild_capture_devices(&mut self) {
+        let loopback_label = self.s("source_loopback");
+        let mut devices: Vec<CaptureChoice> = self
+            .inputs
+            .iter()
+            .map(|d| CaptureChoice {
+                label: d.name.clone(),
+                endpoint: EndpointConfig::Mic {
+                    device: Some(d.name.clone()),
+                },
+            })
+            .collect();
+        devices.push(CaptureChoice {
+            label: loopback_label,
+            endpoint: EndpointConfig::Loopback { device: None },
+        });
+        let previous = self
+            .capture_devices
+            .get(self.capture_sel)
+            .map(|c| c.label.clone());
+        self.capture_devices = devices;
+        self.capture_sel = previous
+            .and_then(|label| self.capture_devices.iter().position(|c| c.label == label))
+            .unwrap_or_else(|| {
+                // 默认选系统默认麦克风，找不到就退回第一项。
+                self.inputs.iter().position(|d| d.is_default).unwrap_or(0)
+            });
+    }
+
+    fn selected_capture(&self) -> EndpointConfig {
+        self.capture_devices
+            .get(self.capture_sel)
+            .map(|c| c.endpoint.clone())
+            .unwrap_or(EndpointConfig::Mic { device: None })
     }
 
     /// 探测虚拟声卡：只用于提示（设备列表里带标记的就是它），不再改变路由方式。
@@ -269,10 +312,6 @@ impl App {
         let report = micweave_platform::report();
         self.virtual_mic_available = report.virtual_mic_available;
         self.virtual_mic_detail = report.virtual_mic_detail;
-    }
-
-    fn selected_input(&self) -> Option<String> {
-        self.inputs.get(self.input_sel).map(|d| d.name.clone())
     }
 
     fn selected_output(&self) -> Option<String> {
@@ -431,12 +470,7 @@ impl App {
             delay_ms: self.aec_delay_ms,
             ..AecConfig::default()
         };
-        let source = match self.source_kind {
-            SourceKind::Mic => EndpointConfig::Mic {
-                device: self.selected_input(),
-            },
-            SourceKind::Loopback => EndpointConfig::Loopback { device: None },
-        };
+        let source = self.selected_capture();
         let mut capture = RouteConfig {
             name: CAPTURE_ROUTE.into(),
             source,
@@ -524,8 +558,8 @@ impl App {
         }
     }
 
-    /// 开始 / 停止本机采集并发送。不重建会话，因此客户端握手保持。
-    fn toggle_capture(&mut self) {
+    /// 设置本机采集开关（勾选 = 开始采集并发送）。不重建会话，因此客户端握手保持。
+    fn set_capture_enabled(&mut self, next: bool) {
         let Some(handle) = self.session.clone() else {
             return;
         };
@@ -533,7 +567,9 @@ impl App {
             self.last_error = Some(self.s("capture_needs_connection"));
             return;
         }
-        let next = !handle.capture_enabled();
+        if handle.capture_enabled() == next {
+            return;
+        }
         handle.set_capture(next);
         self.message = Some(if next {
             self.s("capture_started")
@@ -719,7 +755,7 @@ impl App {
                     .insert(client, report.recommended_aec_delay_ms);
                 self.apply_client_aec_delay(client);
                 self.calibration_note = Some(format!(
-                    "{} #{} {:.1} ms · {} {} · {} {:.2} ms · {} {:.2}\n{}",
+                    "{} #{} {:.1} ms · {} {} · {} {:.2} ms · {} {:.2} · {} {:.0}% · {} {:.2}\n{}",
                     self.s("echo_result"),
                     client,
                     report.delay_ms,
@@ -729,6 +765,10 @@ impl App {
                     report.delay_spread_ms,
                     self.s("confidence"),
                     report.confidence,
+                    self.s("vote_share"),
+                    report.vote_share * 100.0,
+                    self.s("peak"),
+                    report.peak,
                     report.note
                 ));
                 self.message = Some(format!(
@@ -752,38 +792,15 @@ impl App {
         }
     }
 
-    /// 左侧面板：采集源、本机输出、AEC、传输与连接控制。
+    /// 左侧面板：本机输出、AEC、传输与连接控制。
+    ///
+    /// 「采集源」与「开始采集」已经移到右侧「本机采集」区块（见 [`Self::local_capture_panel`]），
+    /// 这里只留连接相关的配置。
     fn config_panel(&mut self, ui: &mut egui::Ui) {
         let has_session = self.session.is_some();
         ui.heading(self.s("session"));
         ui.add_space(4.0);
 
-        // ---- 采集源：麦克风 or 系统回放 ----
-        ui.label(self.s("capture_source"));
-        ui.horizontal(|ui| {
-            let mic_label = self.s("source_mic");
-            let loop_label = self.s("source_loopback");
-            ui.radio_value(&mut self.source_kind, SourceKind::Mic, mic_label);
-            ui.radio_value(&mut self.source_kind, SourceKind::Loopback, loop_label);
-        });
-        if self.source_kind == SourceKind::Mic {
-            let input_label = self
-                .inputs
-                .get(self.input_sel)
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| self.s("no_input_device"));
-            egui::ComboBox::from_label(self.s("input_device"))
-                .selected_text(input_label)
-                .show_ui(ui, |ui| {
-                    for (i, d) in self.inputs.iter().enumerate() {
-                        ui.selectable_value(&mut self.input_sel, i, &d.name);
-                    }
-                });
-        } else {
-            ui.add(egui::Label::new(egui::RichText::new(self.s("loopback_hint")).small()).wrap());
-        }
-
-        ui.add_space(6.0);
         // ---- 本机输出：一份设备列表 + 用途（扬声器 / 虚拟麦克风） ----
         ui.label(self.s("output_endpoint"));
         let output_label = self
@@ -905,22 +922,6 @@ impl App {
                 self.disconnect();
             }
         });
-        ui.horizontal(|ui| {
-            let capturing = self.capture_on();
-            // 多客户端下采集完全自由：任一端随时都能采集，不再互相让位。
-            let can_toggle = has_session && self.connected();
-            let label = if capturing {
-                self.s("capture_stop")
-            } else {
-                self.s("capture_start")
-            };
-            if ui
-                .add_enabled(can_toggle, egui::Button::new(label))
-                .clicked()
-            {
-                self.toggle_capture();
-            }
-        });
 
         ui.add_space(8.0);
         if let Some(msg) = &self.message {
@@ -936,7 +937,10 @@ impl App {
         ));
     }
 
-    /// 「本机采集」目的地多选：这份声音推给哪些客户端。
+    /// 「本机采集」区块：勾选开关 → 选设备 → （服务端）勾选要推给哪些客户端。
+    ///
+    /// 顺序就是操作顺序：不勾采集时看不到设备和客户端列表，避免误以为已经在发声音。
+    /// 服务端默认不采集；客户端勾选后直接推给服务端，不显示客户端列表。
     fn capture_destinations(
         &mut self,
         ui: &mut egui::Ui,
@@ -944,6 +948,58 @@ impl App {
         clients: &[ClientStatus],
     ) {
         ui.heading(self.s("local_capture"));
+        let has_session = self.session.is_some();
+        let connected = self.connected();
+        let mut capturing = self.capture_on();
+        let toggle_label = if capturing {
+            self.s("capture_stop")
+        } else {
+            self.s("capture_start")
+        };
+        // 勾选 = 开始采集：同一个开关既表示「采不采」也表示「推不推」。
+        if ui
+            .add_enabled(
+                has_session && connected,
+                egui::Checkbox::new(&mut capturing, toggle_label),
+            )
+            .changed()
+        {
+            self.set_capture_enabled(capturing);
+            capturing = self.capture_on();
+        }
+        if !has_session || !connected {
+            ui.colored_label(COLOR_HINT, self.s("capture_needs_connection"));
+        }
+        // 采集设备在连接前选：设备是会话路由的一部分，改了要重连才生效。
+        let device_label = self
+            .capture_devices
+            .get(self.capture_sel)
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| self.s("no_input_device"));
+        ui.add_enabled_ui(!has_session, |ui| {
+            egui::ComboBox::from_label(self.s("capture_device"))
+                .selected_text(device_label)
+                .show_ui(ui, |ui| {
+                    for (i, choice) in self.capture_devices.iter().enumerate() {
+                        ui.selectable_value(&mut self.capture_sel, i, &choice.label);
+                    }
+                });
+        });
+        ui.add(egui::Label::new(egui::RichText::new(self.s("capture_device_hint")).small()).wrap());
+        if !capturing {
+            return;
+        }
+        if self.is_client_session() {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.s("capture_direct_to_server"))
+                        .small()
+                        .color(COLOR_HINT),
+                )
+                .wrap(),
+            );
+            return;
+        }
         ui.label(self.s("capture_dest_hint"));
         let mut pending: Vec<(String, bool)> = Vec::new();
         if clients.is_empty() {

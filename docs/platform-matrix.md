@@ -51,8 +51,8 @@ Android 在界面上选择角色。会话状态文件的 `network` 段新增 `ro
 > 但**尚未在真机上完成端到端验收**，因此排程 `3.6`、`3.7`、`5.10` 仍标注为未完成。
 > 采集到的系统声音同时会作为 AEC 的 far-end reference 使用。
 >
-> `micweave calibrate` 的回声时间校准算法（包络粗估 + 采样级互相关）在任何平台都能用
-> `--synthetic` 验证；真实设备的回环延迟必须由本机扬声器 + 麦克风（或对端回传）实测，
+> `micweave calibrate` 的回声时间校准算法（GCC-PHAT 白化互相关 + 多峰候选 + 多轮投票）在任何
+> 平台都能用 `--synthetic` 验证；真实设备的回环延迟必须由本机扬声器 + 麦克风（或对端回传）实测，
 > 无可用设备时 CLI 会返回明确的设备错误而不是给出伪造数值。
 
 ## 3. 虚拟声卡策略对比
@@ -151,6 +151,7 @@ Gradle 里的 `cargoNdk-<abi>` 任务会先执行 `cargo ndk`（逐 ABI 设置 `
 |---|---|---|
 | `micweave-0.1.0-debug.apk` | 10.46 MB | AGP 调试证书（`CN=Android Debug`） |
 | `micweave-0.1.0-release.apk` | 8.23 MB | 无自备证书 → AGP 调试证书（`CN=Android Debug`，`apksigner verify` 退出码 0，v2 方案） |
+| `micweave-0.2.0-release.apk` | 8.70 MB | 同上（`versionCode 2` / `versionName 0.2.0`，`apksigner verify` 通过，v2 方案 true） |
 
 AAB 由 CI 产出（本地不再保留 `dist/android/*.aab`），未提供自备证书时同样以调试证书签名。
 

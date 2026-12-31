@@ -59,9 +59,18 @@ AEC 只有在 far-end reference 与麦克风信号时间对齐时才会收敛。
 1. 从 `--output-device`（默认设备）播放 200 Hz→7 kHz 线性 chirp（默认 3 s，前后各 50 ms 静音）；
 2. 同时从 `--input-device`（默认设备）录音；若对端在场，回采的正是“经对端扬声器播放后”的声音，
    因此测到的是**回环延迟**而不是本机内部的近似值；
-3. 先用 1 kHz 能量包络做粗估（±`--max-delay-ms`，默认 ±1000 ms），再用采样级归一化互相关在
-   ±4 ms 窗口内细化；
-4. 输出 `delay_ms`、`delay_samples`、`confidence` 与建议的 `aec.delay_ms`。
+3. GCC-PHAT 估计：交叉谱按幅度白化（只保留最强频点 40 dB 以内的相位），在 ±`--max-delay-ms`
+   （默认 ±1000 ms）内做白化互相关，取主峰 + 多峰候选；
+4. 多轮测量（默认 3 轮）按 5 ms 分桶**投票**：票权 = 各候选的峰值，最重的桶胜出、桶内按峰值
+   加权平均，避免某一轮被强反射带偏；
+5. 输出 `delay_ms`、`delay_samples`、`confidence`（主峰/次峰清晰度）、`peak`、`vote_share`、
+   `legacy_confidence`（旧算法置信度，用于对比）与建议的 `aec.delay_ms`。
+
+旧实现是「1 kHz 能量包络粗估 + ±4 ms 归一化互相关细化」。它在**手机外放（音量小）→ 电脑麦克风**
+这条路径上给出的置信度只有 0.001 / 0.02，等于没测出来；归一化互相关还会被两端增益差直接稀释。
+合成混响/软削波/增益差/噪声场景下的对比（`cargo test -p micweave-aec phat_ -- --nocapture`）：
+旧算法置信度 0.0124–0.0137 且延迟全错（46.2 / −1.3 / 59.3 ms），GCC-PHAT 0.8055–0.8392 且
+延迟全部正确（120 ms）。真机未复测。
 
 ```bash
 micweave calibrate --input-device "Microphone" --output-device "Headphones" --json
@@ -71,7 +80,8 @@ micweave start --preset mic-to-virtual --aec --aec-delay-ms 42.0
 验证边界：本机没有可用声卡/扬声器回环时只能验证算法本身——`--synthetic --simulated-delay-ms`
 用合成回环（同一份 chirp 延迟 D 采样后叠加噪底）验证“已知延迟 → 估计值”闭环，单测覆盖
 35 ms（短）与 420 ms（超出 64 ms 滤波器尾巴）两档，误差 < 1–2 ms；真实设备测量需在有声卡的
-机器上执行。运行期状态文件会带出 `aec.delay_ms` 与实时 `erle_db`，可用于复核对齐是否生效。
+机器上执行。运行期状态文件会带出 `aec.delay_ms` 与实时 `erle_db`，以及 ERLE 分布、参考/麦克风
+电平与参考静音占比（回声诊断报告的数据来源）。
 
 
 ### 2.4 当前实测参考（合成链路，本机）

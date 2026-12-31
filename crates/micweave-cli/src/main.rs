@@ -596,18 +596,28 @@ sink = {{ kind = "null" }}
     );
     for round in &report.rounds {
         println!(
-            "round {}: {:.2} ms ({} samples), confidence {:.2}",
-            round.round, round.delay_ms, round.delay_samples, round.confidence
+            "round {}: {:.2} ms ({} samples), PHAT peak {:.2} / clarity {:.2} / legacy {:.3}, candidates {:?}",
+            round.round,
+            round.delay_ms,
+            round.delay_samples,
+            round.peak,
+            round.confidence,
+            round.legacy_confidence,
+            round.candidates_ms
         );
     }
     println!(
-        "echo delay: {:.2} ms (average of {} round(s), spread {:.2} ms), {} samples @ {} Hz, confidence {:.2}",
+        "echo delay: {:.2} ms (voted from {} round(s), spread {:.2} ms, vote share {:.0}%), {} samples @ {} Hz",
         report.delay_ms,
         report.rounds_taken,
         report.delay_spread_ms,
+        report.vote_share * 100.0,
         report.delay_samples,
-        report.sample_rate,
-        report.confidence
+        report.sample_rate
+    );
+    println!(
+        "confidence: GCC-PHAT peak {:.2} / clarity {:.2} · legacy correlation {:.3} (before the rewrite)",
+        report.peak, report.confidence, report.legacy_confidence
     );
     println!(
         "recommended: aec.delay_ms = {:.1}\nnote: {}",
@@ -656,18 +666,28 @@ fn cmd_calibrate(
     );
     for round in &report.rounds {
         println!(
-            "round {}: {:.2} ms ({} samples), confidence {:.2}",
-            round.round, round.delay_ms, round.delay_samples, round.confidence
+            "round {}: {:.2} ms ({} samples), PHAT peak {:.2} / clarity {:.2} / legacy {:.3}, candidates {:?}",
+            round.round,
+            round.delay_ms,
+            round.delay_samples,
+            round.peak,
+            round.confidence,
+            round.legacy_confidence,
+            round.candidates_ms
         );
     }
     println!(
-        "echo delay: {:.2} ms (average of {} round(s), spread {:.2} ms), {} samples @ {} Hz, confidence {:.2}",
+        "echo delay: {:.2} ms (voted from {} round(s), spread {:.2} ms, vote share {:.0}%), {} samples @ {} Hz",
         report.delay_ms,
         report.rounds_taken,
         report.delay_spread_ms,
+        report.vote_share * 100.0,
         report.delay_samples,
-        report.sample_rate,
-        report.confidence
+        report.sample_rate
+    );
+    println!(
+        "confidence: GCC-PHAT peak {:.2} / clarity {:.2} · legacy correlation {:.3} (before the rewrite)",
+        report.peak, report.confidence, report.legacy_confidence
     );
     println!(
         "recommended: aec.delay_ms = {:.1}\nnote: {}",
