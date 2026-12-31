@@ -108,6 +108,15 @@ impl AecStage {
                 "negative aec.delay_ms ignored (reference can only be delayed)"
             );
         }
+        // 用两帧静音给输出 FIFO 打底。
+        //
+        // 48 kHz 下每帧 960 样本 → 16 kHz 320 样本，而 AEC 的 hop 是 256 样本：每帧只能跑
+        // 1 或 2 个 hop（768 / 1536 样本），单帧产出永远凑不满 960。打底之后每帧都有富余，
+        // `process` 不会再拿 0 去补帧尾——否则每 4 帧里有 3 帧的末尾 192 个样本被清零，
+        // 听感就是持续的「断续」。
+        let prime = format.samples_for_ms(micweave_core::FRAME_MS) * 2;
+        let mut out_fifo = VecDeque::with_capacity(OUT_FIFO_CAPACITY);
+        out_fifo.extend(std::iter::repeat_n(0.0, prime));
         Ok(Self {
             format,
             engine,
@@ -120,7 +129,7 @@ impl AecStage {
             aligner,
             delay_ms: delay_samples as f64 * 1000.0 / AEC_SAMPLE_RATE as f64,
             telemetry,
-            out_fifo: VecDeque::with_capacity(OUT_FIFO_CAPACITY),
+            out_fifo,
             bypassed,
         })
     }
@@ -279,7 +288,10 @@ impl ProcessingStage for AecStage {
         }
         self.mic16.clear();
         self.ref16.clear();
+        // 复位后重新给输出 FIFO 打底，否则第一个淡入段又会出现帧尾补零的断点。
         self.out_fifo.clear();
+        let prime = self.format.samples_for_ms(micweave_core::FRAME_MS) * 2;
+        self.out_fifo.extend(std::iter::repeat_n(0.0, prime));
     }
 
     fn is_bypassed(&self) -> bool {
@@ -384,6 +396,30 @@ mod tests {
         assert!(rms(tail) > 0.01, "rms {}", rms(tail));
         let lat = stage.algorithmic_latency_ms();
         assert!((lat - 16.5).abs() < 2.0, "latency {lat} ms");
+    }
+
+    /// 48 kHz 下每帧 960 样本，而一个 hop 输出 768 样本：没有打底时帧尾会被补零，
+    /// 听感就是每 20 ms 出现一个 4 ms 的静音洞。这里断言稳态下帧尾仍有信号。
+    #[test]
+    fn steady_state_frames_have_no_zero_tail() {
+        let format = AudioFormat::mono(48_000);
+        let mut stage = make_stage(48_000);
+        let block_in: Vec<f32> = vec![0.3; 960];
+        let reference = vec![0.0f32; 960];
+        // 前几帧是打底淡入，从第 12 帧开始检查稳态。
+        for frame in 0..40 {
+            let mut block = block_in.clone();
+            stage.feed_reference(&reference).unwrap();
+            stage.process(&mut block, &format).unwrap();
+            if frame >= 12 {
+                let tail = &block[block.len() - 192..];
+                assert!(
+                    tail.iter().all(|v| v.abs() > 0.05),
+                    "frame {frame} tail was zero-padded: {:?}",
+                    &tail[..8]
+                );
+            }
+        }
     }
 
     #[test]

@@ -65,4 +65,10 @@ object MicWeaveBridge {
     @JvmStatic external fun stopSession(handle: Long)
 
     @JvmStatic external fun destroySession(handle: Long)
+
+    /**
+     * 一键导出管线诊断报告（Markdown，末尾附完整 JSON），返回报告文件路径；
+     * 失败返回空串。文件落在本应用的私有目录（`filesDir`）。
+     */
+    @JvmStatic external fun exportDiagnostics(handle: Long): String
 }

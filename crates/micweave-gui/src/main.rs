@@ -370,13 +370,6 @@ impl App {
             };
             return (text, COLOR_PENDING);
         }
-        if self.peer_capturing() {
-            let device = self.output_label();
-            return (
-                self.sf("state_peer_capturing", &[("device", &device)]),
-                COLOR_OK,
-            );
-        }
         if self.capture_on() {
             return (
                 self.sf("state_capturing", &[("peer", &peer_addr)]),
@@ -1146,6 +1139,66 @@ impl App {
         }
     }
 
+    /// 管线诊断面板：七级指标 + 一句话结论 + 一键导出。
+    ///
+    /// 语音断断续续时，这一屏能直接区分「采集没供上数」「传输断流/丢包」「播放欠载」：
+    /// 采集实时比、接收断流次数、PLC 占比、播放欠载次数与各阶段耗时都在这里。
+    fn pipeline_panel(&mut self, ui: &mut egui::Ui, status: &StatusFile) {
+        ui.heading(self.s("pipeline_diag"));
+        let Some(diag) = status.pipeline.as_ref() else {
+            ui.label(self.s("no_session"));
+            return;
+        };
+        ui.add(egui::Label::new(egui::RichText::new(&diag.verdict).strong()).wrap());
+        ui.label(format!(
+            "{} {:.1} fps / {:.1} · {} {:.2} · {} {:.0} ms (p95 {:.0} / max {:.0})",
+            self.s("diag_capture"),
+            diag.capture.frames_per_sec,
+            diag.capture.expected_frames_per_sec,
+            self.s("diag_realtime"),
+            diag.capture.realtime_ratio,
+            self.s("diag_tick"),
+            diag.loop_stats.tick_ms.p50_ms,
+            diag.loop_stats.tick_ms.p95_ms,
+            diag.loop_stats.tick_ms.max_ms
+        ));
+        ui.label(format!(
+            "{} {:.1} pkt/s · {} {:.1} pkt/s · {} {:.0} ms · {} {:.0}%",
+            self.s("diag_send"),
+            diag.send.packets_per_sec,
+            self.s("diag_recv"),
+            diag.receive.packets_per_sec,
+            self.s("diag_jitter"),
+            diag.decode.jitter_depth_ms,
+            self.s("diag_conceal"),
+            diag.decode.conceal_ratio * 100.0
+        ));
+        ui.label(format!(
+            "{} {:.1} fps · {} {:.0} ms · {} {} · {} {}",
+            self.s("diag_playback"),
+            diag.playback.frames_per_sec,
+            self.s("diag_buffer"),
+            diag.playback.ring_depth_ms,
+            self.s("diag_underrun"),
+            diag.playback.underruns,
+            self.s("diag_stall"),
+            diag.loop_stats.slow_ticks
+        ));
+        if ui.button(self.s("diag_export")).clicked() {
+            match self.session.as_ref().map(|s| s.export_diagnostics()) {
+                Some(Ok(path)) => {
+                    self.message = Some(format!("{} {}", self.s("diag_export_ok"), path.display()));
+                }
+                Some(Err(e)) => {
+                    self.last_error = Some(format!("{} {e}", self.s("diag_export_failed")));
+                }
+                None => {
+                    self.last_error = Some(self.s("no_session").to_string());
+                }
+            }
+        }
+    }
+
     fn status_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading(self.s("live_status"));
         let Some(status) = self.status() else {
@@ -1174,15 +1227,9 @@ impl App {
             .unwrap_or_default();
         let edges = status.forwards.clone();
         ui.label(format!(
-            "{}{}    {}{}",
+            "{}{}",
             self.s("capture_state"),
             if self.capture_on() {
-                self.s("on")
-            } else {
-                self.s("off")
-            },
-            self.s("peer_capture_state"),
-            if self.peer_capturing() {
                 self.s("on")
             } else {
                 self.s("off")
@@ -1257,6 +1304,9 @@ impl App {
         ui.add_space(8.0);
         ui.separator();
         self.link_test_panel(ui, &status);
+        ui.add_space(8.0);
+        ui.separator();
+        self.pipeline_panel(ui, &status);
         ui.add_space(8.0);
         ui.separator();
         ui.label(format!(

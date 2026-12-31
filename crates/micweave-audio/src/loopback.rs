@@ -108,6 +108,10 @@ impl AudioSource for WasapiLoopbackSource {
     fn buffered_samples(&self) -> usize {
         self.consumer.available()
     }
+
+    fn overflow_samples(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for WasapiLoopbackSource {

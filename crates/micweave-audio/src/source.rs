@@ -17,6 +17,8 @@ pub struct CpalSource {
     consumer: RingConsumer<f32>,
     errors: Arc<AtomicU64>,
     overflows: Arc<AtomicU64>,
+    /// 回调里因为环形缓冲满而丢掉的样本数（不是回调次数）。
+    dropped_samples: Arc<AtomicU64>,
 }
 
 // SAFETY: CPAL's `Stream` handle contains a raw pointer only as a marker; on every backend
@@ -52,6 +54,7 @@ impl CpalSource {
         let (producer, consumer) = ring_buffer::<f32>(capacity);
         let errors = Arc::new(AtomicU64::new(0));
         let overflows = Arc::new(AtomicU64::new(0));
+        let dropped_samples = Arc::new(AtomicU64::new(0));
         let stream = build_input_stream(
             &device,
             &stream_config,
@@ -59,6 +62,7 @@ impl CpalSource {
             producer,
             errors.clone(),
             overflows.clone(),
+            dropped_samples.clone(),
         )?;
         stream
             .play()
@@ -71,6 +75,7 @@ impl CpalSource {
             consumer,
             errors,
             overflows,
+            dropped_samples,
         })
     }
 
@@ -92,6 +97,11 @@ impl CpalSource {
     pub fn overflow_count(&self) -> u64 {
         self.overflows.load(Ordering::Relaxed)
     }
+
+    /// 回调丢掉的样本数（环形缓冲满）。用于区分「设备没给数据」和「没人取数据」。
+    pub fn dropped_samples(&self) -> u64 {
+        self.dropped_samples.load(Ordering::Relaxed)
+    }
 }
 
 impl AudioSource for CpalSource {
@@ -110,6 +120,14 @@ impl AudioSource for CpalSource {
     fn buffered_samples(&self) -> usize {
         self.consumer.available()
     }
+
+    fn overflow_samples(&self) -> u64 {
+        self.dropped_samples.load(Ordering::Relaxed)
+    }
+
+    fn error_count(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
 }
 
 fn build_input_stream(
@@ -119,12 +137,21 @@ fn build_input_stream(
     producer: RingProducer<f32>,
     errors: Arc<AtomicU64>,
     overflows: Arc<AtomicU64>,
+    dropped_samples: Arc<AtomicU64>,
 ) -> Result<cpal::Stream> {
     match sample_format {
-        cpal::SampleFormat::F32 => build_typed::<f32>(device, config, producer, errors, overflows),
-        cpal::SampleFormat::I16 => build_typed::<i16>(device, config, producer, errors, overflows),
-        cpal::SampleFormat::U16 => build_typed::<u16>(device, config, producer, errors, overflows),
-        cpal::SampleFormat::I32 => build_typed::<i32>(device, config, producer, errors, overflows),
+        cpal::SampleFormat::F32 => {
+            build_typed::<f32>(device, config, producer, errors, overflows, dropped_samples)
+        }
+        cpal::SampleFormat::I16 => {
+            build_typed::<i16>(device, config, producer, errors, overflows, dropped_samples)
+        }
+        cpal::SampleFormat::U16 => {
+            build_typed::<u16>(device, config, producer, errors, overflows, dropped_samples)
+        }
+        cpal::SampleFormat::I32 => {
+            build_typed::<i32>(device, config, producer, errors, overflows, dropped_samples)
+        }
         other => Err(Error::Device(format!(
             "unsupported input sample format {other:?}"
         ))),
@@ -137,6 +164,7 @@ fn build_typed<T>(
     mut producer: RingProducer<f32>,
     errors: Arc<AtomicU64>,
     overflows: Arc<AtomicU64>,
+    dropped_samples: Arc<AtomicU64>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + Sample,
@@ -151,15 +179,16 @@ where
             config,
             move |data: &[T], _info: &cpal::InputCallbackInfo| {
                 let mut dropped = 0usize;
-                for &sample in data {
+                for (idx, &sample) in data.iter().enumerate() {
                     let v: f32 = f32::from_sample(sample);
                     if !producer.push(v) {
-                        dropped = data.len();
+                        dropped = data.len() - idx;
                         break;
                     }
                 }
                 if dropped > 0 {
                     overflows.fetch_add(1, Ordering::Relaxed);
+                    dropped_samples.fetch_add(dropped as u64, Ordering::Relaxed);
                 }
             },
             err_cb,

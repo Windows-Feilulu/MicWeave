@@ -45,8 +45,6 @@ class MainActivity : AppCompatActivity() {
     private var playbackOnly = false
     /// 本机是否正在采集并发送（对应「开始采集」按钮）。
     private var capturing = false
-    /// 最近一次状态里对端是否在采集（决定是否禁用本机的「开始采集」）。
-    private var peerCapturing = false
     /// 通讯数据测试是否正在发包（一轮未跑完时按钮禁用，避免连点产生多轮/多文件）。
     private var linkSending = false
     /// 最近一次网络状态（连接状态、对端地址、对端是否在采集）。
@@ -73,6 +71,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var langButton: Button
     /// 通讯数据测试：点一下就让本机按固定节奏发探测包，电脑端负责记录成文件。
     private lateinit var linkTestButton: Button
+    /// 管线诊断：把采集/传输/播放每一级的实时指标与结论导出成一份 Markdown 报告。
+    private lateinit var exportButton: Button
     /// 客户端面板：每个已连接客户端一行（电平、网速、本机播放 / 推送采集两个开关）。
     private lateinit var clientPanel: LinearLayout
 
@@ -160,6 +160,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { statusView.text = MicWeaveBridge.devicesJson() }
         }
         linkTestButton = Button(this).apply { setOnClickListener { startLinkTest() } }
+        exportButton = Button(this).apply { setOnClickListener { exportDiagnostics() } }
 
         stateView = TextView(this).apply {
             textSize = 16f
@@ -182,6 +183,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(captureButton)
         root.addView(devicesButton)
         root.addView(linkTestButton)
+        root.addView(exportButton)
         root.addView(clientPanel)
         root.addView(stateView)
         root.addView(statusView)
@@ -275,6 +277,7 @@ class MainActivity : AppCompatActivity() {
         )
         devicesButton.text = Strings.t(lang, "devices")
         linkTestButton.text = Strings.t(lang, "link_test")
+        exportButton.text = Strings.t(lang, "export_diagnostics")
         renderState()
     }
 
@@ -443,7 +446,6 @@ class MainActivity : AppCompatActivity() {
         MicWeaveBridge.destroySession(handle)
         handle = 0
         capturing = false
-        peerCapturing = false
         lastNetwork = null
         abandonAudioFocus()
         startButton.isEnabled = true
@@ -459,7 +461,6 @@ class MainActivity : AppCompatActivity() {
         MicWeaveBridge.destroySession(handle)
         handle = 0
         capturing = false
-        peerCapturing = false
         lastNetwork = null
         abandonAudioFocus()
         startButton.isEnabled = true
@@ -489,9 +490,6 @@ class MainActivity : AppCompatActivity() {
                 String.format(Strings.t(lang, "state_listening"), LISTEN_PORT)
             }
             color = 0xFFB26A00.toInt()
-        } else if (peerCapturing) {
-            text = Strings.t(lang, "state_peer_capturing")
-            color = 0xFF1B7F3A.toInt()
         } else if (capturing) {
             text = Strings.t(lang, "state_capturing")
             color = 0xFF1B7F3A.toInt()
@@ -509,6 +507,27 @@ class MainActivity : AppCompatActivity() {
         captureButton.text = Strings.t(lang, if (capturing) "capture_stop" else "capture_start")
         // 没有对端时发探测包没有意义，直接置灰。
         linkTestButton.isEnabled = handle != 0L && connected && !linkSending
+        // 诊断报告随时可导出（不依赖对端，采集/播放的指标本身就有意义）。
+        exportButton.isEnabled = handle != 0L
+    }
+
+    /**
+     * 一键导出管线诊断报告：引擎把采集帧率/实时比、发送与接收包率、抖动缓冲深度、
+     * 播放欠载、会话线程卡顿等指标连同原始状态写成一个 Markdown 文件，路径回显在界面上。
+     */
+    private fun exportDiagnostics() {
+        if (handle == 0L) return
+        val path = try {
+            MicWeaveBridge.exportDiagnostics(handle)
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "export diagnostics unavailable", e)
+            ""
+        }
+        statusView.text = if (path.isNullOrBlank()) {
+            Strings.t(lang, "export_failed")
+        } else {
+            String.format(Strings.t(lang, "export_ok"), path)
+        }
     }
 
     /**
@@ -606,7 +625,6 @@ class MainActivity : AppCompatActivity() {
     private fun applyStatus(status: JSONObject) {
         val network = status.optJSONObject("network")
         lastNetwork = network
-        peerCapturing = network?.optBoolean("peer_active") == true
         // 通讯数据测试：一轮的进度与最近一次汇总（文件在对端程序运行目录里）。
         val link = status.optJSONObject("link_test")
         linkSending = link?.optBoolean("sending") == true
@@ -696,6 +714,33 @@ class MainActivity : AppCompatActivity() {
         if (aec != null) {
             lines += "${t("st_aec")}: ${aec.optString("backend")} · " +
                 String.format("%.1f ms", aec.optDouble("algorithmic_latency_ms"))
+        }
+        // 管线诊断：一眼看出瓶颈在哪一级（界面上一行，完整数据可一键导出）。
+        status.optJSONObject("pipeline")?.let { pipeline ->
+            val capture = pipeline.optJSONObject("capture")
+            val receive = pipeline.optJSONObject("receive")
+            val decode = pipeline.optJSONObject("decode")
+            val playback = pipeline.optJSONObject("playback")
+            val loopStats = pipeline.optJSONObject("loop_stats")
+            lines += String.format(
+                "%s: %.1f/%.1f fps · realtime %.2f · recv %.1f pkt/s · %.0f%% PLC · tick p95 %.0f ms",
+                t("st_pipeline"),
+                capture?.optDouble("frames_per_sec", 0.0) ?: 0.0,
+                capture?.optDouble("expected_frames_per_sec", 0.0) ?: 0.0,
+                capture?.optDouble("realtime_ratio", 0.0) ?: 0.0,
+                receive?.optDouble("packets_per_sec", 0.0) ?: 0.0,
+                (decode?.optDouble("conceal_ratio", 0.0) ?: 0.0) * 100.0,
+                loopStats?.optJSONObject("tick_ms")?.optDouble("p95_ms", 0.0) ?: 0.0,
+            )
+            lines += "${t("st_verdict")}: ${pipeline.optString("verdict")}"
+            if ((playback?.optLong("underruns", 0) ?: 0) > 0) {
+                lines += String.format(
+                    "%s: underrun %d · buffer %.0f ms",
+                    t("st_playback"),
+                    playback?.optLong("underruns", 0) ?: 0,
+                    playback?.optDouble("ring_depth_ms", 0.0) ?: 0.0,
+                )
+            }
         }
         statusView.text = lines.joinToString("\n")
     }

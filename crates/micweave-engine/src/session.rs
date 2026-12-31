@@ -14,6 +14,7 @@
 //! 客户端则决定自己的播放设备与是否播放。转发按独立流编码（每个源一个 Opus 编码器），
 //! 不做混音广播。
 
+use crate::diagnostics::{empty_diagnostics, PipelineDiagnostics, PipelineProbe};
 use crate::io_adapter::{ResamplingSink, ResamplingSource};
 use crate::linktest::{
     decode_probe, LinkTestOptions, LinkTestRecorder, LinkTestSender, LinkTestStatus,
@@ -156,6 +157,9 @@ pub struct StatusFile {
     /// 通讯数据测试（链路探测）状态：接收端文件路径与汇总。
     #[serde(default)]
     pub link_test: Option<LinkTestStatus>,
+    /// 管线诊断：采集 / 编码 / 发送 / 接收 / 解码 / 播放每一级的实时指标与结论。
+    #[serde(default)]
+    pub pipeline: Option<PipelineDiagnostics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +170,8 @@ pub struct SessionReport {
     pub tick_latency: LatencyStats,
     pub network: Option<NetworkStatus>,
     pub aec: AecStatus,
+    /// 会话收尾时的管线诊断（与状态文件里的同一份）。
+    pub pipeline: PipelineDiagnostics,
 }
 
 /// 会话运行时控制：采集开关 + 转发边开关 + 校准目标客户端。
@@ -337,9 +343,23 @@ impl ProcessingStage for GainStage {
     }
 }
 
-/// Upper bound of source reads per session tick. Audio sources are drained incrementally;
-/// this keeps a single tick bounded in memory and CPU time.
-const MAX_PULLS_PER_TICK: usize = 4;
+/// 单个 tick 里从采集设备读数据的时间预算。
+///
+/// 读设备本身是非阻塞的，正常情况一次就返回 0；只有会话线程被拖慢之后才有积压。给一段
+/// 时间预算而不是「最多读几次」，才能在缓冲积压时一次追平，又不至于让播放侧等到饿死。
+const CAPTURE_DRAIN_BUDGET: Duration = Duration::from_millis(3);
+
+/// 采集积压超过这么多帧（20 ms 帧约 1 秒）就认为落后太多，宁可丢掉最旧的一段。
+const MAX_BACKLOG_FRAMES: usize = 50;
+
+/// 积压超限时保留最新的帧数（约 100 ms）。
+const BACKLOG_KEEP_FRAMES: usize = 5;
+
+/// 采集设备打开失败后的重试间隔。
+///
+/// 打开设备可能阻塞几百毫秒（Android AAudio 尤其明显）。失败后每个 tick 都重试会让会话
+/// 线程几乎一直卡在打开设备上，采集只剩零星几帧。
+const OPEN_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// How often the session compares the bound devices with the live device list.
 const DEVICE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
@@ -407,7 +427,7 @@ impl RemoteOut {
         frame: &[f32],
         targets: &BTreeSet<ClientId>,
         tx: Option<&OutboundSender>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let n = self.encoder.encode(frame, &mut self.payload)?;
         if let Some(tx) = tx {
             for id in targets {
@@ -424,8 +444,17 @@ impl RemoteOut {
         self.seq = self.seq.wrapping_add(1);
         self.timestamp += (self.frame_samples / self.channels as usize) as u64;
         self.frames += 1;
-        Ok(())
+        Ok(n)
     }
+}
+
+/// 一次 `RemoteIn::pump` 解出的帧数明细（用于诊断补偿占比）。
+#[derive(Debug, Clone, Copy, Default)]
+struct PumpCounts {
+    frames: u64,
+    normal: u64,
+    fec: u64,
+    plc: u64,
 }
 
 /// 一个客户端的上行音频解码流（每个 `(客户端, 流)` 一套抖动缓冲与解码器）。
@@ -482,17 +511,22 @@ impl RemoteIn {
         self.rx_frames += 1;
     }
 
-    fn pump(&mut self) {
+    fn pump(&mut self) -> PumpCounts {
         let now_ms = self.now_ms();
+        let mut counts = PumpCounts::default();
         while let Some(res) = self.pipeline.pull(now_ms, &mut self.frame_buf) {
             self.pending
                 .extend_from_slice(&self.frame_buf[..res.samples]);
             self.frames += 1;
             self.samples += res.samples as u64;
-            if matches!(res.kind, DecodeKind::Plc | DecodeKind::Fec) {
-                // 统计口径与旧实现一致：concealed_frames 来自 pipeline 统计。
+            counts.frames += 1;
+            match res.kind {
+                DecodeKind::Normal => counts.normal += 1,
+                DecodeKind::Fec => counts.fec += 1,
+                DecodeKind::Plc => counts.plc += 1,
             }
         }
+        counts
     }
 
     fn concealed(&self) -> u64 {
@@ -524,6 +558,11 @@ struct SourceNode {
     state: DeviceState,
     hotplug_events: u64,
     last_device_probe: Instant,
+    /// 设备打开失败后的下次重试时间。
+    ///
+    /// 打开设备（尤其 Android 的 AAudio）可能阻塞几百毫秒，而失败时如果每个 tick 都重试，
+    /// 会话线程就会被反复卡住，采集只剩零星的帧——听感正是「一秒只出一小段声音」。
+    next_open_attempt: Instant,
     level_db: f32,
 }
 
@@ -755,8 +794,26 @@ fn rms_dbfs(buf: &[f32]) -> f32 {
 }
 
 impl Graph {
-    fn tick(&mut self, env: &TickEnv, link: &mut LinkTestState) -> Result<()> {
+    /// 跑一个 tick，返回本 tick 里最耗时的阶段（名字, 毫秒），供诊断报告定位卡顿。
+    fn tick(
+        &mut self,
+        env: &TickEnv,
+        link: &mut LinkTestState,
+        diag: &mut PipelineProbe,
+    ) -> Result<(&'static str, f64)> {
         let fs = env.frame_samples;
+        let mut slowest: (&'static str, f64) = ("tick", 0.0);
+        macro_rules! timed {
+            ($name:literal, $body:expr) => {{
+                let started = Instant::now();
+                let value = $body;
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                if ms > slowest.1 {
+                    slowest = ($name, ms);
+                }
+                value
+            }};
+        }
         // ---- 1. 入站包：按 (客户端, 流) 分发到各自的抖动缓冲 ----
         if let Some(inbound) = env.inbound {
             while let Ok(pkt) = inbound.try_recv() {
@@ -777,6 +834,7 @@ impl Graph {
                     FrameType::Opus => {}
                     _ => continue,
                 }
+                diag.received(Instant::now(), pkt.payload.len());
                 let key = (pkt.peer, pkt.stream);
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.remotes.entry(key) {
                     slot.insert(RemoteIn::new(
@@ -796,7 +854,26 @@ impl Graph {
 
         // ---- 2. 客户端音频：解码 → 转发 ----
         for ((peer, _), rx) in self.remotes.iter_mut() {
-            rx.pump();
+            let decode_started = Instant::now();
+            let decoded = rx.pump();
+            let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+            if decode_ms > slowest.1 {
+                slowest = ("decode", decode_ms);
+            }
+            diag.decoded(
+                decoded.frames,
+                decoded.normal,
+                decoded.fec,
+                decoded.plc,
+                decode_started.elapsed(),
+            );
+            let jitter = rx.pipeline.jitter_stats();
+            diag.jitter(
+                jitter.current_depth_ms,
+                jitter.target_delay_ms,
+                jitter.missing,
+                jitter.overflows,
+            );
             let dests = env.routing.remote.get(peer);
             while rx.pending.len() >= fs {
                 rx.frame_buf.copy_from_slice(&rx.pending[..fs]);
@@ -829,12 +906,17 @@ impl Graph {
         // ---- 3. 本机采集：读取 → 处理 → 转发 ----
         for src in self.sources.iter_mut() {
             // 采集开关决定设备的开与关：关闭时设备根本没打开，系统里也不会显示被占用。
-            if env.capture && !src.is_open() {
-                match src.open(env.cfg, env.synthetic) {
+            if env.capture && !src.is_open() && Instant::now() >= src.next_open_attempt {
+                let started = Instant::now();
+                let opened = src.open(env.cfg, env.synthetic);
+                diag.open_attempt(opened.is_ok(), started.elapsed());
+                match opened {
                     Ok(()) => {
                         tracing::info!(route = %src.name, device = ?src.device, "capture device opened");
                     }
                     Err(e) => {
+                        // 打开失败后按退避重试：每个 tick 都重试会把会话线程钉在 open 上。
+                        src.next_open_attempt = Instant::now() + OPEN_RETRY_BACKOFF;
                         if src.state != DeviceState::Degraded {
                             src.state = DeviceState::Degraded;
                             src.hotplug_events += 1;
@@ -846,7 +928,7 @@ impl Graph {
                 src.close();
                 tracing::info!(route = %src.name, "capture device closed");
             }
-            src.read_available();
+            timed!("capture-read", src.read_available(env.format, diag));
             let dests = env.routing.local.get(&src.name);
             while src.pending.len() >= fs {
                 src.frame_buf.copy_from_slice(&src.pending[..fs]);
@@ -854,11 +936,19 @@ impl Graph {
                 // 录音端显示的是「进 AEC 之前」的原始输入电平。
                 let level = rms_dbfs(&src.frame_buf);
                 src.level_db = 0.6 * src.level_db + 0.4 * level;
+                let process_started = Instant::now();
                 for stage in &mut src.stages {
                     stage.process(&mut src.frame_buf, &env.format)?;
                 }
+                let process_ms = process_started.elapsed().as_secs_f64() * 1000.0;
+                if process_ms > slowest.1 {
+                    slowest = ("capture-process", process_ms);
+                }
+                diag.processing(process_started.elapsed());
                 src.frames += 1;
                 src.samples += fs as u64;
+                diag.capture_frame(Instant::now());
+                diag.capture_samples(fs);
                 if let Some(dests) = dests {
                     for idx in &dests.sinks {
                         if let Some(sink) = self.sinks.get_mut(*idx) {
@@ -867,7 +957,11 @@ impl Graph {
                     }
                     if env.capture && !dests.clients.is_empty() {
                         if let Some(out) = self.outs.get_mut(&src.name) {
-                            out.send(&src.frame_buf, &dests.clients, env.outbound)?;
+                            let started = Instant::now();
+                            let encoded = out.send(&src.frame_buf, &dests.clients, env.outbound);
+                            let elapsed = started.elapsed();
+                            let bytes = timed!("encode", encoded)?;
+                            diag.encoded(1, bytes as u64, elapsed, 0);
                         }
                     }
                 }
@@ -876,9 +970,9 @@ impl Graph {
 
         // ---- 4. 目的地混音：按帧写入设备 ----
         for sink in self.sinks.iter_mut() {
-            sink.flush(&env.format)?;
+            timed!("playback-write", sink.flush(&env.format, diag))?;
         }
-        Ok(())
+        Ok(slowest)
     }
 }
 
@@ -920,23 +1014,30 @@ impl SourceNode {
         self.source.is_some()
     }
 
-    fn read_available(&mut self) {
+    /// 把设备环形缓冲里的数据全部取出来，不做「每次最多 4 次读取」的人为限流。
+    ///
+    /// 旧实现每 tick 最多读 4 个缓冲：一旦某个 tick 被拖慢（设备打开、状态写盘、系统调度），
+    /// 一个 tick 只能救回约 170 ms 的音频，其余全部在设备环形缓冲里溢出丢掉。手机上一秒只
+    /// 剩 0.1 秒声音就是这种「慢 tick + 定量读取」叠加的结果。现在改为读空为止，只在
+    /// 单 tick 耗时超过预算时留到下一个 tick（数据仍在缓冲里，不会静默丢失）。
+    fn read_available(&mut self, format: AudioFormat, diag: &mut PipelineProbe) {
         let Some(source) = self.source.as_mut() else {
             return;
         };
-        let mut pulls = 0usize;
         let frame_samples = self.frame_buf.len();
+        let budget = CAPTURE_DRAIN_BUDGET;
+        let drain_started = Instant::now();
         loop {
-            if pulls == MAX_PULLS_PER_TICK {
-                break;
-            }
+            let started = Instant::now();
             let n = match source.read(&mut self.read_buf) {
                 Ok(n) => n,
                 Err(e) => {
                     tracing::warn!(source = %self.name, error = %e, "capture read failed");
+                    diag.capture_read(0, started.elapsed());
                     break;
                 }
             };
+            diag.capture_read(n, started.elapsed());
             if n == 0 {
                 // Before the first frame the source simply has not filled its first buffer
                 // yet; that is start-up latency, not an underrun.
@@ -945,24 +1046,40 @@ impl SourceNode {
                 }
                 break;
             }
-            pulls += 1;
             self.pending.extend_from_slice(&self.read_buf[..n]);
+            // 一帧都没凑齐时不要因为预算退出：否则小缓冲设备（例如 2 ms 回调）永远凑不满帧。
+            if drain_started.elapsed() >= budget && self.pending.len() >= frame_samples {
+                break;
+            }
             if n < self.read_buf.len() {
                 break;
             }
         }
+        // 积压过多时宁可丢掉最旧的一段：保留「最新」的数据，延迟才不会越攒越大。
+        let max_backlog = self.frame_buf.len() * MAX_BACKLOG_FRAMES;
+        if self.pending.len() > max_backlog {
+            let excess = self.pending.len() - self.frame_buf.len() * BACKLOG_KEEP_FRAMES;
+            self.pending.drain(..excess);
+            diag.capture_backlog_dropped(excess);
+            tracing::warn!(
+                source = %self.name,
+                dropped_ms = excess as f64 * 1000.0
+                    / (format.sample_rate as f64 * format.channels as f64),
+                "capture backlog too deep, dropped oldest samples"
+            );
+        }
+        diag.capture_backlog(
+            source.buffered_samples(),
+            source.overflow_samples(),
+            source.error_count(),
+        );
         // Feed far-end reference to stages that need it (AEC).
         if let Some(reference) = self.reference.as_mut() {
-            let mut ref_pulls = 0usize;
             loop {
-                if ref_pulls == MAX_PULLS_PER_TICK {
-                    break;
-                }
                 let n = reference.read(&mut self.ref_buf).unwrap_or_default();
                 if n == 0 {
                     break;
                 }
-                ref_pulls += 1;
                 for stage in self.stages.iter_mut() {
                     let _ = stage.feed_reference(&self.ref_buf[..n]);
                 }
@@ -975,8 +1092,10 @@ impl SourceNode {
 }
 
 impl SinkNode {
-    fn flush(&mut self, format: &AudioFormat) -> Result<()> {
+    fn flush(&mut self, format: &AudioFormat, diag: &mut PipelineProbe) -> Result<()> {
         let fs = self.frame_buf.len();
+        let started = Instant::now();
+        let mut written = 0u64;
         while self.mix.len() >= fs {
             self.frame_buf.copy_from_slice(&self.mix[..fs]);
             self.mix.drain(..fs);
@@ -989,7 +1108,10 @@ impl SinkNode {
             self.sink.write(&self.frame_buf)?;
             self.frames += 1;
             self.samples += fs as u64;
+            written += 1;
         }
+        diag.played(written, started.elapsed(), self.sink.buffered_samples());
+        diag.playback_health(self.sink.underrun_count(), self.sink.error_count());
         // 没有任何源供数时不要让混音缓冲无限增长（例如对端掉线）。
         let cap = fs * 25;
         if self.mix.len() > cap {
@@ -1425,6 +1547,7 @@ fn empty_report(cfg: &Config) -> SessionReport {
             delay_ms: cfg.aec.delay_ms,
             erle_db: None,
         },
+        pipeline: empty_diagnostics(cfg.session.frame_ms),
     }
 }
 
@@ -1758,6 +1881,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 underruns: 0,
                 device,
                 is_default,
+                next_open_attempt: Instant::now(),
                 state: if capture_on {
                     DeviceState::Ok
                 } else {
@@ -1803,6 +1927,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     let mut tracker = LatencyTracker::new(16_384);
     let session_start = Instant::now();
     let mut last_status_write = Instant::now();
+    let mut last_device_probe = Instant::now();
     let status_path = opts.status_path.clone();
     let mut rate_sampler = RateSampler::default();
     let mut routing = Routing::default();
@@ -1814,8 +1939,15 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         link_test_receiver_meta(cfg, bridge.as_ref()),
     );
     let mut link_sender: Option<LinkTestSender> = None;
+    // 管线诊断：会话线程独占的计数器，每秒生成一份快照写进状态。
+    let mut probe = PipelineProbe::new(format, cfg.session.frame_ms);
+    // 状态文件写盘移到独立线程：`std::fs::write` 在某些平台（Android 外部存储）会阻塞
+    // 上百毫秒，把它留在会话线程上会直接吃掉音频帧。
+    let status_writer = StatusWriter::new(opts.status_path.clone());
+    let mut last_tick_at = Instant::now();
 
     loop {
+        let tick_started = Instant::now();
         // 一轮测试跑完（或本端没有在对端记录）之前，忽略新的点击：一次点击 = 一轮 = 一个文件。
         let sender_busy = link_sender.as_ref().map(|s| !s.is_done()).unwrap_or(false);
         if let Some(opts) = control.take_link_test() {
@@ -1836,6 +1968,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             // 每个 tick 补发到点该发的包：某次 tick 变慢也不会把整轮拖长。
             for payload in sender.poll_due(Instant::now(), 64) {
                 if let Some(bridge) = bridge.as_ref() {
+                    let bytes = payload.len();
                     let _ = bridge.outbound.send(OutboundAudio {
                         target: None,
                         stream_id: 0,
@@ -1844,14 +1977,17 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                         frame_type: FrameType::Test,
                         payload,
                     });
+                    probe.link_test_packet(bytes);
                 }
             }
         }
         // 路由表只在开关或客户端集合变化时重建。
+        let registry_started = Instant::now();
         let clients: Vec<ClientId> = bridge
             .as_ref()
             .map(|b| b.clients().into_iter().map(|c| c.id).collect())
             .unwrap_or_default();
+        probe.registry_lock(registry_started.elapsed());
         let version = control.version();
         if version != routing_version || clients != routing_clients {
             let overrides: BTreeMap<(String, String), bool> = control
@@ -1936,7 +2072,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             }
         }
 
-        let tick_started = Instant::now();
+        let capture_on = opts.capture.load(Ordering::Relaxed);
         let env = TickEnv {
             cfg,
             synthetic: opts.synthetic,
@@ -1945,17 +2081,37 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             frame_ms: cfg.session.frame_ms,
             jitter_target_ms: cfg.transport.jitter_target_ms,
             fec: cfg.transport.fec,
-            capture: opts.capture.load(Ordering::Relaxed),
+            capture: capture_on,
             inbound: inbound.as_ref(),
             outbound: bridge.as_ref().map(|b| &b.outbound),
             routing: &routing,
             tap: opts.inbound_tap.as_ref(),
             tap_client: control.tap_client(),
         };
-        graph.tick(&env, &mut link_state)?;
+        let slowest = graph.tick(&env, &mut link_state, &mut probe)?;
         link_state.poll();
-        probe_devices(&mut graph, cfg, opts.synthetic);
+        // 每秒对账一次「设备侧到底丢了多少」：出站队列满的包数由网桥记录。
+        if let Some(bridge) = bridge.as_ref() {
+            probe.recv_queue_dropped(bridge.dropped_inbound());
+        }
+        let probe_started = Instant::now();
+        if last_device_probe.elapsed() >= DEVICE_PROBE_INTERVAL {
+            last_device_probe = Instant::now();
+            probe_devices(&mut graph, cfg, opts.synthetic, &mut probe);
+        }
+        let probe_ms = probe_started.elapsed().as_secs_f64() * 1000.0;
+        let slowest = if probe_ms > slowest.1 {
+            // 探活也算进「本 tick 最慢阶段」，否则卡在枚举设备上会被误记到别的阶段。
+            ("device-probe", probe_ms)
+        } else {
+            slowest
+        };
+        // tick 间隔（而不是 tick 内的净工作时间）才反映会话循环有没有被拖慢：
+        // 一次 1.7 s 的卡顿会直接体现在下一次的间隔里。
+        let interval = tick_started.saturating_duration_since(last_tick_at);
+        last_tick_at = tick_started;
         tracker.push(tick_started.elapsed().as_secs_f64() * 1000.0);
+        probe.tick(interval, capture_on, Some(slowest));
 
         let elapsed = session_start.elapsed();
         if opts.stop.load(Ordering::Relaxed) || opts.duration.map(|d| elapsed >= d).unwrap_or(false)
@@ -1965,6 +2121,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         if last_status_write.elapsed() >= Duration::from_secs(1) {
             last_status_write = Instant::now();
             let rates = rate_sampler.sample(bridge.as_ref());
+            let pipeline = probe.snapshot(capture_on);
             let (status, _) = make_status(
                 cfg,
                 &graph,
@@ -1978,8 +2135,16 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 rates,
                 &build_aec_status(),
                 link_state.status(link_sender.as_ref()),
+                pipeline,
             );
-            publish_status(&status_path, opts.status_sink.as_ref(), &status);
+            let publish_started = Instant::now();
+            publish_status(
+                &status_path,
+                opts.status_sink.as_ref(),
+                &status_writer,
+                &status,
+            );
+            probe.status_write(publish_started.elapsed());
         }
         let spent = tick_started.elapsed();
         if spent < tick_period {
@@ -1992,6 +2157,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     let elapsed = session_start.elapsed();
     let tick_latency = tracker.stats();
     let final_rates = rate_sampler.sample(bridge.as_ref());
+    let final_pipeline = probe.snapshot(opts.capture.load(Ordering::Relaxed));
     let (final_status, report) = make_status(
         cfg,
         &graph,
@@ -2005,8 +2171,15 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         final_rates,
         &build_aec_status(),
         link_state.status(link_sender.as_ref()),
+        final_pipeline,
     );
-    publish_status(&opts.status_path, opts.status_sink.as_ref(), &final_status);
+    // 收尾这一次必须落盘（用户要拿到最终状态），所以同步写。
+    publish_status_blocking(
+        &opts.status_path,
+        opts.status_sink.as_ref(),
+        &status_writer,
+        &final_status,
+    );
     let _ = tick_latency;
     Ok(report)
 }
@@ -2017,6 +2190,228 @@ fn link_test_dir() -> PathBuf {
     std::env::var_os("MICWEAVE_LINKTEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn stats_line(label: &str, stats: &LatencyStats) -> String {
+    if stats.count == 0 {
+        return format!("- {label}：无样本\n");
+    }
+    format!(
+        "- {label}：p50 {:.2} ms · p95 {:.2} ms · max {:.2} ms（{} 个样本）\n",
+        stats.p50_ms, stats.p95_ms, stats.max_ms, stats.count
+    )
+}
+
+/// 把状态文件渲染成一份可直接阅读的 Markdown 报告（末尾附完整 JSON）。
+///
+/// 用户只需要把这一份文件发出来，就能看出音频到底断在哪一级：采集帧率、传输断流、
+/// 解码补偿占比、播放欠载、会话线程卡顿各有一节。
+pub fn diagnostics_markdown(status: &StatusFile) -> String {
+    let mut out = String::with_capacity(8192);
+    out.push_str("# MicWeave 管线诊断报告\n\n");
+    out.push_str(&format!(
+        "- 会话：{}（pid {}）\n- 运行时长：{:.1} s\n- 版本：{} / {} {}\n- 帧格式：{} Hz · {} ch · {} ms\n",
+        status.name,
+        status.pid,
+        status.uptime_secs,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        status.session_format.sample_rate,
+        status.session_format.channels,
+        status
+            .pipeline
+            .as_ref()
+            .map(|p| p.frame_ms)
+            .unwrap_or(micweave_core::FRAME_MS),
+    ));
+    let Some(diag) = status.pipeline.as_ref() else {
+        out.push_str("\n> 会话尚未产出管线指标。\n");
+        return out;
+    };
+    out.push_str(&format!("\n## 结论\n\n> {}\n\n", diag.verdict));
+
+    out.push_str("## 会话循环\n\n");
+    out.push_str(&format!(
+        "- tick 速率：{:.1} 次/秒（慢 tick {} 次，最长 {:.0} ms，最慢阶段 `{}`）\n",
+        diag.loop_stats.ticks_per_sec,
+        diag.loop_stats.slow_ticks,
+        diag.loop_stats.longest_stall_ms,
+        if diag.loop_stats.longest_stall_stage.is_empty() {
+            "unknown"
+        } else {
+            &diag.loop_stats.longest_stall_stage
+        }
+    ));
+    out.push_str(&stats_line("tick 耗时", &diag.loop_stats.tick_ms));
+    out.push_str(&stats_line(
+        "状态写盘提交",
+        &diag.loop_stats.status_write_ms,
+    ));
+    out.push_str(&stats_line("设备探活", &diag.loop_stats.device_probe_ms));
+    out.push_str(&stats_line(
+        "客户端注册表读取",
+        &diag.loop_stats.registry_lock_ms,
+    ));
+
+    out.push_str("\n## 采集侧\n\n");
+    out.push_str(&format!(
+        "- 实时比：{:.3}（1.0 = 跑满实时，0.1 = 只有十分之一）\n- 帧率：{:.1} 帧/秒（期望 {:.1}），累计 {} 帧 / {} 样本\n- 读设备：{} 次调用，其中 {} 次读到 0；设备回调丢弃 {} 样本，设备错误 {} 次\n- 设备环形缓冲剩余 {:.0} ms；打开设备 {} 次（失败 {} 次）；积压主动丢弃 {} 样本\n",
+        diag.capture.realtime_ratio,
+        diag.capture.frames_per_sec,
+        diag.capture.expected_frames_per_sec,
+        diag.capture.frames,
+        diag.capture.samples,
+        diag.capture.read_calls,
+        diag.capture.empty_reads,
+        diag.capture.device_dropped_samples,
+        diag.capture.device_errors,
+        diag.capture.ring_depth_ms,
+        diag.capture.open_attempts,
+        diag.capture.open_failures,
+        diag.capture.backlog_dropped_samples
+    ));
+    out.push_str(&stats_line("采集帧间隔", &diag.capture.frame_interval_ms));
+    out.push_str(&stats_line("读设备耗时", &diag.capture.read_ms));
+    out.push_str(&stats_line("处理链（AEC 等）", &diag.capture.processing_ms));
+    out.push_str(&stats_line("打开设备耗时", &diag.capture.open_ms));
+
+    out.push_str("\n## 发送侧\n\n");
+    out.push_str(&format!(
+        "- 已发 {} 包 / {} 字节，最近 {:.1} 包/秒；出站队列丢弃 {} 包，探测包 {} 个\n",
+        diag.send.packets,
+        diag.send.bytes,
+        diag.send.packets_per_sec,
+        diag.send.queue_dropped,
+        diag.send.link_test_packets
+    ));
+    out.push_str(&stats_line("编码耗时", &diag.send.encode_ms));
+
+    out.push_str("\n## 接收侧\n\n");
+    out.push_str(&format!(
+        "- 已收 {} 包 / {} 字节，最近 {:.1} 包/秒；最大间隔 {:.0} ms，>500 ms 断流 {} 次，入站队列丢弃 {} 包\n",
+        diag.receive.packets,
+        diag.receive.bytes,
+        diag.receive.packets_per_sec,
+        diag.receive.max_gap_ms,
+        diag.receive.gaps_gt_500ms,
+        diag.receive.queue_dropped
+    ));
+    out.push_str(&stats_line("包到达间隔", &diag.receive.inter_arrival_ms));
+
+    out.push_str("\n## 解码侧\n\n");
+    out.push_str(&format!(
+        "- 解码 {} 帧（{:.1} 帧/秒）：正常 {} / FEC {} / PLC {}，补偿占比 {:.1}%\n- 抖动缓冲：当前 {:.0} ms / 目标 {:.0} ms，缺包 {} 次，溢出 {} 次\n",
+        diag.decode.frames,
+        diag.decode.frames_per_sec,
+        diag.decode.normal,
+        diag.decode.fec,
+        diag.decode.plc,
+        diag.decode.conceal_ratio * 100.0,
+        diag.decode.jitter_depth_ms,
+        diag.decode.jitter_target_ms,
+        diag.decode.jitter_missing,
+        diag.decode.jitter_overflows
+    ));
+    out.push_str(&stats_line("解码耗时", &diag.decode.decode_ms));
+
+    out.push_str("\n## 播放侧\n\n");
+    out.push_str(&format!(
+        "- 写入设备 {} 帧（{:.1} 帧/秒），播放缓冲深度 {:.0} ms，硬件欠载 {} 次，设备错误 {} 次\n",
+        diag.playback.frames,
+        diag.playback.frames_per_sec,
+        diag.playback.ring_depth_ms,
+        diag.playback.underruns,
+        diag.playback.errors
+    ));
+    out.push_str(&stats_line("写设备耗时", &diag.playback.write_ms));
+
+    out.push_str("\n## 路由\n\n");
+    for route in &status.routes {
+        out.push_str(&format!(
+            "- `{}`（{}）{} 帧 / {} 样本，电平 {:.1} dBFS，设备 {:?}（{}），热插拔 {}\n",
+            route.name,
+            route.mode,
+            route.frames,
+            route.samples,
+            route.level_db,
+            route.device,
+            route.device_state,
+            route.hotplug_events
+        ));
+    }
+    if let Some(net) = status.network.as_ref() {
+        out.push_str(&format!(
+            "\n## 网络\n\n- 本端 {}（role {}），对端 {}，已连接 {}，客户端 {}\n- 收 {} 帧，发 {} 字节 / 收 {} 字节\n",
+            net.local_addr,
+            net.role,
+            net.peer_addr,
+            net.connected,
+            net.clients.len(),
+            net.rx_frames,
+            net.tx_bytes,
+            net.rx_bytes
+        ));
+        for client in &net.clients {
+            out.push_str(&format!(
+                "  - 客户端 #{} {} 名={:?} 采集中={} 电平 {:.1} dBFS {} 帧\n",
+                client.id,
+                client.addr,
+                client.name,
+                client.capturing,
+                client.level_db,
+                client.rx_frames
+            ));
+        }
+    }
+    if let Some(link) = status.link_test.as_ref() {
+        if let Some(summary) = link.summary.as_ref() {
+            out.push_str(&format!(
+                "\n## 通讯数据测试\n\n- 文件 {}\n- 收到 {}/{}，丢 {}，损坏 {}，重复 {}，乱序 {}\n- 相对延迟 {:.2}/{:.2}/{:.2} ms（min/mean/max），抖动 {:.2} ms，时钟偏差 {:.1} ppm\n",
+                summary.path,
+                summary.unique,
+                summary.declared_total,
+                summary.lost,
+                summary.corrupt,
+                summary.duplicates,
+                summary.reordered,
+                summary.delay_ms_min,
+                summary.delay_ms_mean,
+                summary.delay_ms_max,
+                summary.jitter_ms,
+                summary.clock_skew_ppm
+            ));
+        }
+    }
+
+    out.push_str("\n## 原始状态（JSON）\n\n```json\n");
+    match serde_json::to_string_pretty(status) {
+        Ok(json) => out.push_str(&json),
+        Err(e) => out.push_str(&format!("{{\"error\":\"{e}\"}}")),
+    }
+    out.push_str("\n```\n");
+    out
+}
+
+/// 把当前状态导出成一份完整的 Markdown 诊断报告（含原始 JSON），返回文件路径。
+pub fn export_diagnostics(status: &StatusFile) -> Result<PathBuf> {
+    export_diagnostics_to(status, &link_test_dir())
+}
+
+/// 同 [`export_diagnostics`]，但显式指定输出目录（测试与自定义归档位置）。
+pub fn export_diagnostics_to(status: &StatusFile, dir: &std::path::Path) -> Result<PathBuf> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        tracing::warn!(dir = %dir.display(), error = %e, "cannot create diagnostics directory");
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("micweave-pipeline-{stamp}.md"));
+    std::fs::write(&path, diagnostics_markdown(status))
+        .map_err(|e| Error::Device(format!("写诊断报告失败 {}: {e}", path.display())))?;
+    tracing::info!(path = %path.display(), "pipeline diagnostics report written");
+    Ok(path)
 }
 
 /// 通讯数据测试文件里记录的「接收端信息」：平台、版本、网络与会话配置、设备列表。
@@ -2061,10 +2456,16 @@ fn link_test_receiver_meta(cfg: &Config, bridge: Option<&NetworkBridge>) -> serd
 }
 
 /// 探测设备丢失 / 默认设备切换，重建受影响的一侧。
-fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool) {
+fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool, diag: &mut PipelineProbe) {
     if synthetic {
         return;
     }
+    // 移动端没有「换设备」入口，枚举本身又可能阻塞几百毫秒（AAudio 打开临时流来查询），
+    // 每 2 秒在会话线程上做一次会直接吃掉音频时间，因此移动端完全跳过周期探活。
+    if cfg!(target_os = "android") {
+        return;
+    }
+    let started = Instant::now();
     let format = AudioFormat::new(cfg.session.sample_rate, cfg.session.channels);
     for src in &mut graph.sources {
         // 采集关闭的源没有打开设备，不参与探活，也不会被“降级”。
@@ -2134,6 +2535,7 @@ fn probe_devices(graph: &mut Graph, cfg: &Config, synthetic: bool) {
             }
         }
     }
+    diag.device_probe(started.elapsed());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2150,6 +2552,7 @@ fn make_status(
     totals: (f64, f64),
     aec: &AecStatus,
     link_test: Option<LinkTestStatus>,
+    pipeline: PipelineDiagnostics,
 ) -> (StatusFile, SessionReport) {
     let snapshots = bridge.map(|b| b.clients()).unwrap_or_default();
     let per_client = rates.sample_clients(&snapshots);
@@ -2310,6 +2713,7 @@ fn make_status(
         aec: aec.clone(),
         forwards: routing.edges.clone(),
         link_test,
+        pipeline: Some(pipeline.clone()),
     };
     let report = SessionReport {
         name: cfg.session.name.clone(),
@@ -2318,20 +2722,96 @@ fn make_status(
         tick_latency: tracker.stats(),
         network,
         aec: aec.clone(),
+        pipeline,
     };
     (status, report)
 }
 
-/// Write the status file and mirror it into the in-memory sink (if any).
-fn publish_status(path: &PathBuf, sink: Option<&Arc<Mutex<StatusFile>>>, status: &StatusFile) {
-    if let Ok(json) = serde_json::to_string_pretty(status) {
-        let _ = std::fs::write(path, json);
+/// 状态文件的落盘线程。
+///
+/// 会话线程每秒产出一份 [`StatusFile`]：内存里的副本（界面直接读）同步更新，文件写盘交给
+/// 这个线程。这样即使文件系统卡住几百毫秒，音频管线也不受影响——旧实现直接在会话线程里
+/// `fs::write`，在 Android 上足以把采集打断成「一秒只出一小段」。
+struct StatusWriter {
+    tx: Option<std::sync::mpsc::SyncSender<StatusFile>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StatusWriter {
+    fn new(path: PathBuf) -> Self {
+        // 只留两个槽位：写盘跟不上时宁可丢掉一帧状态，也不要排队拖慢会话。
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StatusFile>(2);
+        let join = std::thread::Builder::new()
+            .name("micweave-status".into())
+            .spawn(move || {
+                for status in rx {
+                    write_status_file(&path, &status);
+                }
+            })
+            .ok();
+        Self { tx: Some(tx), join }
     }
+
+    fn try_publish(&self, status: &StatusFile) {
+        if let Some(tx) = &self.tx {
+            // 队列满说明上一份还没写完：这一份只更新内存副本即可。
+            let _ = tx.try_send(status.clone());
+        }
+    }
+
+    fn publish_blocking(&self, status: StatusFile) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(status);
+        }
+    }
+}
+
+impl Drop for StatusWriter {
+    fn drop(&mut self) {
+        // 先关掉发送端让写线程退出，再等它把最后一份写完，避免退出时丢状态文件。
+        self.tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn write_status_file(path: &PathBuf, status: &StatusFile) {
+    if let Ok(json) = serde_json::to_string_pretty(status) {
+        if let Err(e) = std::fs::write(path, json) {
+            tracing::debug!(error = %e, path = %path.display(), "status file write failed");
+        }
+    }
+}
+
+/// 更新内存副本并请写线程落盘（不阻塞音频线程）。
+fn publish_status(
+    _path: &PathBuf,
+    sink: Option<&Arc<Mutex<StatusFile>>>,
+    writer: &StatusWriter,
+    status: &StatusFile,
+) {
     if let Some(sink) = sink {
         if let Ok(mut guard) = sink.lock() {
             *guard = status.clone();
         }
     }
+    writer.try_publish(status);
+}
+
+/// 会话收尾用：必须确保最后一份状态真的写到磁盘上。
+fn publish_status_blocking(
+    _path: &PathBuf,
+    sink: Option<&Arc<Mutex<StatusFile>>>,
+    writer: &StatusWriter,
+    status: &StatusFile,
+) {
+    if let Some(sink) = sink {
+        if let Ok(mut guard) = sink.lock() {
+            *guard = status.clone();
+        }
+    }
+    writer.publish_blocking(status.clone());
 }
 
 /// A session running on its own thread, controlled by an embedder (FFI, GUI, tests).
@@ -2396,6 +2876,7 @@ impl SessionHandle {
             },
             forwards: Vec::new(),
             link_test: None,
+            pipeline: Some(empty_diagnostics(opts.config.session.frame_ms)),
         }));
         opts.status_sink = Some(status.clone());
         let capture = opts.capture.clone();
@@ -2472,6 +2953,14 @@ impl SessionHandle {
     /// 通讯数据测试的当前状态（文件路径、进度、最近一次汇总）。
     pub fn link_test_status(&self) -> Option<LinkTestStatus> {
         self.status.lock().ok().and_then(|s| s.link_test.clone())
+    }
+
+    /// 一键导出管线诊断报告（Markdown，末尾附完整 JSON），返回文件路径。
+    pub fn export_diagnostics(&self) -> Result<PathBuf> {
+        let status = self
+            .status()
+            .ok_or_else(|| Error::Device("会话状态不可用，无法导出诊断报告".into()))?;
+        export_diagnostics(&status)
     }
 
     /// Echo-delay calibration over the live call: play the probe locally, detect it in the audio
@@ -2610,6 +3099,141 @@ mod tests {
         assert_eq!(saved.routes[0].device_state, "ok");
         assert_eq!(saved.routes[0].hotplug_events, 0);
         let _ = std::fs::remove_file(status);
+    }
+
+    /// 采集侧一次要把设备缓冲读空：旧实现每 tick 最多读 4 个缓冲（约 170 ms），
+    /// 会话线程被拖慢一次就永久丢掉其余音频，手机上表现为「一秒只出 0.1 秒声音」。
+    #[test]
+    fn capture_drains_the_whole_device_buffer_in_one_tick() {
+        let format = AudioFormat::mono(48_000);
+        let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
+        // 0.5 秒的数据 = 24000 样本，超过旧实现 4 × 2048 = 8192 的上限。
+        let data = vec![0.25f32; 24_000];
+        let source = micweave_audio::BufferSource::new("dump", format, data, false);
+        let mut node = SourceNode {
+            name: "dump".into(),
+            ep: EndpointConfig::Mic { device: None },
+            source: Some(Box::new(source)),
+            reference: None,
+            stages: Vec::new(),
+            pending: Vec::new(),
+            read_buf: vec![0.0; 2048.max(frame_samples)],
+            ref_buf: vec![0.0; 2048.max(frame_samples)],
+            frame_buf: vec![0.0; frame_samples],
+            frames: 0,
+            samples: 0,
+            underruns: 0,
+            device: None,
+            is_default: false,
+            state: DeviceState::Ok,
+            hotplug_events: 0,
+            last_device_probe: Instant::now(),
+            next_open_attempt: Instant::now(),
+            level_db: -100.0,
+        };
+        let mut probe = PipelineProbe::new(format, micweave_core::FRAME_MS);
+        node.read_available(format, &mut probe);
+        assert_eq!(
+            node.pending.len(),
+            24_000,
+            "must drain the whole buffer, got {}",
+            node.pending.len()
+        );
+        let snap = probe.snapshot(true);
+        assert_eq!(snap.capture.backlog_dropped_samples, 0);
+    }
+
+    /// 积压超过上限时丢最旧的样本，保住延迟；丢弃量必须计入诊断。
+    #[test]
+    fn deep_capture_backlog_drops_oldest_and_counts_it() {
+        let format = AudioFormat::mono(48_000);
+        let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
+        // 3 秒缓冲，远超 MAX_BACKLOG_FRAMES（50 帧 = 1 秒）。
+        let data = vec![0.1f32; 48_000 * 3];
+        let source = micweave_audio::BufferSource::new("deep", format, data, false);
+        let mut node = SourceNode {
+            name: "deep".into(),
+            ep: EndpointConfig::Mic { device: None },
+            source: Some(Box::new(source)),
+            reference: None,
+            stages: Vec::new(),
+            pending: Vec::new(),
+            read_buf: vec![0.0; 2048.max(frame_samples)],
+            ref_buf: vec![0.0; 2048.max(frame_samples)],
+            frame_buf: vec![0.0; frame_samples],
+            frames: 0,
+            samples: 0,
+            underruns: 0,
+            device: None,
+            is_default: false,
+            state: DeviceState::Ok,
+            hotplug_events: 0,
+            last_device_probe: Instant::now(),
+            next_open_attempt: Instant::now(),
+            level_db: -100.0,
+        };
+        let mut probe = PipelineProbe::new(format, micweave_core::FRAME_MS);
+        node.read_available(format, &mut probe);
+        let snap = probe.snapshot(true);
+        assert!(
+            snap.capture.backlog_dropped_samples > 0,
+            "deep backlog must be trimmed"
+        );
+        assert!(
+            node.pending.len() <= frame_samples * BACKLOG_KEEP_FRAMES,
+            "pending {} frames",
+            node.pending.len() / frame_samples
+        );
+    }
+
+    #[test]
+    fn diagnostics_report_lists_every_stage() {
+        let status = StatusFile {
+            pid: std::process::id(),
+            name: "diag-test".into(),
+            running: true,
+            started_at_unix: 0,
+            uptime_secs: 12.5,
+            session_format: AudioFormat::mono(48_000),
+            routes: Vec::new(),
+            tick_latency: micweave_core::LatencyStats {
+                count: 0,
+                min_ms: 0.0,
+                p50_ms: 0.0,
+                p95_ms: 0.0,
+                p99_ms: 0.0,
+                max_ms: 0.0,
+                mean_ms: 0.0,
+            },
+            network: None,
+            aec: AecStatus {
+                enabled: false,
+                bypassed: false,
+                backend: "disabled".into(),
+                algorithmic_latency_ms: 0.0,
+                delay_ms: 0.0,
+                erle_db: None,
+            },
+            forwards: Vec::new(),
+            link_test: None,
+            pipeline: Some(empty_diagnostics(20)),
+        };
+        let md = diagnostics_markdown(&status);
+        for section in [
+            "# MicWeave 管线诊断报告",
+            "## 结论",
+            "## 会话循环",
+            "## 采集侧",
+            "## 发送侧",
+            "## 接收侧",
+            "## 解码侧",
+            "## 播放侧",
+            "## 原始状态（JSON）",
+        ] {
+            assert!(md.contains(section), "missing section {section}");
+        }
+        // 报告是「一份」完整文件：正文 + 附录 JSON 都在里面。
+        assert!(md.contains("\"pipeline\""));
     }
 
     #[test]

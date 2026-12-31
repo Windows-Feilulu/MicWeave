@@ -62,6 +62,19 @@ object Strings {
         Triple("client_play_local", "本机播放", "play locally"),
         Triple("client_push_capture", "推送本机采集", "send my capture"),
         Triple("link_test", "通讯数据测试", "Link test"),
+        Triple("export_diagnostics", "导出诊断报告", "Export diagnostics"),
+        Triple(
+            "export_ok",
+            "诊断报告已写入：%s",
+            "Diagnostics report written to: %s",
+        ),
+        Triple(
+            "export_failed",
+            "导出诊断报告失败（会话未运行或目录不可写）",
+            "Failed to export diagnostics (session not running or directory not writable)",
+        ),
+        Triple("st_pipeline", "管线", "Pipeline"),
+        Triple("st_verdict", "诊断结论", "Diagnosis"),
         Triple(
             "link_test_started",
             "已开始发送测试数据（一轮 1000 包，约 5 秒），电脑端会在其程序运行目录生成一个记录文件。",

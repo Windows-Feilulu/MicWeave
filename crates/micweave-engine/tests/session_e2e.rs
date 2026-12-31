@@ -25,6 +25,59 @@ fn free_udp_port() -> u16 {
     socket.local_addr().unwrap().port()
 }
 
+#[test]
+fn pipeline_diagnostics_track_a_realtime_synthetic_feed() {
+    // 合成正弦源按实时节奏供给（50 帧/秒）：诊断里的实时比应接近 1，且没有任何积压丢弃。
+    let cfg = Config {
+        routes: vec![RouteConfig {
+            name: "tone-null".into(),
+            source: EndpointConfig::TestTone {
+                frequency_hz: 440.0,
+                amplitude: 0.25,
+            },
+            processing: Vec::new(),
+            sink: EndpointConfig::Null,
+        }],
+        ..Config::default()
+    };
+    let mut opts = synthetic_options(cfg);
+    opts.duration = Some(Duration::from_millis(2_000));
+    let handle = SessionHandle::spawn(opts).unwrap();
+    std::thread::sleep(Duration::from_millis(1_400));
+    let live = handle.status().expect("live status");
+    let live_diag = live.pipeline.expect("pipeline section present");
+    assert!(
+        live_diag.capture.frames_per_sec > 30.0,
+        "capture rate {} fps",
+        live_diag.capture.frames_per_sec
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    let report = handle.shutdown().unwrap();
+    let diag = &report.pipeline;
+    assert!(
+        diag.capture.realtime_ratio > 0.9,
+        "realtime ratio {}",
+        diag.capture.realtime_ratio
+    );
+    assert!(
+        diag.capture.frames >= 80,
+        "captured {} frames in 2 s",
+        diag.capture.frames
+    );
+    assert_eq!(diag.capture.backlog_dropped_samples, 0);
+    assert!(
+        diag.loop_stats.tick_ms.p95_ms < 50.0,
+        "tick p95 {}",
+        diag.loop_stats.tick_ms.p95_ms
+    );
+    assert!(
+        diag.playback.frames >= 80,
+        "played {} frames",
+        diag.playback.frames
+    );
+    assert!(!diag.verdict.is_empty());
+}
+
 /// Listener (server) config: `network → virtual_mic`, fixed port.
 fn listener_config(port: u16, key: Option<&str>, name: &str) -> Config {
     let mut cfg = micweave_core::config_from_presets(
@@ -134,11 +187,7 @@ fn network_session_pair_delivers_audio_end_to_end() {
     assert!(send_route.frames >= 25, "sent {} frames", send_route.frames);
     assert!(send_report.network.is_some(), "sender bridge missing");
     // 个别帧可能因为对端在这一帧之后才离开（Bye / 超时）而被丢弃；成百上千才是队列溢出。
-    let dropped = send_report
-        .network
-        .as_ref()
-        .unwrap()
-        .dropped_outbound;
+    let dropped = send_report.network.as_ref().unwrap().dropped_outbound;
     assert!(dropped <= 5, "outbound queue overflowed: {dropped} dropped");
 
     let recv_route = &recv_report.routes[0];

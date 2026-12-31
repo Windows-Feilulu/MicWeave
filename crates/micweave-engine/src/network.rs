@@ -147,6 +147,8 @@ pub struct NetworkBridge {
     /// 本端在服务端侧登记的编号（客户端角色由握手得到；服务端为 `0`）。
     pub self_id: ClientId,
     pub dropped_outbound: Arc<AtomicU64>,
+    /// 入站队列满被丢掉的包数（会话线程跟不上网络线程时增长）。
+    dropped_inbound: Arc<AtomicU64>,
     pub counters: Arc<NetworkCounters>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -177,6 +179,11 @@ impl NetworkBridge {
     /// Whether a peer is currently paired (drives the `connected` status flag).
     pub fn peer_connected(&self) -> bool {
         self.peer_addr().is_some()
+    }
+
+    /// 入站队列溢出的包数（诊断用）。
+    pub fn dropped_inbound(&self) -> u64 {
+        self.dropped_inbound.load(Ordering::Relaxed)
     }
 
     /// Address shown in the UI: the live peer, or `waiting` when a listener is alone again.
@@ -219,6 +226,7 @@ pub fn spawn_network_bridge(
     let (in_tx, in_rx) = mpsc::sync_channel::<InboundPacket>(1024);
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(SocketAddr, &'static str, ClientId)>>(1);
     let dropped_outbound = Arc::new(AtomicU64::new(0));
+    let dropped_inbound = Arc::new(AtomicU64::new(0));
     let counters = Arc::new(NetworkCounters::default());
     let registry: Registry = Arc::new(Mutex::new(BTreeMap::new()));
     let cfg = transport.clone();
@@ -226,6 +234,7 @@ pub fn spawn_network_bridge(
     let thread_registry = registry.clone();
     let thread_counters = counters.clone();
     let thread_dropped = dropped_outbound.clone();
+    let thread_dropped_in = dropped_inbound.clone();
     let thread = std::thread::Builder::new()
         .name("micweave-net".into())
         .spawn(move || {
@@ -488,6 +497,7 @@ pub fn spawn_network_bridge(
                                 payload: pkt.payload,
                             };
                             if in_tx.try_send(inbound).is_err() {
+                                thread_dropped_in.fetch_add(1, Ordering::Relaxed);
                                 tracing::debug!("inbound packet queue full, dropping");
                             }
                         }
@@ -553,6 +563,7 @@ pub fn spawn_network_bridge(
         role,
         self_id,
         dropped_outbound,
+        dropped_inbound,
         counters,
         stop,
         thread: Some(thread),

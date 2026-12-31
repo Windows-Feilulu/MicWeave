@@ -5,6 +5,7 @@
 //! the C ABI bridge (`micweave-ffi`) are both thin front-ends over this crate.
 
 pub mod calibrate;
+pub mod diagnostics;
 pub mod io_adapter;
 pub mod linktest;
 pub mod network;
@@ -13,6 +14,10 @@ pub mod session;
 pub use calibrate::{
     chirp_probe, measure_delay, run_calibration, run_remote_calibration, CalibrationOptions,
     CalibrationReport, CalibrationRound, InboundTap, CALIBRATION_RATE,
+};
+pub use diagnostics::{
+    empty_diagnostics, CaptureDiag, DecodeDiag, LoopDiag, PipelineDiagnostics, PipelineProbe,
+    PlaybackDiag, ReceiveDiag, SendDiag,
 };
 pub use io_adapter::{ResamplingSink, ResamplingSource};
 pub use linktest::{
@@ -24,6 +29,7 @@ pub use network::{
     OutboundSender, SERVER_PEER,
 };
 pub use session::{
-    run_session, AecStatus, ClientStatus, ForwardEdge, NetworkStatus, RouteReport, SessionControl,
-    SessionHandle, SessionOptions, SessionReport, StatusFile,
+    diagnostics_markdown, export_diagnostics, export_diagnostics_to, run_session, AecStatus,
+    ClientStatus, ForwardEdge, NetworkStatus, RouteReport, SessionControl, SessionHandle,
+    SessionOptions, SessionReport, StatusFile,
 };

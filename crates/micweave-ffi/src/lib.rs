@@ -343,6 +343,34 @@ pub unsafe extern "C" fn micweave_session_set_forward(
     }
 }
 
+/// 一键导出管线诊断报告（Markdown，末尾附完整 JSON）。
+///
+/// 返回报告文件的绝对路径（调用方负责 `micweave_string_free`），失败返回 NULL。
+///
+/// # Safety
+/// `session` must be a pointer previously returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn micweave_session_export_diagnostics(
+    session: *mut MicWeaveSession,
+) -> *mut c_char {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(guard) = session.handle.lock() else {
+        return std::ptr::null_mut();
+    };
+    match guard.as_ref() {
+        Some(handle) => match handle.export_diagnostics() {
+            Ok(path) => into_c_string(path.display().to_string()),
+            Err(e) => {
+                tracing::warn!(error = %e, "export diagnostics failed");
+                std::ptr::null_mut()
+            }
+        },
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Start a link test (通讯数据测试) from this session.
 ///
 /// 本端按 `packets_per_sec` 的节奏发 `packets` 个 `payload_bytes` 字节的探测包，

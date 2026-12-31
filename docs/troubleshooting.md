@@ -42,11 +42,37 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 | 症状 | 排查 | 处理 |
 |---|---|---|
 | 断续 / 爆音 | `status` 中 `underruns` 持续增长 | 增大设备缓冲；关闭其他占用 CPU 的任务；`--synthetic` 对比是否设备问题 |
+| 断断续续、一秒只出一小段 | 看 `status` 的 `pipeline` 段（或点「导出诊断报告」）：先看 `pipeline.verdict` 的中文结论，再对照下表 | 见下面 §3.1 |
 | `device_state = "degraded"` | 绑定设备被拔出或默认设备切换 | 重新插回设备，MicWeave 会在 2 秒探测周期后自动重建；`hotplug_events` 记录次数 |
 | 远端听到自己的回声 | 本机扬声器被麦克风拾取 | 开 `--aec`；或改用 `network-to-virtual-mic` 不走扬声器 |
 | AEC 开了没效果 | reference 取错 | 确认 `use_loopback_reference = true` 且系统 loopback 可用；`micweave aec probe` 确认后端 |
 | 音调偏高/偏低 | 采样率不匹配或漂移补偿异常 | 检查 `[session].sample_rate` 与设备是否一致；`drift_compensation` 阶段是否存在 |
 | 延迟明显偏高 | 抖动缓冲过深 | 降低 `jitter_target_ms`（默认 40，自适应上界 80） |
+
+### 3.1 断断续续：用管线诊断定位到具体一级
+
+状态文件与界面里的 `pipeline` 段把整条管线拆成「采集 → 编码 → 发送 → 接收 → 解码 →
+播放」六级，每级都有速率、耗时分布与丢弃量。点界面上的 **「导出诊断报告」**（移动端在
+「导出诊断报告」按钮，桌面端在「管线诊断」面板）会生成一份 `micweave-pipeline-*.md`，
+正文是结论 + 各级指标，末尾附完整 JSON。
+
+先看 `pipeline.verdict` 那句话，再按下面的特征定位：
+
+| `pipeline` 里的特征 | 说明 | 处理 |
+|---|---|---|
+| `capture.realtime_ratio ≈ 0.1`，`capture.frames_per_sec` 远小于 `expected_frames_per_sec` | 采集侧欠供：会话线程取数不足，或设备回调供数不足 | 看 `loop_stats.longest_stall_stage`：`capture-read` = 读设备阻塞；`device-probe` = 设备枚举阻塞；`status-write` = 状态写盘阻塞；空值则看 `longest_stall_ms` |
+| `capture.device_dropped_samples` 持续增长 | 设备回调把数据丢了（环形缓冲满 = 没人取） | 同上，属会话线程被卡 |
+| `capture.empty_reads / read_calls > 0.9` 且帧率不足 | 设备根本没给数据（驱动/权限/被独占） | 换设备、查系统录音权限、关闭抢占麦克风的应用 |
+| `capture.open_failures > 0` | 打不开采集设备 | 失败会按 1 秒退避重试，不会再把会话线程钉死；按错误信息修设备 |
+| `receive.gaps_gt_500ms > 0` / `max_gap_ms` 很大 | 传输断流（对端停了或链路丢包） | 查 Wi-Fi 与防火墙；用「通讯数据测试」量丢包 |
+| `decode.conceal_ratio > 0.3` | 三成以上帧靠 FEC/PLC 补出来 | 增大 `jitter_target_ms`、降低码率；查丢包 |
+| `playback.underruns` 增长 或 `playback.ring_depth_ms ≈ 0` | 播放侧欠载 | 提高设备缓冲（默认垫底 45 ms）；关闭抢占声卡的程序 |
+| `loop_stats.slow_ticks > 0` 且 `longest_stall_ms > 200` | 会话线程被拖慢（这一级就是根因） | 报告里 `longest_stall_stage` 指出是哪一级；移动端已不再周期性枚举设备、状态写盘也已移出音频线程 |
+
+报告里的「采集帧率」正常应等于 `1000 / frame_ms`（20 ms 帧 = 50 帧/秒）；「播放帧率」「解码
+帧率」同样应接近 50 帧/秒；`send.packets_per_sec` / `receive.packets_per_sec` 在 20 ms 帧下
+约为 50 包/秒。
+
 
 ## 4. 网络问题
 

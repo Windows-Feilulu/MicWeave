@@ -24,9 +24,13 @@ pub struct CpalSink {
 /// 输出缓冲的最小深度（毫秒）。
 ///
 /// 会话按 2 ms 的节拍把 20 ms 帧写进环形缓冲，而声卡回调按自己的周期取数据：两者相位
-/// 一旦错开，回调就会读到空洞（听感是断续、发闷）。留一段很浅的垫底静音吸收这种抖动，
-/// 代价只有约 20 ms 的延迟；深度低于垫底值时补静音，高于时不动，因此不会累积延迟。
-const CUSHION_MS: usize = 20;
+/// 一旦错开，回调就会读到空洞（听感是断续、发闷）。留一段垫底静音吸收这种抖动，
+/// 深度低于垫底值时补静音，高于时不动，因此不会累积延迟。
+///
+/// 20 ms 只够盖住一个帧周期：会话线程只要被拖慢一次（设备打开、状态写盘、系统调度），
+/// 回调就会在两次写入之间读空，听感上就是「一秒只出一小段声音」。45 ms 能吸收
+/// 两帧以上的抖动，代价是固定的 45 ms 回放延迟。
+const CUSHION_MS: usize = 45;
 
 // SAFETY: see the note on `CpalSource`: the stream handle is owned exclusively and may be
 // moved to the audio pipeline thread on all supported backends.
@@ -130,6 +134,18 @@ impl AudioSink for CpalSink {
             tracing::debug!(dropped = input.len() - written, "output ring buffer full");
         }
         Ok(written)
+    }
+
+    fn buffered_samples(&self) -> usize {
+        self.queued_samples()
+    }
+
+    fn underrun_count(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
+
+    fn error_count(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
     }
 }
 

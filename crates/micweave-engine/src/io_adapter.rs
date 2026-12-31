@@ -115,6 +115,15 @@ impl AudioSource for ResamplingSource {
     fn buffered_samples(&self) -> usize {
         self.fifo.len() + self.inner.buffered_samples()
     }
+
+    fn overflow_samples(&self) -> u64 {
+        // 设备侧丢的数据要穿透适配层上报，否则诊断会把「设备溢出」误判成「没人取数据」。
+        self.inner.overflow_samples()
+    }
+
+    fn error_count(&self) -> u64 {
+        self.inner.error_count()
+    }
 }
 
 /// Wraps a sink whose format differs from the session format.
@@ -181,6 +190,18 @@ impl AudioSink for ResamplingSink {
             offset += n;
         }
         Ok(input.len())
+    }
+
+    fn buffered_samples(&self) -> usize {
+        self.inner.buffered_samples()
+    }
+
+    fn underrun_count(&self) -> u64 {
+        self.inner.underrun_count()
+    }
+
+    fn error_count(&self) -> u64 {
+        self.inner.error_count()
     }
 }
 

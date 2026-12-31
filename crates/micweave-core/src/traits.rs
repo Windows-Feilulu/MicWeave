@@ -14,6 +14,17 @@ pub trait AudioSource: Send {
     fn buffered_samples(&self) -> usize {
         0
     }
+    /// 设备侧已经丢弃的样本数（采集环形缓冲满、回调扑空等）。
+    ///
+    /// 管线诊断用它区分「设备没给数据」和「给了但没人取」：前者是驱动/回调问题，
+    /// 后者说明会话线程被卡住了。
+    fn overflow_samples(&self) -> u64 {
+        0
+    }
+    /// 设备/宿主报告的错误次数（流错误、回调错误）。
+    fn error_count(&self) -> u64 {
+        0
+    }
 }
 
 /// A push-based audio consumer (speaker, virtual microphone, network sender, null sink).
@@ -22,6 +33,18 @@ pub trait AudioSink: Send {
     fn format(&self) -> AudioFormat;
     /// Consume interleaved samples. Returns the number accepted.
     fn write(&mut self, input: &[f32]) -> Result<usize>;
+    /// 播放侧缓冲里还没被硬件取走的样本数。
+    fn buffered_samples(&self) -> usize {
+        0
+    }
+    /// 硬件回调因缓冲为空而补静音的次数（欠载）。
+    fn underrun_count(&self) -> u64 {
+        0
+    }
+    /// 设备/宿主报告的错误次数。
+    fn error_count(&self) -> u64 {
+        0
+    }
 }
 
 /// An in-place processing stage operating on interleaved f32 samples.

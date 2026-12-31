@@ -232,6 +232,12 @@ cargo run -p micweave-gui      # 或运行打包后的 micweave-gui
   时钟偏移」为准。
 - **默认不采集**：会话连接成功后本机采集是**关闭**的，设备也没有被打开（系统不会显示麦克风
   被占用）；点「开始采集」才打开设备，再点一次立即释放。
+- **管线诊断**：面板给出采集帧率/期望帧率、实时比（1.0 = 跑满实时）、发送与接收包率、
+  抖动缓冲深度、PLC 补偿占比、播放缓冲与欠载、tick 间隔 p50/p95/max、慢 tick 次数与最长
+  卡顿发生在哪一级，并用一句中文结论指出瓶颈落在采集/传输/解码/播放/循环哪个环节。
+  点 **「导出诊断报告」** 生成 `micweave-pipeline-<时间戳>.md`（程序运行目录，
+  `MICWEAVE_LINKTEST_DIR` 可覆盖）：正文是结论与各级指标，末尾附完整状态 JSON，一份文件即可
+  提交问题。状态文件里对应的字段是 `pipeline`。
 - 运行时统计：帧数 / 欠载 / 隐藏帧 / tick 延迟 / 网络吞吐 / AEC 后端 / 延迟对齐与 ERLE。
 
 任意一端随时都可以采集，不再有「一方采集另一方让位」的限制。
@@ -279,9 +285,13 @@ adb shell am start -n dev.micweave/.MainActivity
   「本机播放」（`remote:N → playback`）与「推送本机采集」（`capture-to-network → remote:N`）。
   开关即时生效，不重连。任一端随时都可以采集。
 - **通讯数据测试**：点一次跑一轮（1000 包 / 200 pps ≈ 5 s，按钮在这轮结束前禁用），
+  对端只产出一个文件 `micweave-linktest-<轮次>-<时间>.jsonl`。
   探测包里带机型/系统/应用版本；**电脑端**会在它的程序运行目录生成
   `micweave-linktest-<轮次>-<时间>.jsonl`（一个文件，逐包记录 + 丢包/损坏/乱序/抖动/时钟偏差
   汇总），把这个文件交给他人即可分析链路质量。
+- **导出诊断报告**：状态区显示采集帧率/期望、实时比、收发包率、PLC 占比、tick p95 与中文结论；
+  点「导出诊断报告」把整条管线（采集 → 播放）的指标与完整状态写成一个
+  `micweave-pipeline-<时间戳>.md`（应用私有目录，路径回显在状态区）。语音断续时优先看这份文件。
 
 已知限制：
 
@@ -404,6 +414,7 @@ sink = { kind = "speaker" }
 | `tick_latency` | 单次调度耗时 p50/p95/p99 |
 | `network` | 本地/对端地址与出站丢弃数 |
 | `aec` | 是否启用/旁路、实际后端、`delay_ms`、算法延迟、实时 `erle_db` |
+| `pipeline` | 管线诊断：`capture` / `send` / `receive` / `decode` / `playback` / `loop_stats` 六级指标 + `verdict` 中文结论（详见 [troubleshooting.md §3.1](troubleshooting.md)） |
 
 ## 7. 退出码
 
