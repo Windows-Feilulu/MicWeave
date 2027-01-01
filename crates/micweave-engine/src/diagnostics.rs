@@ -45,6 +45,7 @@ pub fn empty_diagnostics(frame_ms: usize) -> PipelineDiagnostics {
             frames_per_sec: 0.0,
             expected_frames_per_sec: 1000.0 / frame_ms.max(1) as f64,
             realtime_ratio: 0.0,
+            enabled_secs: 0.0,
             frames: 0,
             samples: 0,
             read_calls: 0,
@@ -131,7 +132,16 @@ pub struct CaptureDiag {
     /// 按当前 `frame_ms` 期望的帧率。
     pub expected_frames_per_sec: f64,
     /// 累计「实际读到的样本 / 采集开启时长应产生的样本」。1.0 = 实时，0.1 = 只跑到十分之一。
+    ///
+    /// 注意：分母是**采集开启的时长**，不是会话运行时长。会话前 20 s 没开采集、后面才开，
+    /// 用「样本数 / 会话时长」算出来的比值会凭空少一截（0.2.7 报告里 117.9 s 音频 ÷ 143.2 s
+    /// 会话 = 0.82 就是这么来的），并不代表丢了 18% 的音频。
     pub realtime_ratio: f64,
+    /// 采集累计开启了多少秒（上面那个比值的分母）。
+    ///
+    /// 旧版本写的状态文件里没有这个字段，反序列化时按 0 处理，不要因此报错。
+    #[serde(default)]
+    pub enabled_secs: f64,
     pub frames: u64,
     pub samples: u64,
     /// 读设备的调用次数与其中「读到 0」的次数（0 多说明设备回调供数不足）。
@@ -616,6 +626,7 @@ impl PipelineProbe {
             frames_per_sec,
             expected_frames_per_sec: expected_fps,
             realtime_ratio,
+            enabled_secs: self.capture_enabled_secs,
             frames: self.capture_frames,
             samples: self.capture_samples,
             read_calls: self.capture_read_calls,

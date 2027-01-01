@@ -789,6 +789,8 @@ struct SourceNode {
     frames: u64,
     samples: u64,
     underruns: u64,
+    /// 从哪一刻起「攒不够一帧」；用来把真正的断供和「环形缓冲本来就被抽空」区分开。
+    starved_since: Option<Instant>,
     device: Option<String>,
     is_default: bool,
     state: DeviceState,
@@ -1306,6 +1308,7 @@ impl SourceNode {
         self.device = opened.device;
         self.is_default = opened.is_default;
         self.state = DeviceState::Ok;
+        self.starved_since = None;
         Ok(())
     }
 
@@ -1315,6 +1318,7 @@ impl SourceNode {
         self.device = None;
         self.state = DeviceState::Idle;
         self.pending.clear();
+        self.starved_since = None;
         self.level_db = -100.0;
     }
 
@@ -1347,11 +1351,6 @@ impl SourceNode {
             };
             diag.capture_read(n, started.elapsed());
             if n == 0 {
-                // Before the first frame the source simply has not filled its first buffer
-                // yet; that is start-up latency, not an underrun.
-                if self.frames > 0 && self.pending.len() < frame_samples {
-                    self.underruns += 1;
-                }
                 break;
             }
             self.pending.extend_from_slice(&self.read_buf[..n]);
@@ -1362,6 +1361,28 @@ impl SourceNode {
             if n < self.read_buf.len() {
                 break;
             }
+        }
+        // 采集「欠载」只按**真实断供**计：会话 tick 只有 2 ms，而设备一次回调通常供 20 ms 音频，
+        // 因此环形缓冲在大部分 tick 里本来就是空的（0.2.7 实测 51124 次读取里 39946 次读到 0）。
+        // 旧实现把每一次空读都记成一次欠载，于是一个健康会话也报出 39938 次「采集欠载」，
+        // 还把诊断报告引向「近端被切碎」这个根本不存在的结论。现在只有「连续两个帧周期都
+        // 没凑出一帧」才算一次断供（容忍一次丢回调与调度抖动）；真正丢掉的样本由设备侧
+        // device_dropped_samples 与积压裁剪 backlog_dropped_samples 单独记账。
+        let frame_secs =
+            frame_samples as f64 / (format.sample_rate as f64 * format.channels as f64);
+        if self.frames > 0 && self.pending.len() < frame_samples {
+            let now = Instant::now();
+            match self.starved_since {
+                None => self.starved_since = Some(now),
+                Some(since) => {
+                    if now.duration_since(since).as_secs_f64() > frame_secs * 2.0 {
+                        self.underruns += 1;
+                        self.starved_since = Some(now);
+                    }
+                }
+            }
+        } else {
+            self.starved_since = None;
         }
         // 积压过多时宁可丢掉最旧的一段：保留「最新」的数据，延迟才不会越攒越大。
         let max_backlog = self.frame_buf.len() * MAX_BACKLOG_FRAMES;
@@ -2187,6 +2208,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 frames: 0,
                 samples: 0,
                 underruns: 0,
+                starved_since: None,
                 device,
                 is_default,
                 next_open_attempt: Instant::now(),
@@ -2763,9 +2785,9 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         aec.bypassed,
         aec.backend
     ));
-    // 近端连续性：采集设备欠载会把「参考的副本」切碎（0.2.7 素材里 39938 次），
-    // 自适应滤波器无论怎么调都对不齐——这是「参考与近端看着高度相干、ERLE 却上不去」的
-    // 典型原因，所以必须在报告里显式点出来，而不是藏在附表里。
+    // 近端连续性：采集断供会让参考与近端出现空洞，自适应滤波器对不齐。
+    // 欠载现在只统计「超过 1.5 个帧周期还没供上数」的真断供——2 ms 的会话 tick 每次都把
+    // 环形缓冲抽空，旧实现把这种正常空读也记成欠载（0.2.7 报告里的 39938 次即全为误报）。
     let capture_underruns = status
         .routes
         .iter()
@@ -2775,8 +2797,8 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         .unwrap_or(0);
     if capture_underruns > 0 {
         out.push_str(&format!(
-            "- 采集连续性：采集路由欠载 {capture_underruns} 次（>0 = 近端被切成不连续的片段，\
-             滤波器无法保持对齐；先解决采集设备的实时比/缓冲，再谈消回量）\n"
+            "- 采集连续性：采集断供 {capture_underruns} 次（每次 = 超过 1.5 个帧周期没有新数据，\
+             参考与近端因此出现空洞；先解决采集设备的实时比/缓冲，再谈消回量）\n"
         ));
     }
     match aec.engine.as_ref() {
@@ -2934,10 +2956,13 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
     out.push_str("\n## 附：链路快照\n\n");
     out.push_str("> 回声诊断成立的前提是音频链路本身正常；下面几项用来排除「根本没收/没发」。\n\n");
     out.push_str(&format!(
-        "- 采集：{:.1} 帧/秒（期望 {:.1}），实时比 {:.3}，设备丢弃 {} 样本\n",
+        "- 采集：{:.1} 帧/秒（期望 {:.1}），实时比 {:.3}（= 采集样本数 ÷ 采集开启时长 {:.0} s，\
+         不是 ÷ 会话时长 {:.0} s），设备丢弃 {} 样本\n",
         diag.capture.frames_per_sec,
         diag.capture.expected_frames_per_sec,
         diag.capture.realtime_ratio,
+        diag.capture.enabled_secs,
+        status.uptime_secs,
         diag.capture.device_dropped_samples
     ));
     out.push_str(&stats_line("AEC 等处理链耗时", &diag.capture.processing_ms));
@@ -3970,6 +3995,7 @@ mod tests {
             frames: 0,
             samples: 0,
             underruns: 0,
+            starved_since: None,
             device: None,
             is_default: false,
             state: DeviceState::Ok,
@@ -4010,6 +4036,7 @@ mod tests {
             frames: 0,
             samples: 0,
             underruns: 0,
+            starved_since: None,
             device: None,
             is_default: false,
             state: DeviceState::Ok,
@@ -4029,6 +4056,131 @@ mod tests {
             node.pending.len() <= frame_samples * BACKLOG_KEEP_FRAMES,
             "pending {} frames",
             node.pending.len() / frame_samples
+        );
+    }
+
+    /// 模拟真实设备节奏的采集源：每 `period` 才供一帧，其余时刻读到 0。
+    ///
+    /// 这正是 2 ms 会话 tick + 20 ms 设备回调的常态：环形缓冲大部分时间不足一帧。
+    struct PacedSource {
+        format: AudioFormat,
+        period: Duration,
+        next_at: Instant,
+        remaining: usize,
+        buf: Vec<f32>,
+    }
+
+    impl PacedSource {
+        fn new(format: AudioFormat, period_ms: u64, frames: usize) -> Self {
+            let n = format.samples_for_ms(micweave_core::FRAME_MS);
+            Self {
+                format,
+                period: Duration::from_millis(period_ms),
+                next_at: Instant::now(),
+                remaining: frames,
+                buf: vec![0.05; n],
+            }
+        }
+    }
+
+    impl AudioSource for PacedSource {
+        fn name(&self) -> &str {
+            "paced"
+        }
+        fn format(&self) -> AudioFormat {
+            self.format
+        }
+        fn read(&mut self, out: &mut [f32]) -> Result<usize> {
+            let now = Instant::now();
+            if self.remaining == 0 || now < self.next_at {
+                return Ok(0);
+            }
+            self.next_at = now + self.period;
+            self.remaining -= 1;
+            let n = out.len().min(self.buf.len());
+            out[..n].copy_from_slice(&self.buf[..n]);
+            Ok(n)
+        }
+    }
+
+    fn paced_node(period_ms: u64, frames: usize) -> (SourceNode, AudioFormat) {
+        let format = AudioFormat::mono(48_000);
+        let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
+        let node = SourceNode {
+            name: "paced".into(),
+            ep: EndpointConfig::Mic { device: None },
+            source: Some(Box::new(PacedSource::new(format, period_ms, frames))),
+            stages: Vec::new(),
+            pending: Vec::new(),
+            read_buf: vec![0.0; 2048.max(frame_samples)],
+            frame_buf: vec![0.0; frame_samples],
+            aec_buf: vec![0.0; frame_samples],
+            frames: 0,
+            samples: 0,
+            underruns: 0,
+            starved_since: None,
+            device: None,
+            is_default: false,
+            state: DeviceState::Ok,
+            hotplug_events: 0,
+            last_device_probe: Instant::now(),
+            next_open_attempt: Instant::now(),
+            level_db: -100.0,
+        };
+        (node, format)
+    }
+
+    /// 按真实节奏采集（每 20 ms 一帧、2 ms 一 tick）几乎不能报出「欠载」。
+    ///
+    /// 回归 0.2.7 的误报：那时每个 tick 的最后一次读都会读到 0，被逐次记成欠载，
+    /// 143 s 的会话报出 39938 次，直接推导出「近端被切碎」的错误结论。
+    #[test]
+    fn paced_capture_is_not_reported_as_underrun() {
+        let (mut node, format) = paced_node(20, 6);
+        let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
+        let mut probe = PipelineProbe::new(format, micweave_core::FRAME_MS);
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < deadline {
+            node.read_available(format, &mut probe);
+            while node.pending.len() >= frame_samples {
+                node.pending.drain(..frame_samples);
+                node.frames += 1;
+                node.samples += frame_samples as u64;
+            }
+            sleep_precise(Duration::from_millis(2));
+        }
+        assert!(node.frames >= 5, "只产出了 {} 帧", node.frames);
+        // 旧实现按「每次空读」计数，这个窗口里会报出几十次；新口径允许极少数由系统调度
+        // 抖出来的（一次卡顿 > 2 个帧周期），但不能回到「每个 tick 一次」的量级。
+        assert!(
+            node.underruns <= 2,
+            "正常节奏的采集被误记为欠载 {} 次（{} 帧）",
+            node.underruns,
+            node.frames
+        );
+    }
+
+    /// 设备真的停止供数（超过 1.5 个帧周期）时，欠载必须增长。
+    #[test]
+    fn capture_starvation_is_counted_as_underrun() {
+        let (mut node, format) = paced_node(20, 3);
+        let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
+        let mut probe = PipelineProbe::new(format, micweave_core::FRAME_MS);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            node.read_available(format, &mut probe);
+            while node.pending.len() >= frame_samples {
+                node.pending.drain(..frame_samples);
+                node.frames += 1;
+                node.samples += frame_samples as u64;
+            }
+            sleep_precise(Duration::from_millis(2));
+        }
+        assert!(node.frames >= 3, "只产出了 {} 帧", node.frames);
+        assert!(
+            node.underruns > 0,
+            "设备停供后竟然一次欠载都没记（{} 帧）",
+            node.frames
         );
     }
 

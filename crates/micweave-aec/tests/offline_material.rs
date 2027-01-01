@@ -22,7 +22,8 @@ fn read_wav(path: &std::path::Path) -> Option<(u32, Vec<f32>)> {
     let mut i = 12;
     while i + 8 <= bytes.len() {
         let id = &bytes[i..i + 4];
-        let len = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
+        let len =
+            u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
         if id == b"data" {
             let end = (i + 8 + len).min(bytes.len());
             let data = bytes[i + 8..end]
@@ -53,11 +54,7 @@ fn latest_pair() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         .collect();
     refs.sort();
     let reference = refs.pop()?;
-    let mic = std::path::PathBuf::from(
-        reference
-            .to_string_lossy()
-            .replace("-ref.wav", "-mic.wav"),
-    );
+    let mic = std::path::PathBuf::from(reference.to_string_lossy().replace("-ref.wav", "-mic.wav"));
     Some((reference, mic))
 }
 
@@ -93,11 +90,7 @@ fn nlms_echo_cancel(mic: &[f32], far: &[f32], lag: usize, taps: usize, mu: f64) 
     let mut power = 1e-6f64;
     for n in 0..mic.len() {
         // 回声到达麦克风时刻 n，对应参考的第 n - lag 个样本
-        let sample = if n >= lag {
-            far[n - lag] as f64
-        } else {
-            0.0
-        };
+        let sample = if n >= lag { far[n - lag] as f64 } else { 0.0 };
         x.copy_within(0..taps - 1, 1);
         x[0] = sample;
         power = 0.9995 * power + 0.0005 * sample * sample;
@@ -167,7 +160,7 @@ fn offline_material_rerun() {
         best.1
     );
 
-    // 2) 实际引擎（与线上同一套参数：12 × 16 ms，mu 0.35）
+    // 2) 实际引擎（与线上同一套参数：12 × 16 ms，mu 0.1 + 分区块比例步长）
     let mut engine = PfdaAec::new(PfdaConfig::default()).expect("engine");
     let mut out_engine = vec![0.0f32; n];
     for chunk in 0..(n / HOP) {
@@ -181,7 +174,11 @@ fn offline_material_rerun() {
     let diag = engine.diagnostics().expect("diagnostics");
     println!(
         "引擎：延迟估计 {:.1} ms · 置信度 {:.2} · 采信 {}/{} 次 · 相干度 {:.2}",
-        diag.estimated_delay_ms, diag.delay_confidence, diag.delay_updates, diag.delay_searches, diag.coherence
+        diag.estimated_delay_ms,
+        diag.delay_confidence,
+        diag.delay_updates,
+        diag.delay_searches,
+        diag.coherence
     );
 
     // 3) 理想 NLMS 上界（同一延迟，3072 抽头 = 192 ms）
@@ -205,35 +202,55 @@ fn offline_material_rerun() {
     println!("\n== 参数扫描（同一素材，只改一个参数）==");
     for (tag, mut cfg) in [
         ("默认", PfdaConfig::default()),
-        ("mu=0.7", PfdaConfig {
-            mu: 0.7,
-            ..PfdaConfig::default()
-        }),
-        ("mu=1.0", PfdaConfig {
-            mu: 1.0,
-            ..PfdaConfig::default()
-        }),
-        ("mu=0.05", PfdaConfig {
-            mu: 0.05,
-            ..PfdaConfig::default()
-        }),
-        ("无残余抑制", PfdaConfig {
-            residual_suppression: 0.0,
-            ..PfdaConfig::default()
-        }),
-        ("无泄漏", PfdaConfig {
-            leakage: 1.0,
-            ..PfdaConfig::default()
-        }),
-        ("更多分区(24)", PfdaConfig {
-            partitions: 24,
-            ..PfdaConfig::default()
-        }),
-        ("初值=真延迟", PfdaConfig {
-            initial_delay_ms: 181.8,
-            residual_suppression: 0.0,
-            ..PfdaConfig::default()
-        }),
+        (
+            "mu=0.35",
+            PfdaConfig {
+                mu: 0.35,
+                ..PfdaConfig::default()
+            },
+        ),
+        (
+            "mu=0.2",
+            PfdaConfig {
+                mu: 0.2,
+                ..PfdaConfig::default()
+            },
+        ),
+        (
+            "mu=0.05",
+            PfdaConfig {
+                mu: 0.05,
+                ..PfdaConfig::default()
+            },
+        ),
+        (
+            "无残余抑制",
+            PfdaConfig {
+                residual_suppression: 0.0,
+                ..PfdaConfig::default()
+            },
+        ),
+        (
+            "无泄漏",
+            PfdaConfig {
+                leakage: 1.0,
+                ..PfdaConfig::default()
+            },
+        ),
+        (
+            "更多分区(24)",
+            PfdaConfig {
+                partitions: 24,
+                ..PfdaConfig::default()
+            },
+        ),
+        (
+            "正则0.3",
+            PfdaConfig {
+                regularization: 0.3,
+                ..PfdaConfig::default()
+            },
+        ),
     ] {
         cfg.delay_min_confidence = 0.3;
         let mut engine = PfdaAec::new(cfg).expect("engine");
@@ -241,7 +258,11 @@ fn offline_material_rerun() {
         for chunk in 0..(n / HOP) {
             let a = chunk * HOP;
             engine
-                .process_into(&mic[a..a + HOP], &reference[a..a + HOP], &mut out[a..a + HOP])
+                .process_into(
+                    &mic[a..a + HOP],
+                    &reference[a..a + HOP],
+                    &mut out[a..a + HOP],
+                )
                 .expect("process");
         }
         let per = erle_by_second(&mic[..n], &out[..n], sec);
@@ -261,14 +282,7 @@ fn offline_material_rerun() {
     //    若这里能收敛、上面不能，问题就在延迟接入路径；两边都收敛不了则是核心自适应缺陷。
     let mut aligned_far = vec![0.0f32; n];
     aligned_far[best.0..].copy_from_slice(&reference[..n - best.0]);
-    for (tag, mut cfg) in [
-        ("预对齐-默认", PfdaConfig::default()),
-        ("预对齐-无抑制", PfdaConfig {
-            residual_suppression: 0.0,
-            ..PfdaConfig::default()
-        }),
-    ] {
-        cfg.delay_min_confidence = 0.3;
+    for (tag, mut cfg) in [("预对齐-默认", PfdaConfig::default())] {
         cfg.max_delay_ms = 0.0; // 关掉自动估计：延迟已知为 0
         cfg.delay_min_confidence = 0.0;
         let mut engine = PfdaAec::new(cfg).expect("engine");
@@ -276,7 +290,11 @@ fn offline_material_rerun() {
         for chunk in 0..(n / HOP) {
             let a = chunk * HOP;
             engine
-                .process_into(&mic[a..a + HOP], &aligned_far[a..a + HOP], &mut out[a..a + HOP])
+                .process_into(
+                    &mic[a..a + HOP],
+                    &aligned_far[a..a + HOP],
+                    &mut out[a..a + HOP],
+                )
                 .expect("process");
         }
         let per = erle_by_second(&mic[..n], &out[..n], sec);
@@ -292,16 +310,24 @@ fn offline_material_rerun() {
 
     // 6) 核心自适应能力自检：合成「纯线性短回声」，看引擎能不能收敛到 30 dB 以上。
     //    这一项与素材无关，用来区分「素材太刁钻」与「算法本身不收敛」。
-    for (tag, mu) in [("合成-mu0.35", 0.35f32), ("合成-mu0.7", 0.7)] {
-        let reps = 6; // 60 s：足够看清「慢收敛」还是「稳态上限」
+    for (tag, mu) in [
+        ("合成-mu0.9", 0.9f32),
+        ("合成-mu0.35", 0.35),
+        ("合成-mu0.1", 0.1),
+        ("合成-mu0.05", 0.05),
+    ] {
+        let reps = 6; // 60 s：看稳态能到多少
         let len = n * reps;
+        // SplitMix64：短滞后自相关 < 0.02，比线性同余（r≈0.75）白得多
+        let mut state = 999u64;
         let far: Vec<f32> = (0..len)
-            .map(|i| {
-                let mut x = (i as u64)
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                x ^= x >> 33;
-                ((x & 0xFFFF) as f32 / 32768.0 - 1.0) * 0.05
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                ((z as f64 / u64::MAX as f64) * 2.0 - 1.0) as f32 * 0.05
             })
             .collect();
         let mut synthetic_mic = vec![0.0f32; len];
@@ -335,7 +361,7 @@ fn offline_material_rerun() {
             .map(|(i, v)| format!("{i}s={v:.1}"))
             .collect();
         println!(
-            "{tag}（0.9@3+0.4@11，60 s）：末秒 {:.1} dB · {}",
+            "{tag}（0.9@3+0.4@11）：末秒 {:.1} dB · {}",
             per.last().copied().unwrap_or(0.0),
             pick.join(" ")
         );

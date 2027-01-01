@@ -41,7 +41,8 @@ const ERLE_CURVE_LEN: usize = 240;
 pub struct PfdaConfig {
     /// 分区块数：`partitions × 16 ms` = 覆盖的回声尾巴。
     pub partitions: usize,
-    /// 频域步长（0 < mu <= 1）。
+    /// 频域步长（0 < mu <= 1）。配合分区块比例步长后，最优点在 0.1 附近：
+    /// 名义步长小 → 失调噪声低，实际有效步长由 `prop` 按分区能量放大。
     pub mu: f32,
     /// 每次更新的泄漏因子（<1 让滤波器在回声路径变化后能「忘记」旧系数）。
     pub leakage: f32,
@@ -71,7 +72,7 @@ impl Default for PfdaConfig {
     fn default() -> Self {
         Self {
             partitions: 12,
-            mu: 0.35,
+            mu: 0.1,
             leakage: 0.9995,
             regularization: 1e-3,
             power_smoothing: 0.85,
@@ -207,6 +208,11 @@ pub struct PfdaAec {
     e_im: Vec<f32>,
     out_re: Vec<f32>,
     out_im: Vec<f32>,
+    /// 每个分区的比例步长因子（proportionate MDF），平均分配时全为 1。
+    prop: Vec<f32>,
+    /// 每分区滤波器能量与未归一化的比例权重（工作区）。
+    h_energy: Vec<f32>,
+    prop_weight: Vec<f32>,
     norm_acc: Vec<f32>,
     mic_window: Vec<f32>,
     far_window: Vec<f32>,
@@ -279,6 +285,9 @@ impl PfdaAec {
             e_im: vec![0.0; BINS],
             out_re: vec![0.0; BINS],
             out_im: vec![0.0; BINS],
+            prop: vec![1.0; partitions],
+            h_energy: vec![0.0; partitions],
+            prop_weight: vec![1.0; partitions],
             norm_acc: vec![0.0; BINS],
             mic_window: vec![0.0; window],
             far_window: vec![0.0; window],
@@ -433,6 +442,38 @@ impl PfdaAec {
         }
         self.head = (self.head + 1) % partitions;
 
+        // 4b) 分区块比例步长（proportionate MDF）。
+        //
+        // 回声路径的能量通常集中在少数几个分区（直达声 + 前几次反射），但 `norm` 是全部
+        // 分区的功率和，均匀步长会被稀释成 1/partitions。按分区能量重新分配后，有能量的
+        // 分区拿到接近原来的步长，冷分区自动减速（有下限，避免噪声把冷分区彻底冻死）。
+        {
+            let mut total = 0.0f32;
+            for p in 0..partitions {
+                let off = p * BINS;
+                let mut e = 0.0f32;
+                for k in 0..BINS {
+                    let re = self.h_re[off + k];
+                    let im = self.h_im[off + k];
+                    e += re * re + im * im;
+                }
+                self.h_energy[p] = e;
+                total += e;
+            }
+            let mean = total / partitions as f32 + 1e-20;
+            let mut denom = 0.0f32;
+            for p in 0..partitions {
+                let w = 1.0 + self.h_energy[p] / mean;
+                self.prop_weight[p] = w;
+                denom += w;
+            }
+            let scale = partitions as f32 / denom;
+            for p in 0..partitions {
+                // 上限 8：单个分区最多拿到 8 倍名义步长，避免稀疏路径下一步过大失稳。
+                self.prop[p] = (self.prop_weight[p] * scale).clamp(0.05, 8.0);
+            }
+        }
+
         // 5) 回声估计的时域有效段（重叠保留法取后半），得到误差 e = mic - y。
         inverse(
             &self.y_re,
@@ -523,7 +564,25 @@ impl PfdaAec {
         );
         out.copy_from_slice(&self.ifft_out[BLOCK..]);
 
-        // 9) 频域 NLMS 更新（归一化步长本身对不相关的近端语音是鲁棒的，不再靠冻结）。
+        // 9) 频域 NLMS 更新（逐 bin 归一化 + 分区块比例步长）。
+        //
+        // 逐 bin 归一化：`H_p[k] += μ·conj(X_p[k])·E[k] / norm[k]`。它有个很好的性质——
+        // 把回声估计的代数量写成频域就是 `ΔY[k] = μ·E[k]`，每个频点独立按 (1-μ) 收缩，
+        // 因此天然稳定（离线最小复现里，白噪声两抽头回声稳态可达 **292 dB**）。
+        //
+        // **不要加时域梯度截断**：一旦把 `IFFT(conj(X)·E)` 截半再 FFT 回来，`ΔY[k]=μE[k]`
+        // 就不再成立（某些频点的实际增益会被放大若干倍），实测直接发散：
+        //
+        // | 梯度处理 | 两抽头合成（μ=0.35） | 素材线性 ERLE |
+        // |---|---|---|
+        // | 无约束（现在） | 28 dB 且持续爬升 | 8.8 dB |
+        // | 保留前 B | −19 dB（反相发散） | −11 dB |
+        // | 保留后 B | −5 dB | −10 dB |
+        //
+        // 稀疏回声路径的另一个坑：`norm` 是**全部分区**的功率和，而真实回声往往只落在前
+        // 1~2 个分区里，步长因此被稀释成 1/12，收敛慢了十几倍（素材 10 s 才爬到 20 dB）。
+        // 这里按 Speex / WebRTC 的做法给每个分区加**比例因子**：能量大的分区多更新，
+        // 没有能量的分区少更新（有下限，避免噪声把冷分区彻底冻死）。
         {
             let mu = self.cfg.mu;
             let leakage = self.cfg.leakage;
@@ -531,15 +590,16 @@ impl PfdaAec {
                 let idx = (slot + partitions - p) % partitions;
                 let x_off = idx * BINS;
                 let h_off = p * BINS;
+                let prop = self.prop[p];
                 for k in 0..BINS {
-                    let scale = mu / (self.norm[k] + self.cfg.regularization);
                     let xr = self.x_re[x_off + k];
                     let xi = self.x_im[x_off + k];
                     // conj(X) · E
                     let gr = xr * self.e_re[k] + xi * self.e_im[k];
                     let gi = xr * self.e_im[k] - xi * self.e_re[k];
-                    self.h_re[h_off + k] = leakage * self.h_re[h_off + k] + scale * gr;
-                    self.h_im[h_off + k] = leakage * self.h_im[h_off + k] + scale * gi;
+                    let s = mu * prop / (self.norm[k] + self.cfg.regularization);
+                    self.h_re[h_off + k] = leakage * self.h_re[h_off + k] + s * gr;
+                    self.h_im[h_off + k] = leakage * self.h_im[h_off + k] + s * gi;
                 }
             }
         }
