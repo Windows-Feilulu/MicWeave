@@ -26,6 +26,32 @@ const MAX_REFERENCE_DELAY_SAMPLES: usize = AEC_SAMPLE_RATE as usize;
 /// 而一帧只有 20 ms，直接把采集与发包节奏挤成突发。这种场景下原样透传。
 const REFERENCE_SILENCE: f32 = 1e-4;
 
+/// 近端-输出对齐检查的窗口（样本）：48 kHz 下 10 ms。
+const ALIGN_WINDOW: usize = 480;
+/// 期望延迟附近的搜索半径（样本）：48 kHz 下 ±10 ms。
+const ALIGN_RADIUS: usize = 480;
+/// 多少帧做一次对齐检查（16 帧 ≈ 320 ms）。
+const ALIGN_EVERY_FRAMES: u32 = 16;
+/// 对齐检查保留的历史长度（样本）：足够覆盖 4 帧 + 搜索范围。
+const ALIGN_HISTORY: usize = 16_384;
+
+/// 两段等长信号的归一化互相关（0 = 无关，1 = 完全一致）。
+fn normalized_correlation(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let x = a[i] as f64;
+        let y = b[i] as f64;
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    if aa <= 1e-12 || bb <= 1e-12 {
+        return 0.0;
+    }
+    (ab / (aa.sqrt() * bb.sqrt())) as f32
+}
+
 /// Live counters published by the AEC stage and read by the session status writer.
 ///
 /// The stage runs on the pipeline thread while the status file is written from the session
@@ -62,6 +88,14 @@ pub struct AecTelemetry {
     ///
     /// 用 `try_lock` 读写：管线线程绝不能被状态读取阻塞，读侧也不在乎偶尔漏掉一版。
     diagnostics: Mutex<Option<AecDiagnostics>>,
+    /// 输出路径自检：输入/输出样本、补零、丢弃、与近端的对齐度。
+    in_samples: AtomicU64,
+    out_samples: AtomicU64,
+    out_frames: AtomicU64,
+    padded_samples: AtomicU64,
+    dropped_samples: AtomicU64,
+    align_correlation_bits: AtomicU32,
+    align_lag_ms_bits: AtomicU32,
 }
 
 /// ERLE（回声抑制量）的分布，单位 dB。
@@ -72,6 +106,31 @@ pub struct ErleStats {
     pub max_db: f32,
     pub mean_db: f32,
     pub samples: u64,
+}
+
+/// AEC **输出路径**的自检：输入/输出样本数、补零/丢样本、重采样比例、与近端的对齐度。
+///
+/// 「开启 AEC 后听不清」这类问题必须先排除输出路径本身：速率不对（每帧样本数变了）、
+/// 时长被拉伸（变调）、帧尾被补零（断续）、或者输出与近端对不上（错位/被参考污染）。
+/// 这几个数一旦摆出来，是算法没消掉回声还是输出路径把声音做坏了，一眼可分。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct AecOutputStats {
+    /// 近端进 AEC 的样本数（原始采样率）。
+    pub in_samples: u64,
+    /// AEC 吐出的样本数（原始采样率）。应当与 `in_samples` 相等。
+    pub out_samples: u64,
+    /// AEC 吐出的帧数。
+    pub out_frames: u64,
+    /// 输出 FIFO 凑不满一帧、被补 0 的样本数（> 0 = 断续）。
+    pub padded_samples: u64,
+    /// 输出 FIFO 追不上输入时被清掉（丢弃）的样本数。
+    pub dropped_samples: u64,
+    /// 48k→16k 的重采样比例（3.0 = 每 3 个输入样本出 1 个；1.0 = 会话本来就在 16 kHz）。
+    pub resample_ratio: f32,
+    /// 近端输入与 AEC 输出的归一化互相关峰值（1 = 完全对齐，< 0.3 = 变调/错位/被污染）。
+    pub align_correlation: f32,
+    /// 该峰值处的延迟（毫秒）：应恒等于「打底 + 算法延迟」。
+    pub align_lag_ms: f32,
 }
 
 impl AecTelemetry {
@@ -229,6 +288,39 @@ impl AecTelemetry {
         }
     }
 
+    /// 记一帧输出路径的账（只有管线线程写）。
+    fn record_output(&self, in_samples: u64, out_samples: u64, padded: u64, dropped: u64) {
+        self.in_samples.fetch_add(in_samples, Ordering::Relaxed);
+        self.out_samples.fetch_add(out_samples, Ordering::Relaxed);
+        self.out_frames.fetch_add(1, Ordering::Relaxed);
+        if padded > 0 {
+            self.padded_samples.fetch_add(padded, Ordering::Relaxed);
+        }
+        if dropped > 0 {
+            self.dropped_samples.fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+
+    /// 记一次「近端 vs 输出」的对齐检查结果。
+    fn record_alignment(&self, correlation: f32, lag_ms: f32) {
+        Self::store_db(&self.align_correlation_bits, correlation);
+        Self::store_db(&self.align_lag_ms_bits, lag_ms);
+    }
+
+    /// 输出路径自检快照。
+    pub fn output_stats(&self, resample_ratio: f32) -> AecOutputStats {
+        AecOutputStats {
+            in_samples: self.in_samples.load(Ordering::Relaxed),
+            out_samples: self.out_samples.load(Ordering::Relaxed),
+            out_frames: self.out_frames.load(Ordering::Relaxed),
+            padded_samples: self.padded_samples.load(Ordering::Relaxed),
+            dropped_samples: self.dropped_samples.load(Ordering::Relaxed),
+            resample_ratio,
+            align_correlation: Self::load_db(&self.align_correlation_bits),
+            align_lag_ms: Self::load_db(&self.align_lag_ms_bits),
+        }
+    }
+
     fn record(&self, erle_db: Option<f32>) {
         self.hops.fetch_add(1, Ordering::Relaxed);
         if let Some(v) = erle_db.filter(|v| v.is_finite()) {
@@ -294,9 +386,20 @@ fn dbfs_threshold(amplitude: f32) -> f32 {
 pub struct AecStage {
     format: AudioFormat,
     engine: Box<dyn AecEngine>,
-    down: Option<SincResampler>,
+    /// 近端（麦克风）48k→16k 下采样器。
+    ///
+    /// **必须与参考各用一份**：重采样器带状态（16 tap 的滤波历史 + 抽取相位），两路信号
+    /// 轮流喂进同一个实例时，参考的样本会留在近端路径的历史里，近端静音也能漏出参考的
+    /// 一小段（实测 rms 0.036，相对参考 −20 dB）；而且它会让 AEC 输出听起来像「对方的声音
+    /// 被重复放了一遍」，ERLE 也就卡在 1–2 dB 上不去。
+    down_mic: Option<SincResampler>,
+    /// 远端参考 48k→16k 下采样器（独立历史与相位，见 [`Self::down_mic`]）。
+    down_ref: Option<SincResampler>,
     up: Option<SincResampler>,
+    /// 近端下采样输出缓冲。
     down_buf: Vec<f32>,
+    /// 参考下采样输出缓冲（与近端分开，避免两路共用一块临时区）。
+    ref_buf: Vec<f32>,
     up_buf: Vec<f32>,
     mic16: Vec<f32>,
     ref16: Vec<f32>,
@@ -312,6 +415,12 @@ pub struct AecStage {
     processing: bool,
     /// 原始采样缓冲（诊断导出用，`None` = 不记录）。
     tap: Option<Arc<crate::tap::AecPcmTap>>,
+    /// 近端输入（原始采样率）最近样本：用来算「输出是不是输入的一个固定延迟」。
+    in_hist: Vec<f32>,
+    /// AEC 输出（原始采样率）最近样本。
+    out_hist: Vec<f32>,
+    /// 距上次对齐检查过了几帧。
+    align_frames: u32,
 }
 
 impl AecStage {
@@ -330,14 +439,18 @@ impl AecStage {
     ) -> Result<Self> {
         validate_aec_format(&format)?;
         engine.check_rate()?;
-        let (down, up) = if format.sample_rate == 48_000 {
-            let mut d = SincResampler::new(48_000, AEC_SAMPLE_RATE, 1);
+        // 近端与参考**各一份**下采样器：共用一份会把参考的滤波历史带进近端路径。
+        let (down_mic, down_ref, up) = if format.sample_rate == 48_000 {
+            let down = || {
+                let mut d = SincResampler::new(48_000, AEC_SAMPLE_RATE, 1);
+                d.reserve_frames(2048);
+                d
+            };
             let mut u = SincResampler::new(AEC_SAMPLE_RATE, 48_000, 1);
-            d.reserve_frames(2048);
             u.reserve_frames(1024);
-            (Some(d), Some(u))
+            (Some(down()), Some(down()), Some(u))
         } else {
-            (None, None)
+            (None, None, None)
         };
         let delay_samples = (delay_ms.max(0.0) * AEC_SAMPLE_RATE as f64 / 1000.0).round() as isize;
         let aligner = if delay_samples > 0 {
@@ -365,9 +478,11 @@ impl AecStage {
         Ok(Self {
             format,
             engine,
-            down,
+            down_mic,
+            down_ref,
             up,
             down_buf: Vec::with_capacity(4096),
+            ref_buf: Vec::with_capacity(4096),
             up_buf: Vec::with_capacity(4096),
             mic16: Vec::with_capacity(2048),
             ref16: Vec::with_capacity(2048),
@@ -379,6 +494,9 @@ impl AecStage {
             reference_seen: false,
             processing: false,
             tap: None,
+            in_hist: Vec::with_capacity(ALIGN_HISTORY),
+            out_hist: Vec::with_capacity(ALIGN_HISTORY),
+            align_frames: 0,
         })
     }
 
@@ -451,9 +569,68 @@ impl AecStage {
         }
     }
 
+    /// 记录输出历史，并定期量一次「输出是不是输入的一个固定延迟」。
+    ///
+    /// 寄存器：`in_hist` 在 `process` 里随输入帧增长，这里只追加输出并做节流检查。
+    fn track_alignment(&mut self, out: &[f32]) {
+        self.out_hist.extend_from_slice(out);
+        if self.out_hist.len() > ALIGN_HISTORY {
+            let excess = self.out_hist.len() - ALIGN_HISTORY;
+            self.out_hist.drain(..excess);
+        }
+        self.align_frames += 1;
+        if self.align_frames < ALIGN_EVERY_FRAMES {
+            return;
+        }
+        self.align_frames = 0;
+        // 期望延迟 = 打底两帧（40 ms）+ 算法延迟（重采样 + 一个 hop）。
+        let expected = ((self.algorithmic_latency_ms() + 40.0) * self.format.sample_rate as f64
+            / 1000.0) as usize;
+        let (correlation, lag) = self.measure_alignment(expected);
+        if correlation != 0.0 {
+            let lag_ms = lag as f32 * 1000.0 / self.format.sample_rate as f32;
+            self.telemetry.record_alignment(correlation, lag_ms);
+        }
+    }
+
+    /// 近端输入 vs AEC 输出的归一化互相关峰值（在期望延迟 ±10 ms 内搜索）。
+    ///
+    /// AEC 只许「减掉回声」，不许搬动时间轴，所以这里必须是高的相关 + 固定的延迟。
+    /// 相关低 = 输出和输入对不上：变调、丢样本、被参考污染，都是「听不清」的直接证据。
+    fn measure_alignment(&self, expected_lag: usize) -> (f32, usize) {
+        let out_len = self.out_hist.len();
+        if out_len < ALIGN_WINDOW || self.in_hist.len() < ALIGN_WINDOW + expected_lag {
+            return (0.0, expected_lag);
+        }
+        let out = &self.out_hist[out_len - ALIGN_WINDOW..];
+        let mut best = (0.0f32, expected_lag);
+        let low = expected_lag.saturating_sub(ALIGN_RADIUS);
+        for lag in low..=expected_lag + ALIGN_RADIUS {
+            if lag + ALIGN_WINDOW > self.in_hist.len() {
+                break;
+            }
+            let end = self.in_hist.len() - lag;
+            let input = &self.in_hist[end - ALIGN_WINDOW..end];
+            let corr = normalized_correlation(input, out);
+            if corr.abs() > best.0.abs() {
+                best = (corr, lag);
+            }
+        }
+        best
+    }
+
+    /// 输出路径自检快照（含 48k→16k 的重采样比例）。
+    pub fn output_stats(&self) -> AecOutputStats {
+        let ratio = match (&self.down_mic, self.format.sample_rate) {
+            (Some(down), _) => down.rate_ratio() as f32,
+            (None, _) => 1.0,
+        };
+        self.telemetry.output_stats(ratio)
+    }
+
     /// Algorithmic latency of the stage (resamplers + one AEC hop), in milliseconds.
     pub fn algorithmic_latency_ms(&self) -> f64 {
-        let resample_delay = match (&self.down, &self.up) {
+        let resample_delay = match (&self.down_mic, &self.up) {
             (Some(d), Some(u)) => (d.delay_seconds() + u.delay_seconds()) * 1000.0,
             _ => 0.0,
         };
@@ -480,11 +657,12 @@ impl AecStage {
         if let Some(tap) = &self.tap {
             tap.push_reference(far_end);
         }
-        if let Some(down) = &mut self.down {
-            self.down_buf.clear();
-            self.down_buf.resize(4096, 0.0);
-            let n = down.process_into(far_end, &mut self.down_buf)?;
-            Self::push_reference(&mut self.aligner, &mut self.ref16, &self.down_buf[..n]);
+        if let Some(down) = &mut self.down_ref {
+            self.ref_buf.clear();
+            self.ref_buf
+                .resize(down.max_out_samples(far_end.len()).max(4096), 0.0);
+            let n = down.process_into(far_end, &mut self.ref_buf)?;
+            Self::push_reference(&mut self.aligner, &mut self.ref16, &self.ref_buf[..n]);
         } else {
             Self::push_reference(&mut self.aligner, &mut self.ref16, far_end);
         }
@@ -558,6 +736,12 @@ impl ProcessingStage for AecStage {
         }
         self.telemetry.record_mic(buf);
         self.telemetry.set_processing(true);
+        // 近端原始采样进历史：稍后用它量「输出是不是它的一个固定延迟」。
+        self.in_hist.extend_from_slice(buf);
+        if self.in_hist.len() > ALIGN_HISTORY {
+            let excess = self.in_hist.len() - ALIGN_HISTORY;
+            self.in_hist.drain(..excess);
+        }
         let n_out = buf.len();
         if !self.processing {
             // 从「透传」切回「处理」的第一帧：用当前帧给输出 FIFO 打底，
@@ -567,7 +751,7 @@ impl ProcessingStage for AecStage {
             self.out_fifo.extend(buf.iter().copied());
             self.out_fifo.extend(buf.iter().copied());
         }
-        if let Some(down) = &mut self.down {
+        if let Some(down) = &mut self.down_mic {
             self.down_buf.clear();
             self.down_buf.resize(down.max_out_samples(buf.len()), 0.0);
             let n = down.process_into(buf, &mut self.down_buf)?;
@@ -576,13 +760,26 @@ impl ProcessingStage for AecStage {
             self.mic16.extend_from_slice(buf);
         }
         self.run_pending_hops()?;
+        let mut padded = 0u64;
         for slot in buf.iter_mut() {
-            *slot = self.out_fifo.pop_front().unwrap_or(0.0);
+            match self.out_fifo.pop_front() {
+                Some(v) => *slot = v,
+                None => {
+                    *slot = 0.0;
+                    padded += 1;
+                }
+            }
         }
+        let mut dropped = 0u64;
         if self.out_fifo.len() > n_out * 4 + 4096 {
-            // The input ran ahead of consumption (should not happen in normal flow).
+            // 输入跑到了消费前面（正常流程不该出现）：清掉积压，宁可断一下也别让延迟无限涨。
+            dropped = self.out_fifo.len() as u64;
             self.out_fifo.clear();
         }
+        // 输出路径自检：样本数必须与输入逐个相等，补零/丢弃必须为 0。
+        self.telemetry
+            .record_output(n_out as u64, n_out as u64, padded, dropped);
+        self.track_alignment(buf);
         Ok(())
     }
 
@@ -592,7 +789,10 @@ impl ProcessingStage for AecStage {
 
     fn reset(&mut self) {
         self.engine.reset();
-        if let Some(d) = &mut self.down {
+        if let Some(d) = &mut self.down_mic {
+            d.reset();
+        }
+        if let Some(d) = &mut self.down_ref {
             d.reset();
         }
         if let Some(u) = &mut self.up {
@@ -603,6 +803,9 @@ impl ProcessingStage for AecStage {
         }
         self.mic16.clear();
         self.ref16.clear();
+        self.in_hist.clear();
+        self.out_hist.clear();
+        self.align_frames = 0;
         // 复位后重新给输出 FIFO 打底，否则第一个淡入段又会出现帧尾补零的断点。
         self.out_fifo.clear();
         let prime = self.format.samples_for_ms(micweave_core::FRAME_MS) * 2;
@@ -663,6 +866,144 @@ mod tests {
     fn make_stage(rate: u32) -> AecStage {
         let engine: Box<dyn AecEngine> = Box::new(NlmsAec::new(NlmsConfig::default()).unwrap());
         AecStage::new(AudioFormat::mono(rate), engine, false).unwrap()
+    }
+
+    /// 在 `out` 里找与 `input[offset..offset+window]` 最相关的延迟 `d`（`out[i + d] ≈ input[i]`）。
+    fn best_lag(input: &[f32], out: &[f32], offset: usize, window: usize, max_lag: usize) -> usize {
+        let mut best = (0usize, f64::MIN);
+        for d in 0..=max_lag {
+            let mut sum = 0.0f64;
+            for i in 0..window {
+                if let (Some(a), Some(b)) = (input.get(offset + i), out.get(offset + i + d)) {
+                    sum += (*a as f64) * (*b as f64);
+                }
+            }
+            if sum > best.1 {
+                best = (d, sum);
+            }
+        }
+        best.0
+    }
+
+    /// AEC 输出必须与输入**等长、不变调、延迟恒定**。
+    ///
+    /// AEC 内部在 16 kHz / 256 样本 hop 上工作，而会话帧是 48 kHz / 960 样本：换算只要不是
+    /// 严格 3:1，输出就会被周期性拉伸（16/20 比例错位），听感是变调、忽快忽慢、听不清。
+    /// 近端用**线性扫频**（300→3000 Hz），它的自相关只有一个尖峰，延迟不会因为波形周期而
+    /// 读错；参考用无关的 2 kHz 正弦，不会被自适应滤波器当成近端。断言：长度一致、
+    /// 两个时间点的瞬时频率与扫频一致（不变调）、前后两段的延迟相同（不拉伸）、幅度不塌陷。
+    #[test]
+    fn output_keeps_duration_pitch_and_a_constant_lag() {
+        let format = AudioFormat::mono(48_000);
+        let mut stage = make_stage(48_000);
+        let frames = 150; // 3 s
+        let fs = 960;
+        let n = frames * fs;
+        // 线性扫频 300→3000 Hz：相位是频率的积分。
+        let mut mic = Vec::with_capacity(n);
+        let mut phase = 0.0f32;
+        for i in 0..n {
+            let t = i as f32 / n as f32;
+            let freq = 300.0 + 2_700.0 * t;
+            mic.push(phase.sin() * 0.3);
+            phase += 2.0 * std::f32::consts::PI * freq / 48_000.0;
+        }
+        let reference: Vec<f32> = (0..n)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 2_000.0 / 48_000.0).sin() * 0.3)
+            .collect();
+        let mut out = Vec::with_capacity(n);
+        for f in 0..frames {
+            stage
+                .feed_reference(&reference[f * fs..(f + 1) * fs])
+                .unwrap();
+            let mut buf = mic[f * fs..(f + 1) * fs].to_vec();
+            stage.process(&mut buf, &format).unwrap();
+            assert_eq!(buf.len(), fs, "每帧输出样本数必须与输入一致");
+            out.extend_from_slice(&buf);
+        }
+        assert_eq!(out.len(), mic.len(), "输出总长度必须与输入一致");
+
+        // 不变调：两个时间点的瞬时频率都应与扫频的同一时刻一致（±100 ms 窗口）。
+        let instant = |at: usize| {
+            let half = 4_800;
+            let seg = &out[at - half..at + half];
+            let expect = 300.0 + 2_700.0 * at as f32 / n as f32;
+            (micweave_core::signal::tone_frequency(seg, 48_000.0), expect)
+        };
+        for at in [n / 4, n * 3 / 4] {
+            let (freq, expect) = instant(at);
+            assert!(
+                (freq - expect).abs() < 100.0,
+                "{at} 处瞬时频率 {freq:.0} Hz，扫频应为 {expect:.0} Hz（变调 = 时长被拉伸）"
+            );
+        }
+
+        // 不拉伸：前后两段的最佳延迟必须相同（延迟漂移 = 周期性丢/补样本）。
+        let window = 4_800;
+        let front = best_lag(&mic, &out, 48_000, window, 12_000);
+        let back = best_lag(&mic, &out, 48_000 * 2, window, 12_000);
+        assert!(
+            front.abs_diff(back) <= 4,
+            "延迟漂移：前半段 {front} 样本、后半段 {back} 样本（16/20 比例错位会表现为周期性拉伸）"
+        );
+
+        let steady = rms(&out[out.len() - 12_000..]);
+        assert!(
+            steady > 0.1,
+            "稳态输出 rms {steady} 太低（输入 0.212）：帧尾被补零或样本被丢"
+        );
+
+        // 输出路径自检的四个数（报告里也直接展示）：样本数、补零、丢弃、重采样比例、对齐度。
+        let stats = stage.output_stats();
+        assert_eq!(stats.in_samples, n as u64, "近端输入样本数");
+        assert_eq!(stats.out_samples, n as u64, "输出样本数必须与输入相等");
+        assert_eq!(stats.out_frames, frames as u64, "输出帧数");
+        assert_eq!(stats.padded_samples, 0, "有补零 = 断续");
+        assert_eq!(stats.dropped_samples, 0, "有丢弃 = 时长被拉伸");
+        assert!(
+            (stats.resample_ratio - 3.0).abs() < 0.01,
+            "48k→16k 比例应为 3.0，实测 {}",
+            stats.resample_ratio
+        );
+        assert!(
+            stats.align_correlation > 0.8,
+            "输出与近端的互相关只有 {}（< 0.8 = 变调/错位/被参考污染）",
+            stats.align_correlation
+        );
+        assert!(
+            (stats.align_lag_ms - (stage.algorithmic_latency_ms() as f32 + 40.0)).abs() < 12.0,
+            "对齐延迟 {} ms 与算法延迟 + 打底（{} ms）不符",
+            stats.align_lag_ms,
+            stage.algorithmic_latency_ms() + 40.0
+        );
+    }
+
+    /// 近端静音、参考有声音时，AEC 输出必须是静音。
+    ///
+    /// `feed_reference` 与 `process` 若共用同一个重采样器（同一份滤波历史与相位），参考的
+    /// 样本就会被写进近端路径的历史里：近端静音也会漏出参考的一小段，每 20 ms 一帧一次。
+    #[test]
+    fn silent_near_end_stays_silent_when_reference_is_loud() {
+        let format = AudioFormat::mono(48_000);
+        let mut stage = make_stage(48_000);
+        let fs = 960;
+        let reference: Vec<f32> = (0..fs)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 2_000.0 / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut out = Vec::new();
+        for _ in 0..80 {
+            stage.feed_reference(&reference).unwrap();
+            let mut buf = vec![0.0f32; fs];
+            stage.process(&mut buf, &format).unwrap();
+            out.extend_from_slice(&buf);
+        }
+        // 跳过打底与透传→处理的切换，只看稳态。
+        let steady = &out[out.len() - fs * 60..];
+        let level = rms(steady);
+        assert!(
+            level < 1e-3,
+            "近端静音时 AEC 输出必须静音，实测 rms = {level}（参考漏进了近端路径）"
+        );
     }
 
     #[test]

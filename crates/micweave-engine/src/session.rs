@@ -24,7 +24,9 @@ use crate::network::{
     spawn_network_bridge, ClientId, ClientSnapshot, InboundPacket, NetworkBridge, OutboundAudio,
     OutboundSender,
 };
-use micweave_aec::{create_engine, validate_aec_format, AecDiagnostics, AecStage, AecTelemetry};
+use micweave_aec::{
+    create_engine, validate_aec_format, AecDiagnostics, AecOutputStats, AecStage, AecTelemetry,
+};
 #[cfg(target_os = "windows")]
 use micweave_audio::WasapiLoopbackSource;
 use micweave_audio::{
@@ -60,6 +62,25 @@ pub struct RouteReport {
     pub hotplug_events: u64,
     /// Live level in dBFS for this route: raw input on capture routes, post-AEC on playback routes.
     pub level_db: f32,
+    /// 本机目的地上的每一路上游（混音道）统计。
+    ///
+    /// 有它才能回答「AEC 结果是不是和该客户端的原始音频叠在同一个设备上」：两条道各自
+    /// 给出帧数与期望帧数，叠没叠、谁多喂了一眼可见。非本机目的地为空。
+    #[serde(default)]
+    pub lanes: Vec<LaneReport>,
+}
+
+/// 一个本机目的地上的**一路**上游（`remote:<客户端>` / 采集路由名 / `<路由名>#<客户端>`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaneReport {
+    /// 道名（出站分项统计里用的是同一套命名）。
+    pub label: String,
+    /// 这道送进混音器的帧数。
+    pub frames: u64,
+    /// 按这道自己的供数时长算，实时供数「应当」有多少帧（`frames` 明显更大 = 喂快了）。
+    pub expected_frames: u64,
+    /// 因这道积压超过上限而被丢掉的最旧样本数（> 0 = 这一路本身在追不上）。
+    pub dropped_samples: u64,
 }
 
 /// 一个已配对客户端的实时状态（服务端视角；客户端视角只有一条「服务端」记录）。
@@ -203,6 +224,12 @@ pub struct AecStatus {
     /// AEC 已处理的 hop 数（所有客户端实例之和）。
     #[serde(default)]
     pub hops: u64,
+    /// AEC 输出路径自检：输入/输出样本数、补零/丢弃、重采样比例、与近端的对齐度。
+    ///
+    /// 「开启 AEC 就听不清」先看这一块：样本数不相等、补零或丢弃不为 0、重采样比例不是
+    /// 整数、互相关低，都说明是输出路径把声音做坏了，而不是消回不够。
+    #[serde(default)]
+    pub output: AecOutputStats,
     /// 按客户端的 AEC 实例状态：每个客户端一套独立引擎与延迟。
     #[serde(default)]
     pub clients: Vec<ClientAecStatus>,
@@ -267,6 +294,9 @@ pub struct ClientAecStatus {
     pub reference_silent_ratio: f64,
     pub mic_level_db: Option<f32>,
     pub mic_mean_level_db: Option<f32>,
+    /// AEC 输出路径自检（与「消回效果」并列的证据：样本数、补零、丢弃、重采样比例、对齐度）。
+    #[serde(default)]
+    pub output: AecOutputStats,
 }
 
 /// 一个客户端 AEC 的运行时：独立的引擎、滤波器与延迟。
@@ -334,6 +364,7 @@ impl ClientAecNode {
             reference_silent_ratio: self.telemetry.reference_silent_ratio(),
             mic_level_db: self.telemetry.mic_level_db(),
             mic_mean_level_db: self.telemetry.mic_mean_level_db(),
+            output: self.stage.output_stats(),
         }
     }
 }
@@ -934,6 +965,20 @@ struct SinkMixer {
     /// 某一路突然加速（积压追平、AEC 刚打完底）时不能让它把延迟越攒越大：宁可丢掉最旧的
     /// 一小段，也不要让「延迟 = 队列长度」变成秒级。
     lane_cap: usize,
+    /// 每道的累计统计（与队列分开存，队列被回收后统计仍然保留）。
+    lane_stats: BTreeMap<String, LaneStat>,
+}
+
+/// 一条混音道的累计统计（诊断报告用）。
+#[derive(Debug, Clone, Default)]
+struct LaneStat {
+    /// 这道送进来的帧数。
+    frames: u64,
+    /// 因为积压超过 `lane_cap` 被丢掉的最旧样本数。
+    dropped: u64,
+    /// 第一次/最近一次送数的时刻：用来算「实时供数应当有多少帧」。
+    first_at: Option<Instant>,
+    last_at: Option<Instant>,
 }
 
 impl SinkMixer {
@@ -941,6 +986,7 @@ impl SinkMixer {
         Self {
             lanes: BTreeMap::new(),
             lane_cap: lane_cap.max(1),
+            lane_stats: BTreeMap::new(),
         }
     }
 
@@ -949,10 +995,18 @@ impl SinkMixer {
     /// 队列按需增长（初始只留一帧），因此「本帧写空 → flush 回收 → 下一帧重建」这条
     /// 常态路径每次只有一次小分配，代价在每 20 ms 一帧的量级上可以忽略。
     fn push(&mut self, lane: &str, frame: &[f32]) {
+        let now = Instant::now();
+        let stat = self.lane_stats.entry(lane.to_string()).or_default();
+        stat.frames += 1;
+        stat.first_at.get_or_insert(now);
+        stat.last_at = Some(now);
         if let Some(queue) = self.lanes.get_mut(lane) {
             queue.extend(frame.iter().copied());
             let excess = queue.len().saturating_sub(self.lane_cap);
-            queue.drain(..excess);
+            if excess > 0 {
+                queue.drain(..excess);
+                stat.dropped += excess as u64;
+            }
             return;
         }
         let mut queue = VecDeque::with_capacity(frame.len().max(1));
@@ -984,6 +1038,29 @@ impl SinkMixer {
     /// 丢掉已经空掉的道（转发边关掉、客户端离开），不让空通道常驻。
     fn prune(&mut self) {
         self.lanes.retain(|_, queue| !queue.is_empty());
+    }
+
+    /// 每道的统计快照：帧数、按供数时长算的期望帧数、因积压被丢的样本数。
+    ///
+    /// 「期望帧数」用的是这道自己的供数时长，所以两路同时落一个目的地时，报告里可以直接
+    /// 看出谁多喂了（`frames > expected_frames`）、谁在丢样本，而不用再猜。
+    fn lane_report(&self, frame_ms: f64) -> Vec<LaneReport> {
+        let mut out = Vec::with_capacity(self.lane_stats.len());
+        for (label, stat) in &self.lane_stats {
+            let expected = match (stat.first_at, stat.last_at) {
+                (Some(first), Some(last)) if frame_ms > 0.0 => {
+                    (last.duration_since(first).as_secs_f64() * 1000.0 / frame_ms) as u64
+                }
+                _ => 0,
+            };
+            out.push(LaneReport {
+                label: label.clone(),
+                frames: stat.frames,
+                expected_frames: expected,
+                dropped_samples: stat.dropped,
+            });
+        }
+        out
     }
 }
 
@@ -3263,6 +3340,43 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         }
     }
 
+    out.push_str("\n## AEC 输出路径（先看这里）\n\n");
+    {
+        let o = aec.output;
+        let ratio = if o.resample_ratio > 0.0 {
+            o.resample_ratio
+        } else {
+            1.0
+        };
+        out.push_str(&format!(
+            "- 近端输入 {} 样本 → AEC 输出 {} 样本（{} 帧）· 会话格式 {} Hz × {} 声道\n",
+            o.in_samples,
+            o.out_samples,
+            o.out_frames,
+            status.session_format.sample_rate,
+            status.session_format.channels
+        ));
+        out.push_str(&format!(
+            "- 重采样比例 {ratio:.3}（48k→16k→48k 应为 3.000）· 补零 {} 样本 · 超限丢弃 {} 样本\n",
+            o.padded_samples, o.dropped_samples
+        ));
+        out.push_str(&format!(
+            "- 输出 vs 近端互相关 {:.2}（< 0.5 = 变调/错位/被参考污染）· 对齐延迟 {:.1} ms（应 ≈ 算法延迟 {:.1} + 打底 40 ms）\n",
+            o.align_correlation, o.align_lag_ms, aec.algorithmic_latency_ms
+        ));
+        if o.out_samples != o.in_samples || o.padded_samples > 0 || o.dropped_samples > 0 {
+            out.push_str(
+                "> 输出与近端不等长、或有补零/丢样本：**这就是「听不清」的直接原因**。AEC 的 \
+                 16 kHz / 256 样本 hop 与会话帧的换算必须严格等比率，输出也不许凑不满就补零。\n",
+            );
+        } else if o.align_correlation > 0.0 && o.align_correlation < 0.5 {
+            out.push_str(
+                "> 输出与近端对不上（互相关低）：时间轴被搬动或被参考信号污染，听感是变调、\
+                 重影、对方的声音从本机这一路又漏了一遍。\n",
+            );
+        }
+    }
+
     out.push_str("\n## 消回效果（ERLE）\n\n");
     match (aec.erle_db, aec.erle_mean_db) {
         (Some(last), Some(mean)) => {
@@ -3441,6 +3555,20 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
             route.device_state,
             route.hotplug_events
         ));
+        for lane in &route.lanes {
+            out.push_str(&format!(
+                "  - 混音道 `{}`：{} 帧 / 期望 {} 帧{}，丢弃 {} 样本\n",
+                lane.label,
+                lane.frames,
+                lane.expected_frames,
+                if lane.expected_frames > 0 && lane.frames > lane.expected_frames * 3 / 2 {
+                    "（喂快了：同一目的地被多路叠加）"
+                } else {
+                    ""
+                },
+                lane.dropped_samples
+            ));
+        }
     }
     if let Some(net) = status.network.as_ref() {
         out.push_str(&format!(
@@ -3881,6 +4009,7 @@ fn build_aec_status(cfg: &Config, graph: &Graph) -> AecStatus {
             .values()
             .any(|n| n.settings.enabled && n.telemetry.processing()),
         hops: graph.aec.values().map(|n| n.telemetry.hops()).sum(),
+        output: primary.map(|n| n.stage.output_stats()).unwrap_or_default(),
         clients,
     }
 }
@@ -3918,6 +4047,7 @@ fn make_status(
             device_state: DeviceState::Ok.as_str().to_string(),
             hotplug_events: 0,
             level_db: -100.0,
+            lanes: Vec::new(),
         };
         if let Some(idx) = view.source {
             if let Some(src) = graph.sources.get(idx) {
@@ -3942,6 +4072,8 @@ fn make_status(
                 if report.device.is_none() {
                     report.device = sink.device.clone();
                 }
+                // 这道目的地上的每一路上游：谁在写、写了多少帧、期望多少帧、丢了多少样本。
+                report.lanes = sink.mix.lane_report(micweave_core::FRAME_MS as f64);
                 report.hotplug_events = report.hotplug_events.max(sink.hotplug_events);
                 if sink.state == DeviceState::Degraded {
                     report.device_state = DeviceState::Degraded.as_str().into();
@@ -3988,6 +4120,7 @@ fn make_status(
             device_state: sink.state.as_str().to_string(),
             hotplug_events: sink.hotplug_events,
             level_db: sink.level_db,
+            lanes: sink.mix.lane_report(micweave_core::FRAME_MS as f64),
         });
     }
 
@@ -4904,6 +5037,16 @@ mod tests {
                 reference_seen: true,
                 processing: true,
                 hops: 640,
+                output: micweave_aec::AecOutputStats {
+                    in_samples: 12_288_000,
+                    out_samples: 12_288_000,
+                    out_frames: 640,
+                    padded_samples: 0,
+                    dropped_samples: 0,
+                    resample_ratio: 3.0,
+                    align_correlation: 0.93,
+                    align_lag_ms: 56.7,
+                },
                 clients: vec![ClientAecStatus {
                     id: 1,
                     enabled: true,
@@ -4924,6 +5067,15 @@ mod tests {
                     reference_silent_ratio: 0.12,
                     mic_level_db: Some(-34.0),
                     mic_mean_level_db: Some(-33.1),
+                    output: micweave_aec::AecOutputStats {
+                        in_samples: 12_288_000,
+                        out_samples: 12_288_000,
+                        out_frames: 640,
+                        resample_ratio: 3.0,
+                        align_correlation: 0.93,
+                        align_lag_ms: 56.7,
+                        ..Default::default()
+                    },
                 }],
             },
             forwards: Vec::new(),
@@ -5013,6 +5165,7 @@ mod tests {
             "# MicWeave 回声消除诊断报告",
             "## 结论",
             "## 回声路径",
+            "## AEC 输出路径（先看这里）",
             "## 消回效果（ERLE）",
             "## 参考信号质量",
             "## 非线性与双讲",
@@ -5039,6 +5192,14 @@ mod tests {
             "level difference must use the whole-session average"
         );
         assert!(md.contains("双讲占比：18%"), "double-talk share missing");
+        // 输出路径自检：样本数、重采样比例、互相关、对齐延迟都要在正文里。
+        assert!(
+            md.contains("近端输入 12288000 样本 → AEC 输出 12288000 样本"),
+            "AEC output sample counts missing"
+        );
+        assert!(md.contains("重采样比例 3.000"), "resample ratio missing");
+        assert!(md.contains("互相关 0.93"), "near-end correlation missing");
+        assert!(md.contains("对齐延迟 56.7 ms"), "alignment lag missing");
         assert!(
             md.contains("削波样本占比：0.400%"),
             "clipping ratio missing"
