@@ -231,6 +231,8 @@ struct ClientAecNode {
     settings: ClientAecSettings,
     stage: AecStage,
     telemetry: Arc<AecTelemetry>,
+    /// 参考/近端的原始采样（诊断导出用）。
+    tap: Arc<micweave_aec::AecPcmTap>,
     backend: String,
     algorithmic_latency_ms: f64,
 }
@@ -242,14 +244,17 @@ impl ClientAecNode {
         let engine = create_engine(&cfg.aec)?;
         let telemetry = Arc::new(AecTelemetry::new());
         let delay_ms = settings.delay_ms.unwrap_or(cfg.aec.delay_ms);
-        let stage =
+        let mut stage =
             AecStage::with_options(format, engine, cfg.aec.bypass, delay_ms, telemetry.clone())?;
+        let tap = Arc::new(micweave_aec::AecPcmTap::default());
+        stage.set_pcm_tap(tap.clone());
         Ok(Self {
             backend: stage.backend_name().to_string(),
             algorithmic_latency_ms: stage.algorithmic_latency_ms(),
             settings,
             stage,
             telemetry,
+            tap,
         })
     }
 
@@ -329,6 +334,8 @@ pub struct SessionControl {
     aec_clients: Mutex<BTreeMap<ClientId, ClientAecSettings>>,
     /// 新客户端的 AEC 默认开关（会话启动时取 `aec.enabled`）。
     aec_default_enabled: AtomicBool,
+    /// 每个客户端 AEC 的原始采样缓冲（诊断导出写 WAV 用）。
+    aec_taps: Mutex<BTreeMap<ClientId, Arc<micweave_aec::AecPcmTap>>>,
 }
 
 impl SessionControl {
@@ -341,7 +348,23 @@ impl SessionControl {
             link_test: Mutex::new(None),
             aec_clients: Mutex::new(BTreeMap::new()),
             aec_default_enabled: AtomicBool::new(false),
+            aec_taps: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// 登记某个客户端 AEC 的原始采样缓冲（诊断导出时按客户端写 WAV）。
+    fn register_aec_tap(&self, client: ClientId, tap: Arc<micweave_aec::AecPcmTap>) {
+        if let Ok(mut guard) = self.aec_taps.lock() {
+            guard.insert(client, tap);
+        }
+    }
+
+    /// 当前所有客户端的原始采样缓冲快照（导出诊断时用）。
+    pub fn aec_taps(&self) -> BTreeMap<ClientId, Arc<micweave_aec::AecPcmTap>> {
+        self.aec_taps
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// 会话启动时用配置里的总开关作为「新客户端」的默认值。
@@ -805,10 +828,7 @@ struct SinkNode {
 #[derive(Default, Clone)]
 struct Dests {
     sinks: Vec<usize>,
-    /// 走共享编码流的客户端（不做按客户端 AEC）。
     clients: BTreeSet<ClientId>,
-    /// 需要按客户端 AEC 单独处理 + 单独编码的客户端。
-    aec_clients: BTreeSet<ClientId>,
 }
 
 #[derive(Default)]
@@ -844,7 +864,12 @@ struct TickEnv<'a> {
     frame_ms: usize,
     jitter_target_ms: u32,
     fec: bool,
+    /// 本机麦克风是否在采集（用户点了「开始采集」**或**有客户端开了 AEC）。
     capture: bool,
+    /// 用户是否点了「开始采集」：只有它为真才把（未做 AEC 的）麦克风音频推给勾选的客户端。
+    ///
+    /// 开 AEC 会让麦克风被打开（`capture` 为真），但这不等于「开始推送」。
+    push: bool,
     inbound: Option<&'a Receiver<InboundPacket>>,
     outbound: Option<&'a OutboundSender>,
     routing: &'a Routing,
@@ -997,6 +1022,8 @@ struct Graph {
     outs: BTreeMap<String, RemoteOut>,
     /// 按客户端的 AEC 实例（每个客户端一套引擎、滤波器与延迟）。
     aec: BTreeMap<ClientId, ClientAecNode>,
+    /// 启用了 AEC 的客户端（按编号排序），tick 里直接遍历，不在音频路径上分配。
+    aec_clients: Vec<ClientId>,
     routes: Vec<RouteView>,
 }
 
@@ -1191,7 +1218,8 @@ impl Graph {
                             sink.mix.extend_from_slice(&src.frame_buf);
                         }
                     }
-                    if env.capture && !dests.clients.is_empty() {
+                    // 只有用户点了「开始采集」才推送（未做 AEC 的）麦克风音频。
+                    if env.push && !dests.clients.is_empty() {
                         if let Some(out) = self.outs.get_mut(&src.name) {
                             let started = Instant::now();
                             let encoded = out.send(&src.frame_buf, &dests.clients, env.outbound);
@@ -1200,28 +1228,33 @@ impl Graph {
                             diag.encoded(1, bytes as u64, elapsed, 0);
                         }
                     }
-                    // 按客户端 AEC：每个客户端用**自己的上行音频**作参考、消掉本机麦克风里的
-                    // 回声后再单独编码发回，所以每个客户端一份处理后的帧与一条独立编码流。
-                    if env.capture {
-                        for client in dests.aec_clients.iter().copied() {
-                            let Some(node) = self.aec.get_mut(&client) else {
-                                continue;
-                            };
-                            src.aec_buf.copy_from_slice(&src.frame_buf);
-                            let process_started = Instant::now();
-                            node.stage.process(&mut src.aec_buf, &env.format)?;
-                            let process_ms = process_started.elapsed().as_secs_f64() * 1000.0;
-                            if process_ms > slowest.1 {
-                                slowest = ("aec-client", process_ms);
-                            }
-                            let key = aec_out_key(&src.name, client);
-                            if let Some(out) = self.outs.get_mut(&key) {
-                                let started = Instant::now();
-                                let encoded = out.send_to(&src.aec_buf, client, env.outbound);
-                                let elapsed = started.elapsed();
-                                let bytes = timed!("encode", encoded)?;
-                                diag.encoded(1, bytes as u64, elapsed, 0);
-                            }
+                }
+                // 按客户端 AEC：每个客户端用**自己的上行音频**作参考、消掉本机麦克风里的
+                // 回声后再单独编码发回。它**不依赖任何转发边**——勾上某个客户端的 AEC
+                // 就是「打开麦克风 + 把消完回声的音频发给它」，不需要先点「开始采集」。
+                if env.capture {
+                    for index in 0..self.aec_clients.len() {
+                        let client = self.aec_clients[index];
+                        let key = aec_out_key(&src.name, client);
+                        let Some(node) = self.aec.get_mut(&client) else {
+                            continue;
+                        };
+                        if !self.outs.contains_key(&key) {
+                            continue;
+                        }
+                        src.aec_buf.copy_from_slice(&src.frame_buf);
+                        let process_started = Instant::now();
+                        node.stage.process(&mut src.aec_buf, &env.format)?;
+                        let process_ms = process_started.elapsed().as_secs_f64() * 1000.0;
+                        if process_ms > slowest.1 {
+                            slowest = ("aec-client", process_ms);
+                        }
+                        if let Some(out) = self.outs.get_mut(&key) {
+                            let started = Instant::now();
+                            let encoded = out.send_to(&src.aec_buf, client, env.outbound);
+                            let elapsed = started.elapsed();
+                            let bytes = timed!("encode", encoded)?;
+                            diag.encoded(1, bytes as u64, elapsed, 0);
                         }
                     }
                 }
@@ -1915,24 +1948,34 @@ extern "system" {
 }
 
 /// 由配置 + 当前客户端 + 运行时开关算出每条边的最终去留。
+/// 计算所有转发边的默认开关，并叠加用户显式改动。
+///
+/// 默认值刻意保守（0.2.7 起）：
+/// * **服务端**（`listen`）本机采集 → 客户端默认**全不勾选**：「开始采集」只表示
+///   「准备推送音频」，要不要推给某个客户端由用户逐个勾（`server` 不会默认把麦克风
+///   广播给所有连上的客户端）。
+/// * 客户端（`connect`）本机采集 → 服务端默认勾选：客户端只有这一个去处，手机界面也没有
+///   逐客户端勾选。
+/// * 客户端声音 → 本机目的地默认**不勾选**：要不要放出来由用户决定（手机上的
+///   「本机播放」默认不勾）。
 fn effective_edges(
     routes: &[RouteView],
     clients: &[ClientId],
     overrides: &BTreeMap<(String, String), bool>,
+    role: &str,
 ) -> BTreeMap<(String, String), bool> {
     let mut effective: BTreeMap<(String, String), bool> = BTreeMap::new();
+    let server = role == "listen";
     for view in routes {
         match view.mode {
             RouteMode::NetworkOut => {
-                // 本机采集 → 默认推给所有客户端。
                 for c in clients {
-                    effective.insert((view.name.clone(), remote_key(*c)), true);
+                    effective.insert((view.name.clone(), remote_key(*c)), !server);
                 }
             }
             RouteMode::NetworkIn => {
-                // 客户端声音 → 默认写到本机目的地。
                 for c in clients {
-                    effective.insert((remote_key(*c), view.name.clone()), true);
+                    effective.insert((remote_key(*c), view.name.clone()), false);
                 }
             }
             RouteMode::Local => {
@@ -2072,6 +2115,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         remotes: BTreeMap::new(),
         outs: BTreeMap::new(),
         aec: BTreeMap::new(),
+        aec_clients: Vec::new(),
         routes: Vec::new(),
     };
     let mut sinks_by_name: HashMap<String, usize> = HashMap::new();
@@ -2190,6 +2234,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
     let status_writer = StatusWriter::new(opts.status_path.clone());
     let mut device_watcher = DeviceWatcher::new(DEVICE_PROBE_INTERVAL);
     let mut last_tick_at = Instant::now();
+    // 转发边的默认值按本端角色区分：服务端不默认把麦克风推给任何客户端。
+    let bridge_role: &str = bridge.as_ref().map(|b| b.role).unwrap_or("listen");
 
     loop {
         let tick_started = Instant::now();
@@ -2240,7 +2286,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 .into_iter()
                 .map(|e| ((e.from, e.to), e.enabled))
                 .collect();
-            let effective = effective_edges(&graph.routes, &clients, &overrides);
+            let effective = effective_edges(&graph.routes, &clients, &overrides, bridge_role);
             // 「按客户端选播放设备」的目的地是临时的 `sink:<kind>|<device>`：
             // 第一次出现时才打开设备，打不开就跳过这条边（不影响会话）。
             for ((_, to), enabled) in &effective {
@@ -2286,19 +2332,17 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 .map(|id| (*id, control.client_aec(*id)))
                 .collect();
             graph.sync_client_aec(cfg, &aec_settings)?;
-            // 需要按客户端 AEC 处理的客户端从共享编码流里拆出来：它们各自跑一遍处理链。
-            for dests in routing.local.values_mut() {
-                let aec: BTreeSet<ClientId> = dests
-                    .clients
-                    .iter()
-                    .copied()
-                    .filter(|id| aec_settings.get(id).map(|s| s.enabled).unwrap_or(false))
-                    .collect();
-                for id in &aec {
-                    dests.clients.remove(id);
-                }
-                dests.aec_clients = aec;
+            // 原始采样缓冲登记给状态导出用（AEC 线程写、导出线程读）。
+            for (id, node) in &graph.aec {
+                control.register_aec_tap(*id, node.tap.clone());
             }
+            // 开了 AEC 的客户端**与推送边无关**：勾上 AEC 就意味着「把消完回声的麦克风
+            // 发回这个客户端」，不需要用户再去勾「推送」（也不用先点「开始采集」）。
+            graph.aec_clients = aec_settings
+                .iter()
+                .filter(|(_, s)| s.enabled)
+                .map(|(id, _)| *id)
+                .collect();
             // 每条需要发往客户端的源都要有自己的编码器（独立流）。
             for (idx, src) in graph.sources.iter().enumerate() {
                 let dests = routing.local.get(&src.name);
@@ -2314,10 +2358,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                     graph.outs.insert(src.name.clone(), out);
                 }
                 // 按客户端 AEC 的流：每个 (源, 客户端) 一条独立编码器（流号也不同）。
-                let aec_clients: Vec<ClientId> = dests
-                    .map(|d| d.aec_clients.iter().copied().collect())
-                    .unwrap_or_default();
-                for client in aec_clients {
+                for client in graph.aec_clients.clone() {
                     let key = aec_out_key(&src.name, client);
                     if let std::collections::btree_map::Entry::Vacant(slot) = graph.outs.entry(key)
                     {
@@ -2330,6 +2371,22 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                         )?);
                     }
                 }
+            }
+            // 关掉 AEC 的客户端不再需要那条独立编码流，顺手回收。
+            let stale: Vec<String> = graph
+                .outs
+                .keys()
+                .filter(|key| match key.split_once('#') {
+                    Some((_, id)) => match id.parse::<ClientId>() {
+                        Ok(id) => !graph.aec_clients.contains(&id),
+                        Err(_) => false,
+                    },
+                    None => false,
+                })
+                .cloned()
+                .collect();
+            for key in stale {
+                graph.outs.remove(&key);
             }
             for peer in &clients {
                 let name = remote_key(*peer);
@@ -2351,7 +2408,10 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             }
         }
 
-        let capture_on = opts.capture.load(Ordering::Relaxed);
+        // 「开始采集」只是音频推送开关；有客户端开了 AEC 时麦克风也必须打开
+        // （否则没有近端可消），但推送仍然只认用户的「开始采集」。
+        let push_on = opts.capture.load(Ordering::Relaxed);
+        let capture_on = push_on || !graph.aec_clients.is_empty();
         let env = TickEnv {
             cfg,
             synthetic: opts.synthetic,
@@ -2361,6 +2421,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             jitter_target_ms: cfg.transport.jitter_target_ms,
             fec: cfg.transport.fec,
             capture: capture_on,
+            push: push_on,
             inbound: inbound.as_ref(),
             outbound: bridge.as_ref().map(|b| &b.outbound),
             routing: &routing,
@@ -2656,6 +2717,11 @@ fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
 /// **回声路径延迟 → 消回效果（ERLE）→ 参考信号质量 → 建议动作**，通用管线指标压缩成
 /// 一张附表，只用来排除「根本没收/没发」这类前置故障。
 pub fn diagnostics_markdown(status: &StatusFile) -> String {
+    diagnostics_markdown_with_audio(status, "")
+}
+
+/// 同 [`diagnostics_markdown`]，但可以插入「原始采样」小节（由 [`export_diagnostics_with_audio`] 生成）。
+fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("# MicWeave 回声消除诊断报告\n\n");
     out.push_str(&format!(
@@ -2936,6 +3002,9 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         }
     }
 
+    if !audio.is_empty() {
+        out.push_str(audio);
+    }
     out.push_str("\n## 原始状态（JSON）\n\n```json\n");
     match serde_json::to_string_pretty(status) {
         Ok(json) => out.push_str(&json),
@@ -2945,9 +3014,139 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
     out
 }
 
+/// 一份已落盘的原始采样（诊断报告里引用文件名与格式）。
+#[derive(Debug, Clone)]
+pub struct AecAudioDump {
+    pub client: ClientId,
+    pub reference: PathBuf,
+    pub mic: PathBuf,
+    pub sample_rate: u32,
+    pub seconds: f64,
+    pub bytes: u64,
+}
+
+/// 原始采样小节：文件名 + 格式（采样率/位深/声道/时间范围）+ 体积。
+fn aec_audio_section(dumps: &[AecAudioDump], skipped: usize) -> String {
+    if dumps.is_empty() && skipped == 0 {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n## 原始采样（可离线复现）\n\n\
+         每个启用 AEC 的客户端各存两份原始 PCM：**参考**（该客户端上传的音频）与**近端**\n\
+         （本机麦克风，进 AEC 之前），两条信号严格按 hop 对齐，可直接拿去跑离线对齐/相关性分析。\n\n",
+    );
+    for dump in dumps {
+        out.push_str(&format!(
+            "- 客户端 #{}：参考 `{}` · 近端 `{}`\n  格式：{} Hz · 16 bit · 单声道 PCM（WAV）· \
+             时间范围：最近 {:.1} s（环形缓冲，每条信号上限 {:.0} s / {:.0} KB）· 合计 {:.0} KB\n",
+            dump.client,
+            dump.reference
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            dump.mic
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            dump.sample_rate,
+            dump.seconds,
+            micweave_aec::PCM_SECONDS,
+            micweave_aec::PCM_SECONDS * micweave_aec::PCM_RATE as f64 * 2.0 / 1024.0,
+            dump.bytes as f64 / 1024.0
+        ));
+    }
+    if skipped > 0 {
+        out.push_str(&format!(
+            "- 另有 {skipped} 个客户端因体积上限（40 MB）未落盘\n"
+        ));
+    }
+    out
+}
+
 /// 把当前状态导出成一份完整的 Markdown 诊断报告（含原始 JSON），返回文件路径。
 pub fn export_diagnostics(status: &StatusFile) -> Result<PathBuf> {
     export_diagnostics_to(status, &link_test_dir())
+}
+
+/// 导出诊断报告，并把每个客户端 AEC 的参考/近端原始 PCM 写成 WAV 一起落盘。
+///
+/// 每条信号只保留最近 [`micweave_aec::PCM_SECONDS`] 秒（16 kHz · 16 bit · 单声道），
+/// 总量上限 40 MB；报告里引用文件名并写清格式与时间范围，便于离线复现对齐问题。
+pub fn export_diagnostics_with_audio(
+    status: &StatusFile,
+    taps: &BTreeMap<ClientId, Arc<micweave_aec::AecPcmTap>>,
+) -> Result<PathBuf> {
+    export_diagnostics_with_audio_to(status, taps, &link_test_dir())
+}
+
+/// 同 [`export_diagnostics_with_audio`]，但显式指定输出目录（测试用）。
+pub fn export_diagnostics_with_audio_to(
+    status: &StatusFile,
+    taps: &BTreeMap<ClientId, Arc<micweave_aec::AecPcmTap>>,
+    dir: &std::path::Path,
+) -> Result<PathBuf> {
+    let dir = dir.to_path_buf();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(dir = %dir.display(), error = %e, "cannot create diagnostics directory");
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut dumps: Vec<AecAudioDump> = Vec::new();
+    let mut skipped = 0usize;
+    let mut total: u64 = 0;
+    const TOTAL_CAP: u64 = 40 * 1024 * 1024;
+    for (client, tap) in taps {
+        let snapshot = tap.snapshot();
+        if snapshot.is_empty() {
+            continue;
+        }
+        let estimate = (snapshot.reference.len() + snapshot.mic.len()) as u64 * 2;
+        if total + estimate > TOTAL_CAP {
+            skipped += 1;
+            continue;
+        }
+        let reference = dir.join(format!("micweave-aec-{stamp}-c{client}-ref.wav"));
+        let mic = dir.join(format!("micweave-aec-{stamp}-c{client}-mic.wav"));
+        let mut bytes = 0u64;
+        let mut failed = false;
+        for (path, samples) in [(&reference, &snapshot.reference), (&mic, &snapshot.mic)] {
+            match micweave_aec::write_wav_i16(path, snapshot.sample_rate, samples) {
+                Ok(written) => bytes += written,
+                Err(e) => {
+                    failed = true;
+                    tracing::warn!(path = %path.display(), error = %e, "cannot write aec pcm dump");
+                    break;
+                }
+            }
+        }
+        if failed {
+            let _ = std::fs::remove_file(&reference);
+            let _ = std::fs::remove_file(&mic);
+            skipped += 1;
+            continue;
+        }
+        total += bytes;
+        dumps.push(AecAudioDump {
+            client: *client,
+            reference,
+            mic,
+            sample_rate: snapshot.sample_rate,
+            seconds: snapshot.seconds,
+            bytes,
+        });
+    }
+    let audio = aec_audio_section(&dumps, skipped);
+    let path = dir.join(format!("micweave-pipeline-{stamp}.md"));
+    std::fs::write(&path, diagnostics_markdown_with_audio(status, &audio))
+        .map_err(|e| Error::Device(format!("写诊断报告失败 {}: {e}", path.display())))?;
+    tracing::info!(
+        path = %path.display(),
+        wav = dumps.len(),
+        "pipeline diagnostics report written"
+    );
+    Ok(path)
 }
 
 /// 同 [`export_diagnostics`]，但显式指定输出目录（测试与自定义归档位置）。
@@ -3570,12 +3769,13 @@ impl SessionHandle {
         self.status.lock().ok().and_then(|s| s.link_test.clone())
     }
 
-    /// 一键导出管线诊断报告（Markdown，末尾附完整 JSON），返回文件路径。
+    /// 一键导出管线诊断报告（Markdown，末尾附完整 JSON + 每个客户端 AEC 的原始 PCM），
+    /// 返回报告路径。
     pub fn export_diagnostics(&self) -> Result<PathBuf> {
         let status = self
             .status()
             .ok_or_else(|| Error::Device("会话状态不可用，无法导出诊断报告".into()))?;
-        export_diagnostics(&status)
+        export_diagnostics_with_audio(&status, &self.control.aec_taps())
     }
 
     /// Echo-delay calibration over the live call: play the probe locally, detect it in the audio
@@ -3911,6 +4111,49 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read report");
         assert!(text.contains("# MicWeave 回声消除诊断报告"));
         assert!(text.contains("## 结论"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_writes_reference_and_mic_pcm_next_to_the_report() {
+        let dir = std::env::temp_dir().join(format!(
+            "micweave-diag-audio-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let tap = Arc::new(micweave_aec::AecPcmTap::new(1.0));
+        // 0.1 s 的对齐样本：参考与近端各 1600 个。
+        tap.push(&vec![0.5f32; 1600], &vec![-0.5f32; 1600]);
+        let mut taps = BTreeMap::new();
+        taps.insert(1u16, tap);
+        let path =
+            export_diagnostics_with_audio_to(&sample_status(), &taps, &dir).expect("export audio");
+        let text = std::fs::read_to_string(&path).expect("read report");
+        assert!(text.contains("## 原始采样（可离线复现）"));
+        assert!(text.contains("-ref.wav"), "reference file not cited");
+        assert!(text.contains("-mic.wav"), "mic file not cited");
+        assert!(
+            text.contains("16000 Hz · 16 bit · 单声道"),
+            "format missing"
+        );
+        let wavs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|v| v.to_str()) == Some("wav"))
+            .collect();
+        assert_eq!(wavs.len(), 2, "expected two wav dumps");
+        for wav in wavs {
+            let bytes = std::fs::read(wav.path()).unwrap();
+            assert_eq!(bytes.len(), 44 + 1600 * 2, "unexpected wav size");
+            assert_eq!(&bytes[0..4], b"RIFF");
+            assert_eq!(
+                u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+                16_000
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

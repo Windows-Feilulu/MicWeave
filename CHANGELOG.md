@@ -1,6 +1,59 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.6**。
+本项目遵循语义化版本；当前为 **0.2.7**。
+
+## [0.2.7] — 2027-01-01
+
+图标统一、AEC 交互纠正、诊断报告附原始 PCM。
+
+### 图标：一份源图，全平台派生
+
+* 唯一源文件：`packaging/icons/micweave.png`（256×256）。
+* 生成脚本：`tools/icons/generate-icons.ps1`（PowerShell + .NET `System.Drawing`，无第三方依赖），
+  一次生成 `packaging/windows/micweave.ico`（16–256 多尺寸）、
+  `packaging/macos/micweave.icns`（ic07–ic14）、
+  `mobile/android/app/src/main/res/mipmap-*/ic_launcher[_round].png`（mdpi–xxxhdpi）。
+* Windows：`crates/micweave-gui/build.rs` 用 `winres` 把 .ico 嵌进 exe（找不到 `rc.exe` 时只告警），
+  Inno `SetupIconFile` / `UninstallDisplayIcon` 用同一枚。
+* macOS：`build-pkg.sh` 用这枚 .icns 产出 `MicWeave.app`（Info.plist + Resources）并随 pkg 安装。
+* Android：`AndroidManifest.xml` 指向 `@mipmap/ic_launcher` / `@mipmap/ic_launcher_round`，
+  launcher 图标不再依赖系统默认。
+* Linux 的 AppImage/deb 直接复用源 PNG（把一个 4 KB 文件重复提交没有意义，脚本读同一路径）。
+
+### AEC 交互纠正
+
+* 界面删除「默认对客户端启用 AEC」复选框：AEC 只在「客户端」面板里按客户端开关。
+* **「开始采集」= 音频推送开关**，不再是 AEC 的前置条件：
+  * 服务端点击「开始采集」时**默认一个客户端都不勾**（`effective_edges` 里 `capture→remote:N`
+    在 `listen` 角色下默认 false；客户端角色仍默认 true，因为客户端只有一个去处）。
+  * 客户端声音 → 本机目的地默认也不勾（手机「本机播放」默认关）。
+  * **勾上某个客户端的 AEC = 立即打开麦克风并开始回声消除**，AEC 上行不再依赖任何转发边，
+    也不需要先点「开始采集」（`TickEnv` 拆成 `capture`（设备是否打开）与 `push`（是否推送））。
+* Android：「本机播放」复选框不再抖动——用户点击后先把期望值记在 `edgeOverrides`，
+  状态 JSON（约 1 s 后）与它一致前都用期望值渲染，不再出现「关 → 开 → 关」。
+
+### 诊断报告附原始 PCM（二进制）
+
+* 每个客户端的 AEC 都带一条 10 s 环形缓冲（16 kHz 单声道），参考与近端**逐 hop 对齐**。
+* 「导出诊断报告」时同时写出 `micweave-aec-<时间戳>-c<id>-ref.wav` / `-mic.wav`，
+  报告新增「## 原始采样（可离线复现）」小节，写明文件名、采样率、位深、声道、时间范围与体积；
+  总量上限 40 MB（超出时报告里注明跳过了几个客户端）。
+
+### 验证
+
+* 新增/更新测试：`export_writes_reference_and_mic_pcm_next_to_the_report`、
+  `tap::keeps_only_the_last_seconds`、`tap::wav_header_matches_pcm_payload`；
+  按新默认值更新了 `network_session_pair_delivers_audio_end_to_end`、
+  `one_server_serves_two_clients_at_the_same_time`、
+  `server_capture_goes_only_to_the_selected_clients`，
+  `aec_runs_per_client_with_the_client_uplink_as_reference` 现在断言「推送开关关着 AEC 也在跑」。
+* `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿，
+  `cargo doc` 无告警，workspace 全量 241 项测试通过。
+* 产物：`dist/windows/micweave-gui.exe`（7.59 MB，PE subsystem=2，内嵌图标）、
+  `dist/android/micweave-0.2.7-release.apk`（8.89 MB，`versionCode 9` / `versionName 0.2.7`，
+  v2 签名 true）。
+* **未验证**：真机/真声卡上的听感与界面点选；macOS `.app`/pkg（本机无 macOS）；
+  Android launcher 图标在真机桌面上的显示（只做了构建与元数据校验）。
 
 ## [0.2.6] — 2027-01-01
 

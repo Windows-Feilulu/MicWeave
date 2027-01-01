@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod nlms;
 pub mod pfda;
 pub mod stage;
+pub mod tap;
 
 pub use align::{
     estimate_delay, estimate_delay_envelope, estimate_delay_phat, DelayAligner, DelayEstimate,
@@ -21,3 +22,4 @@ pub use metrics::{evaluate, segmental_snr, steady_state_erle, AecEvaluation};
 pub use nlms::{NlmsAec, NlmsConfig};
 pub use pfda::{PfdaAec, PfdaConfig};
 pub use stage::{AecStage, AecTelemetry};
+pub use tap::{write_wav_i16, AecPcmTap, PcmSnapshot, PCM_RATE, PCM_SECONDS};

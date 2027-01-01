@@ -29,6 +29,41 @@ rm -rf "$STAGE"
 # BSD install（macOS 自带）没有 GNU 的 `-D`（自动建父目录），必须先自己建目录，
 # 否则会报 `install: dist/pkgroot/usr/local/bin/INS@xxxxxx: No such file or directory`。
 mkdir -p "$STAGE/usr/local/bin" "$STAGE/usr/local/share/doc/micweave"
+
+# 图标：唯一源是 packaging/icons/micweave.png，.icns 由
+# tools/icons/generate-icons.ps1 生成（不要在这里现画一套）。
+ICNS="packaging/macos/micweave.icns"
+if [[ ! -f "$ICNS" ]]; then
+    echo "error: $ICNS missing; run tools/icons/generate-icons.ps1" >&2
+    exit 1
+fi
+
+# 最小 .app：pkg 里同时装 CLI 与可直接双击的 App，App 的图标就是这枚 .icns。
+APP="$STAGE/Applications/MicWeave.app/Contents"
+mkdir -p "$APP/MacOS" "$APP/Resources"
+install -m 755 "$GUI_BIN" "$APP/MacOS/micweave-gui"
+install -m 644 "$ICNS" "$APP/Resources/micweave.icns"
+cat > "$APP/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>MicWeave</string>
+    <key>CFBundleDisplayName</key><string>MicWeave</string>
+    <key>CFBundleIdentifier</key><string>dev.micweave</string>
+    <key>CFBundleExecutable</key><string>micweave-gui</string>
+    <key>CFBundleIconFile</key><string>micweave</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>__VERSION__</string>
+    <key>CFBundleVersion</key><string>__VERSION__</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>MicWeave 需要麦克风来采集与回声消除。</string>
+</dict>
+</plist>
+PLIST
+sed -i '' "s/__VERSION__/${VERSION}/g" "$APP/Info.plist"
+
 install -m 755 "$GUI_BIN" "$STAGE/usr/local/bin/micweave-gui"
 cp docs/user-guide.md docs/install.md docs/virtual-audio.md docs/privacy.md \
    docs/troubleshooting.md docs/third-party-licenses.md CHANGELOG.md \
@@ -37,6 +72,8 @@ cp docs/user-guide.md docs/install.md docs/virtual-audio.md docs/privacy.md \
 mkdir -p dist
 if [[ -n "$IDENTITY" ]]; then
     # Hardened runtime + timestamp 是公证的前置条件。
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/MacOS/micweave-gui"
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$STAGE/Applications/MicWeave.app"
     codesign --force --options runtime --timestamp --sign "$IDENTITY" "$STAGE/usr/local/bin/micweave-gui"
     pkgbuild --root "$STAGE" \
              --identifier dev.micweave \

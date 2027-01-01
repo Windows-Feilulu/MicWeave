@@ -173,11 +173,15 @@ fn network_session_pair_delivers_audio_end_to_end() {
         .unwrap();
     }
 
-    // The receiver blocks in the UDP accept until the sender's hello arrives.
+    // 客户端
     let recv = SessionHandle::spawn(synthetic_options(recv_cfg)).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let send = SessionHandle::spawn(synthetic_options(send_cfg)).unwrap();
-    std::thread::sleep(Duration::from_millis(2_200));
+    std::thread::sleep(Duration::from_millis(600));
+    // 0.2.7 起默认**不**把客户端声音写到本机目的地（手机上「本机播放」也默认不勾），
+    // 这里显式打开接收端的播放边。
+    recv.set_forward("remote:1", "network-to-virtual-mic", true);
+    std::thread::sleep(Duration::from_millis(1_600));
 
     let send_report = send.shutdown().unwrap();
     let recv_report = recv.shutdown().unwrap();
@@ -337,6 +341,11 @@ fn one_server_serves_two_clients_at_the_same_time() {
     std::thread::sleep(Duration::from_millis(250));
     let a = SessionHandle::spawn(synthetic_options(sender_config(port, None, "client-a"))).unwrap();
     let b = SessionHandle::spawn(synthetic_options(sender_config(port, None, "client-b"))).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    // 服务端默认不把麦克风推给任何客户端（「开始采集」只是推送开关），这里显式勾上两路。
+    for id in [1u16, 2] {
+        server.set_forward("capture-to-network", &format!("remote:{id}"), true);
+    }
     std::thread::sleep(Duration::from_millis(2_200));
 
     let live = server.status().expect("server status");
@@ -454,6 +463,11 @@ fn server_capture_goes_only_to_the_selected_clients() {
     std::thread::sleep(Duration::from_millis(250));
     let a = SessionHandle::spawn(synthetic_options(sender_config(port, None, "sel-a"))).unwrap();
     let b = SessionHandle::spawn(synthetic_options(sender_config(port, None, "sel-b"))).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    // 服务端默认一路都不勾：先显式把「本机采集 → 两个客户端」都打开，再验证只关掉 B。
+    for id in [1u16, 2] {
+        server.set_forward("capture-to-network", &format!("remote:{id}"), true);
+    }
     std::thread::sleep(Duration::from_millis(1_600));
 
     let net = server
@@ -466,7 +480,8 @@ fn server_capture_goes_only_to_the_selected_clients() {
 
     // 关掉「本机采集 → 客户端 B」，客户端 A 不受影响。
     server.set_forward("capture-to-network", &format!("remote:{id_b}"), false);
-    std::thread::sleep(Duration::from_millis(600));
+    // 先让 B 的抖动缓冲/在途包排空，再取样，否则「已关闭」的判定会被这几帧缓冲干扰。
+    std::thread::sleep(Duration::from_millis(1_200));
     let (a0, b0) = (
         a.status()
             .unwrap()
@@ -687,6 +702,8 @@ fn aec_runs_per_client_with_the_client_uplink_as_reference() {
     let mut cfg = duplex_server_config(port, "aec-per-client");
     cfg.aec.enabled = true;
     let server = SessionHandle::spawn(synthetic_options(cfg)).unwrap();
+    // 模拟「用户没点开始采集」：推送开关是关的，AEC 仍然必须自己打开麦克风并跑起来。
+    server.set_capture(false);
     std::thread::sleep(Duration::from_millis(300));
     let client =
         SessionHandle::spawn(synthetic_options(sender_config(port, None, "aec-client"))).unwrap();
@@ -696,6 +713,12 @@ fn aec_runs_per_client_with_the_client_uplink_as_reference() {
     let live = server.status().expect("server status");
     let aec = &live.aec;
     assert!(aec.enabled, "per-client AEC not enabled: {aec:?}");
+    // 勾上 AEC 就等于「打开麦克风 + 开始消回」，不需要先点「开始采集」：
+    // 用户的推送开关仍然是关的，但 AEC 已经在跑（hops > 0）。
+    assert!(
+        !server.capture_enabled(),
+        "this test must not rely on the push switch"
+    );
     assert_eq!(aec.clients.len(), 1, "expected one client AEC: {aec:?}");
     let per_client = &aec.clients[0];
     assert!(per_client.enabled);

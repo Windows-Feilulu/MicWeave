@@ -152,11 +152,6 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("diag_export_ok", "诊断报告已写入", "Diagnostics report written to"),
     ("diag_export_failed", "导出诊断报告失败：", "Failed to export diagnostics:"),
     ("echo_cancellation", "回声消除", "Echo cancellation"),
-    (
-        "enable_aec",
-        "默认对客户端启用 AEC",
-        "Enable AEC for clients by default",
-    ),
     ("aec_on", "已启用", "on"),
     ("aec_off", "未启用", "off"),
     (
@@ -176,8 +171,8 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "client_aec_waiting_mic",
-        "尚未估计：本机没在采集（点「开始采集」，AEC 的近端是本机麦克风）",
-        "not estimated yet: local capture is off (press \"Start capture\"; the near end is the local microphone)",
+        "尚未估计：本机没在采集（勾选该客户端的 AEC 会自动打开麦克风）",
+        "not estimated yet: local capture is off (ticking this client's AEC opens the microphone)",
     ),
     (
         "aec_initial_delay_applied",
@@ -187,8 +182,8 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("aec_processed_hops", "已处理 hop", "processed hops"),
     (
         "aec_engine_hint",
-        "AEC 按客户端运行：每个客户端用**它自己上传的音频**作远端参考，消掉本机麦克风里的回声，延迟与滤波器各自独立。这里只是新客户端的默认开关，单个客户端可在「客户端」面板里单独开关。引擎固定为内置 PFDAF（纯 CPU），延迟自动估计。",
-        "AEC runs per client: each client's own uplink audio is its far-end reference, cancelled out of the local microphone, with independent delay and filter. This switch is only the default for new clients; each client can be toggled in the Clients panel. The engine is the built-in PFDAF (pure CPU) with automatic delay estimation.",
+        "AEC 按客户端运行：每个客户端用**它自己上传的音频**作远端参考，消掉本机麦克风里的回声，延迟与滤波器各自独立。在「客户端」面板勾选某个客户端的 AEC 就会自动打开本机麦克风并开始消回，不需要先点「开始推送」。引擎固定为内置 PFDAF（纯 CPU），延迟自动估计。",
+        "AEC runs per client: each client's own uplink audio is its far-end reference, cancelled out of the local microphone, with independent delay and filter. Ticking a client's AEC in the Clients panel opens the local microphone and starts cancelling right away — no need to press \"Start pushing\" first. The engine is the built-in PFDAF (pure CPU) with automatic delay estimation.",
     ),
     (
         "far_end_delay",
@@ -257,9 +252,17 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("connect", "连接", "Connect"),
     ("disconnect", "断开", "Disconnect"),
-    ("capture_start", "开始采集", "Start capture"),
+    (
+        "capture_start",
+        "开始推送（采集音频）",
+        "Start pushing (capture audio)",
+    ),
     ("capture_stop", "停止采集", "Stop capture"),
-    ("capture_started", "已开始采集：本机声音实时发送给对端", "capture started: local audio is sent to the peer"),
+    (
+        "capture_started",
+        "已开始采集：勾选的客户端会收到本机声音（默认一个都不勾）",
+        "capture started: only the clients you tick receive local audio (none are ticked by default)",
+    ),
     ("capture_stopped", "已停止采集", "capture stopped"),
     (
         "capture_peer_busy",

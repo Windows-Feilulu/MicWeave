@@ -26,7 +26,7 @@ trap 'rm -rf "$STAGE"' EXIT
 install -Dm755 "$GUI_BIN" "$STAGE/usr/bin/micweave-gui"
 install -Dm644 packaging/linux/micweave-gui.desktop "$STAGE/usr/share/applications/micweave-gui.desktop"
 # desktop 里 Icon=micweave 指向我们自己的图标：不装进 hicolor 主题目录的话，菜单里只会显示问号。
-install -Dm644 packaging/linux/icons/micweave.png "$STAGE/usr/share/icons/hicolor/256x256/apps/micweave.png"
+install -Dm644 packaging/icons/micweave.png "$STAGE/usr/share/icons/hicolor/256x256/apps/micweave.png"
 install -Dm644 docs/user-guide.md "$STAGE/usr/share/doc/micweave/user-guide.md"
 install -Dm644 docs/install.md "$STAGE/usr/share/doc/micweave/install.md"
 install -Dm644 docs/virtual-audio.md "$STAGE/usr/share/doc/micweave/virtual-audio.md"

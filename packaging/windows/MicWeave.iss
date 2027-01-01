@@ -37,6 +37,10 @@ OutputBaseFilename=MicWeave-{#AppVersion}-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; 安装包与 exe 用同一枚图标：源图 packaging/icons/micweave-256.png，
+; 由 tools/icons/generate-icons.ps1 生成 packaging/windows/micweave.ico（exe 资源也用它）。
+SetupIconFile={#ProjectRoot}\packaging\windows\micweave.ico
+UninstallDisplayIcon={app}\{#AppGuiExe}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; 音频应用不需要管理员权限；第三方虚拟声卡由用户以管理员身份单独安装。

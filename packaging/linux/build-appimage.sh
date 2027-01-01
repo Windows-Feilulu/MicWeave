@@ -21,7 +21,7 @@ VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)}"
 GUI_BIN="target/release/micweave-gui"
 APPIMAGETOOL="${APPIMAGETOOL:-appimagetool}"
 DESKTOP="packaging/linux/micweave-gui.desktop"
-ICONS_DIR="packaging/linux/icons"
+ICONS_DIR="packaging/icons"
 
 if [[ ! -x "$GUI_BIN" ]]; then
     echo "error: $GUI_BIN not found; run: cargo build --release -p micweave-gui" >&2

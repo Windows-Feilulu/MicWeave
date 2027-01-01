@@ -247,6 +247,8 @@ pub struct AecStage {
     reference_seen: bool,
     /// 是否已经切到「真正跑 AEC」的处理路径（false = 透传）。
     processing: bool,
+    /// 原始采样缓冲（诊断导出用，`None` = 不记录）。
+    tap: Option<Arc<crate::tap::AecPcmTap>>,
 }
 
 impl AecStage {
@@ -313,7 +315,13 @@ impl AecStage {
             bypassed,
             reference_seen: false,
             processing: false,
+            tap: None,
         })
+    }
+
+    /// 打开原始采样记录（参考 + 近端，16 kHz）。诊断导出时据此写 WAV。
+    pub fn set_pcm_tap(&mut self, tap: Arc<crate::tap::AecPcmTap>) {
+        self.tap = Some(tap);
     }
 
     pub fn engine(&self) -> &dyn AecEngine {
@@ -434,6 +442,11 @@ impl AecStage {
             }
             ref_chunk.copy_from_slice(&self.ref16[..AEC_HOP]);
             self.ref16.drain(..AEC_HOP);
+
+            // 记录一对已对齐的原始采样（诊断报告可导出成 WAV 做离线复现）。
+            if let Some(tap) = &self.tap {
+                tap.push(&mic_chunk, &ref_chunk);
+            }
 
             self.engine
                 .process_into(&mic_chunk, &ref_chunk, &mut out16)?;

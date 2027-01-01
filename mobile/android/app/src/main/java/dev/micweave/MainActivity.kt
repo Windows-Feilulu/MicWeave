@@ -26,6 +26,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
@@ -52,6 +53,9 @@ class MainActivity : AppCompatActivity() {
     private var linkSending = false
     /// 最近一次网络状态（连接状态、对端地址、对端是否在采集）。
     private var lastNetwork: JSONObject? = null
+    /// 用户刚点过的转发开关（键 `from|to`）：状态 JSON 刷新有约 1 s 延迟，
+    /// 先用这里的期望值渲染，避免复选框出现「关 → 开 → 关」的抖动。
+    private val edgeOverrides = HashMap<String, Boolean>()
     private var lang: String = Strings.detectLang()
     private var audioBackendReady = false
     private var audioManager: AudioManager? = null
@@ -348,7 +352,7 @@ class MainActivity : AppCompatActivity() {
             [[routes]]
             name = "capture-to-network"
             source = { kind = "mic" }
-            processing = [ { kind = "aec" } ]
+            processing = []
             sink = { kind = "network" }
             """.trimIndent()
         }
@@ -642,16 +646,10 @@ class MainActivity : AppCompatActivity() {
     private fun renderClients(status: JSONObject, network: JSONObject?) {
         val clients = network?.optJSONArray("clients")
         val edges = status.optJSONArray("forwards")
-        fun edgeOn(from: String, to: String): Boolean {
-            if (edges == null) return false
-            for (i in 0 until edges.length()) {
-                val edge = edges.optJSONObject(i) ?: continue
-                if (edge.optString("from") == from && edge.optString("to") == to) {
-                    return edge.optBoolean("enabled")
-                }
-            }
-            return false
-        }
+        // 用户刚点过的开关值先覆盖引擎回填：状态 JSON 约 1 s 才刷新，直接按它渲染会让
+        // 复选框「关 → 突然开 → 再关」抖一次。覆盖值在引擎状态与它一致后自动清掉。
+        syncEdgeOverrides(edges)
+        fun edgeOn(from: String, to: String): Boolean = edgeState(edges, from, to)
         clientPanel.removeAllViews()
         if (clients == null || clients.length() == 0) {
             clientPanel.visibility = View.GONE
@@ -679,10 +677,9 @@ class MainActivity : AppCompatActivity() {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             val play = CheckBox(this).apply {
                 text = Strings.t(lang, "client_play_local")
-                // 先设状态再挂监听，避免构造期间的赋值触发一次 setForward。
                 isChecked = edgeOn("remote:$id", "playback")
                 setOnCheckedChangeListener { _, checked ->
-                    MicWeaveBridge.setForward(handle, "remote:$id", "playback", checked)
+                    onEdgeToggled("remote:$id", "playback", checked)
                 }
             }
             row.addView(play)
@@ -693,12 +690,49 @@ class MainActivity : AppCompatActivity() {
                     text = Strings.t(lang, "client_push_capture")
                     isChecked = edgeOn("capture-to-network", "remote:$id")
                     setOnCheckedChangeListener { _, checked ->
-                        MicWeaveBridge.setForward(handle, "capture-to-network", "remote:$id", checked)
+                        onEdgeToggled("capture-to-network", "remote:$id", checked)
                     }
                 }
                 row.addView(push)
             }
             clientPanel.addView(row)
+        }
+    }
+
+    /** 引擎状态里这条边的真实开关。 */
+    private fun engineEdge(edges: JSONArray?, from: String, to: String): Boolean {
+        if (edges == null) return false
+        for (i in 0 until edges.length()) {
+            val edge = edges.optJSONObject(i) ?: continue
+            if (edge.optString("from") == from && edge.optString("to") == to) {
+                return edge.optBoolean("enabled")
+            }
+        }
+        return false
+    }
+
+    /** 渲染用的开关值：有用户点击覆盖就先用覆盖值。 */
+    private fun edgeState(edges: JSONArray?, from: String, to: String): Boolean =
+        edgeOverrides["$from|$to"] ?: engineEdge(edges, from, to)
+
+    /** 用户点了开关：立刻记住期望值并下发给引擎（下一次状态刷新前都用它渲染）。 */
+    private fun onEdgeToggled(from: String, to: String, checked: Boolean) {
+        edgeOverrides["$from|$to"] = checked
+        if (handle != 0L) {
+            MicWeaveBridge.setForward(handle, from, to, checked)
+        }
+    }
+
+    /** 引擎状态已经和用户的点击一致：丢掉覆盖值，回到纯状态驱动。 */
+    private fun syncEdgeOverrides(edges: JSONArray?) {
+        if (edges == null) return
+        val iterator = edgeOverrides.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val parts = entry.key.split('|', limit = 2)
+            if (parts.size == 2 && engineEdge(edges, parts[0], parts[1]) == entry.value) {
+                iterator.remove()
+            }
         }
     }
 

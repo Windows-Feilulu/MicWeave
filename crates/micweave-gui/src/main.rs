@@ -167,7 +167,6 @@ struct App {
     /// 当前平台是否检测到虚拟声卡（只用于提示：没有该设备时写入麦克风的效果无从谈起）。
     virtual_mic_available: bool,
     virtual_mic_detail: String,
-    aec_enabled: bool,
     peer: String,
     /// `true` = 客户端（连接 `peer`），`false` = 服务端（监听）。只决定网络角色。
     client_mode: bool,
@@ -197,7 +196,6 @@ impl App {
             output_sel: 0,
             virtual_mic_available: false,
             virtual_mic_detail: String::new(),
-            aec_enabled: false,
             peer: String::new(),
             client_mode: false,
             lang: Lang::detect(),
@@ -450,11 +448,9 @@ impl App {
             },
             ..TransportConfig::default()
         };
-        // AEC 只有一个引擎（内置 PFDAF，纯 CPU）：参考延迟自动估计，没有后端可挑。
-        let aec = AecConfig {
-            enabled: self.aec_enabled,
-            ..AecConfig::default()
-        };
+        // AEC 只有一个引擎（内置 PFDAF，纯 CPU）且按客户端开关：桌面端不再有总开关，
+        // `aec.enabled` 保持默认（false = 新客户端默认不启用）。
+        let aec = AecConfig::default();
         let source = self.selected_capture();
         let capture = RouteConfig {
             name: CAPTURE_ROUTE.into(),
@@ -821,9 +817,8 @@ impl App {
         ui.add_space(8.0);
         ui.separator();
         ui.heading(self.s("echo_cancellation"));
-        let aec_label = self.s("enable_aec");
-        ui.checkbox(&mut self.aec_enabled, aec_label);
-        // 引擎固定为内置 PFDAF（纯 CPU）：没有 CPU/GPU 选择，参考延迟由引擎自动估计。
+        // AEC 完全按客户端开关（见「客户端」面板），这里不再提供「默认启用」总开关。
+        // 引擎固定为内置 PFDAF（纯 CPU）：参考延迟由引擎自动估计。
         ui.add(egui::Label::new(egui::RichText::new(self.s("aec_engine_hint")).small()).wrap());
         let calibrating = self.calibration.is_some();
         if calibrating {
