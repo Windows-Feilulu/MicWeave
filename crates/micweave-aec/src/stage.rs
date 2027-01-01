@@ -1006,6 +1006,82 @@ mod tests {
         );
     }
 
+    /// 诊断导出用的两条原始采样必须各接各的信号：`-mic.wav` = `process` 收到的近端，
+    /// `-ref.wav` = `feed_reference` 收到的对端上行。
+    ///
+    /// 两路故意用完全不同的波形与幅度，写反或共用一块缓冲时比对立刻失败——这样「文件里装的是
+    /// 哪一路」不用再靠读代码注释来推断。
+    #[test]
+    fn pcm_tap_records_mic_and_reference_on_their_own_signals() {
+        let format = AudioFormat::mono(48_000);
+        let mut stage = make_stage(48_000);
+        let tap = Arc::new(crate::tap::AecPcmTap::new(10.0, 48_000));
+        stage.set_pcm_tap(tap.clone());
+        let fs = 960;
+        let mic: Vec<f32> = (0..fs).map(|i| (i as f32 * 0.01).sin() * 0.4).collect();
+        let reference: Vec<f32> = (0..fs)
+            .map(|i| (i as f32 * 0.03).sin() * 0.2 - 0.1)
+            .collect();
+        let frames = 4;
+        for _ in 0..frames {
+            stage.feed_reference(&reference).unwrap();
+            let mut buf = mic.clone();
+            stage.process(&mut buf, &format).unwrap();
+        }
+        let quantize = |signal: &[f32]| -> Vec<i16> {
+            signal
+                .iter()
+                .map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
+                .collect()
+        };
+        let snap = tap.snapshot();
+        let want_mic: Vec<i16> = (0..frames).flat_map(|_| quantize(&mic)).collect();
+        let want_ref: Vec<i16> = (0..frames).flat_map(|_| quantize(&reference)).collect();
+        assert_eq!(snap.mic, want_mic, "近端 tap 必须收 process 的输入缓冲");
+        assert_eq!(
+            snap.reference, want_ref,
+            "参考 tap 必须收 feed_reference 的缓冲"
+        );
+        assert_ne!(
+            snap.mic, snap.reference,
+            "两条 tap 收到了同一路信号：接线写反或共用了同一块缓冲"
+        );
+    }
+
+    /// 真实引擎（pfda）也必须满足同一条：近端全零 + 参考很响 → 输出全零。
+    ///
+    /// 0.3.1 实测报告里「近端 -100.0 dBFS、输出 vs 近端互相关 0.00」就是这种情况：整条
+    /// AEC 没有近端可消，输出绝不许把参考漏出来——漏出来会和 `remote:N` 落在同一台设备上
+    /// 叠加，听感就是重影、颤音。
+    #[test]
+    fn default_engine_keeps_silent_near_end_silent() {
+        let format = AudioFormat::mono(48_000);
+        let engine: Box<dyn AecEngine> = create_engine(&AecConfig::default()).unwrap();
+        let mut stage = AecStage::new(format, engine, false).unwrap();
+        let fs = 960;
+        let reference: Vec<f32> = (0..fs)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                0.25 * (2.0 * std::f32::consts::PI * 328.0 * t).sin()
+                    + 0.15 * (2.0 * std::f32::consts::PI * 656.0 * t).sin()
+                    + 0.1 * (2.0 * std::f32::consts::PI * 1_312.0 * t).sin()
+            })
+            .collect();
+        let mut out = Vec::new();
+        for _ in 0..150 {
+            stage.feed_reference(&reference).unwrap();
+            let mut buf = vec![0.0f32; fs];
+            stage.process(&mut buf, &format).unwrap();
+            out.extend_from_slice(&buf);
+        }
+        let steady = &out[out.len() - fs * 100..];
+        let level = rms(steady);
+        assert!(
+            level < 1e-3,
+            "近端全零时 AEC 输出必须全零，实测 rms = {level}（参考漏进了输出）"
+        );
+    }
+
     #[test]
     fn sixteen_k_stage_suppresses_echo_after_convergence() {
         let format = AudioFormat::mono(16_000);

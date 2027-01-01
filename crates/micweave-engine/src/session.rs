@@ -659,6 +659,12 @@ const BACKLOG_KEEP_FRAMES: usize = 5;
 /// 超过上限就丢掉最旧的一段，宁可少听 100 ms 也不要把缓冲深度攒成秒级。
 const SINK_LANE_FRAMES: usize = 5;
 
+/// 播放侧一次 tick 最多允许「补写」多少帧。
+///
+/// 输出速率按真实时间发配额（见 [`SinkNode::flush_at`]），积压的配额不能无限攒：会话线程
+/// 被系统停顿 1 s 之后一次补写 50 帧，会把播放环形缓冲顶到容量上限。
+const SINK_BURST_FRAMES: f64 = 3.0;
+
 /// 采集设备打开失败后的重试间隔。
 ///
 /// 打开设备可能阻塞几百毫秒（Android AAudio 尤其明显）。失败后每个 tick 都重试会让会话
@@ -933,6 +939,10 @@ struct SinkNode {
     samples: u64,
     /// 最后一次真正写进设备的时刻（`None` = 还没写过，用来识别空闲期）。
     last_write_at: Option<Instant>,
+    /// 上一次调用 `flush` 的时刻：输出速率按真实时间发配额（见 [`SinkNode::flush_at`]）。
+    last_flush_at: Option<Instant>,
+    /// 还没用完的「可以写几帧」配额（单位是帧，带小数）。
+    credit_frames: f64,
     /// 播放设备欠载计数基线（只统计自上次对账以来的增量）。
     underrun_baseline: u64,
     /// 累计「该有声音却读空」的次数（空闲期不计，设备重建也不会串账）。
@@ -1712,12 +1722,47 @@ impl PlaybackTick {
 
 impl SinkNode {
     fn flush(&mut self, format: &AudioFormat) -> Result<PlaybackTick> {
+        self.flush_at(format, Instant::now())
+    }
+
+    /// 按**真实时间**给输出发配额，最多写这么多帧。
+    ///
+    /// 为什么不能「谁够一帧就写一帧」：一个目的地上的多条上游来自完全不同的节奏——客户端
+    /// 音频来自网络包解码，AEC 结果来自采集回调——它们几乎不会在同一个 tick 里同时凑够
+    /// 一帧。按道发放时，只要任意一道够一帧就写一帧，两条 1 倍实时上游合起来就是 2 倍
+    /// 实时（实测报告：目的地 `sink:speaker|…` 写了 2838 帧 = `remote:1` 1440 +
+    /// `capture-to-network#1` 1398，播放 99.9 帧/秒，`ring_depth_ms` 恒等于 2000 ms 的容量
+    /// 上限）。其中一半的帧只含有静音那一路，听感就是「断断续续、像颤音、延迟约 2 s」。
+    ///
+    /// 现在输出速率只由经过的时间决定：多路实时源合起来仍然只写 1 倍实时，各路内容也都
+    /// 还能听见（按帧求和，不会被对方顶掉）。
+    fn flush_at(&mut self, format: &AudioFormat, now: Instant) -> Result<PlaybackTick> {
         let fs = self.frame_buf.len();
         let started = Instant::now();
+        let frame_ms = if format.sample_rate > 0 {
+            fs as f64 * 1000.0 / format.sample_rate as f64
+        } else {
+            micweave_core::FRAME_MS as f64
+        };
+        let elapsed_ms = match self.last_flush_at {
+            // 第一次调用：允许立刻写一帧，别凭空给播放侧加 20 ms 延迟。
+            None => frame_ms,
+            Some(last) => now.saturating_duration_since(last).as_secs_f64() * 1000.0,
+        };
+        self.last_flush_at = Some(now);
+        if frame_ms > 0.0 {
+            self.credit_frames =
+                (self.credit_frames + elapsed_ms / frame_ms).min(SINK_BURST_FRAMES);
+        }
         let mut written = 0u64;
-        // 每一帧都由所有「已够一帧」的上游逐样本求和得到：写出去的速率因此恒等于
-        // 各路上游中最快的那一路，多路实时源叠加不会变成 2 倍实时（见 [`SinkMixer`]）。
-        while self.mix.pop_frame(&mut self.frame_buf) {
+        while self.credit_frames >= 1.0 {
+            if !self.mix.pop_frame(&mut self.frame_buf) {
+                // 没有任何一路凑够一帧：配额不往后攒（否则数据一到就爆发式补写），
+                // 只留到「下一帧可以立刻写」为止。
+                self.credit_frames = self.credit_frames.min(1.0);
+                break;
+            }
+            self.credit_frames -= 1.0;
             for stage in &mut self.stages {
                 stage.process(&mut self.frame_buf, format)?;
             }
@@ -1728,12 +1773,12 @@ impl SinkNode {
             self.frames += 1;
             self.samples += fs as u64;
             written += 1;
-            self.last_write_at = Some(Instant::now());
+            self.last_write_at = Some(now);
         }
         let counter = self.sink.underrun_count();
         let idle = self
             .last_write_at
-            .map(|at| at.elapsed() > SINK_IDLE_BASELINE)
+            .map(|at| now.saturating_duration_since(at) > SINK_IDLE_BASELINE)
             .unwrap_or(true);
         if idle {
             // 设备开着但这一路没数据（还没连上、路由切走、源关了）：回调读空是正常的，
@@ -2510,6 +2555,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 samples: 0,
                 underrun_baseline: 0,
                 last_write_at: None,
+                last_flush_at: None,
+                credit_frames: 0.0,
                 underruns: 0,
                 device: opened.device,
                 is_default: opened.is_default,
@@ -2693,6 +2740,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                             samples: 0,
                             underrun_baseline: 0,
                             last_write_at: None,
+                            last_flush_at: None,
+                            credit_frames: 0.0,
                             underruns: 0,
                             device: opened.device,
                             is_default: opened.is_default,
@@ -3376,6 +3425,40 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
             );
         }
     }
+    // 近端为空是「AEC 开了也没用」的最常见前提，必须在报告里直接写清楚，避免下次再从
+    // 听感（断续、颤音、听不清）倒推原因：这一路没有信号时，AEC 既消不了回声，还会给
+    // 目的地多加一条全静音的混音道。
+    if aec.mic_mean_level_db.unwrap_or(-100.0) <= -80.0 {
+        let capture = &diag.capture;
+        out.push_str("\n### 近端（本机麦克风）是空的：意味着什么\n\n");
+        out.push_str(&format!(
+            "- 近端电平 {} dBFS（进 AEC 之前的采集输入，整段平均）：整条 AEC **没有可消的东西**——\
+             ERLE 只能恒为 0 dB、参考-麦克风延迟无从收敛，输出即便与输入等长也只是静音。\
+             「输出 vs 近端互相关 0.00」就是这条：两边都没有波形，没有相关性可测，不代表变调。\n",
+            aec.mic_mean_level_db.unwrap_or(-100.0)
+        ));
+        out.push_str(&format!(
+            "- 采集设备本身是打开的：打开 {} 次 / 失败 {} 次，读调用 {} 次（其中 {} 次读到空），\
+             设备丢弃 {} 样本，读到 {} 帧全 0 —— 这是**设备没有信号送进来**，不是 AEC 把近端消没了。\n",
+            capture.open_attempts,
+            capture.open_failures,
+            capture.read_calls,
+            capture.empty_reads,
+            capture.device_dropped_samples,
+            capture.frames
+        ));
+        out.push_str(
+            "- 常见原因（按出现频率）：`## 路由` 里那条采集路由的 `设备` 不是真麦克风\
+             （VB-Audio `CABLE Output`、`Stereo Mix`、虚拟声卡在没有程序往里放音时输出恒为 0）；\
+             系统里该录音设备被静音或音量 0；选错声道（拿到的是静音的那一路）。\n",
+        );
+        out.push_str(
+            "- 对听感的影响：AEC 仍会按「每个客户端一套」把结果写进该客户端的去向，这一路全是\
+             静音。目的地因此有两条上游（`remote:N` + `<采集路由>#N`）。混音器按真实时间发放\
+             输出（1 倍实时），叠加不会变成 2 倍实时；若「播放 X 帧/秒」≈ 100（= 2 × 50）或\
+             `ring_depth_ms` 恒等于 2000 ms 容量，就是限速失效，听感是断续/颤音、延迟约 2 s。\n",
+        );
+    }
 
     out.push_str("\n## 消回效果（ERLE）\n\n");
     match (aec.erle_db, aec.erle_mean_db) {
@@ -3526,6 +3609,37 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         status.uptime_secs,
         diag.capture.device_dropped_samples
     ));
+    // 「近端是不是真的在采」必须能从文字部分直接判读，不用去翻 JSON：
+    // 设备名 + 打开次数 + 空读比例 + 采集路由的输入电平。
+    let capture_devices: Vec<String> = status
+        .routes
+        .iter()
+        .filter(|r| r.mode != "network-in")
+        .map(|r| {
+            format!(
+                "`{}` → {:?}（电平 {:.1} dBFS，{}）",
+                r.name,
+                r.device.as_deref().unwrap_or("（未打开）"),
+                r.level_db,
+                r.device_state
+            )
+        })
+        .collect();
+    if !capture_devices.is_empty() {
+        out.push_str(&format!(
+            "- 采集设备：{}· 打开 {} 次 / 失败 {} 次，读调用 {} 次（空读 {} 次，{:.0}%）\n",
+            capture_devices.join("、"),
+            diag.capture.open_attempts,
+            diag.capture.open_failures,
+            diag.capture.read_calls,
+            diag.capture.empty_reads,
+            if diag.capture.read_calls > 0 {
+                diag.capture.empty_reads as f64 * 100.0 / diag.capture.read_calls as f64
+            } else {
+                0.0
+            }
+        ));
+    }
     out.push_str(&stats_line("AEC 等处理链耗时", &diag.capture.processing_ms));
     out.push_str(&format!(
         "- 传输：发 {:.1} 包/秒 · 收 {:.1} 包/秒，>500 ms 断流 {} 次\n",
@@ -3540,6 +3654,18 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         diag.decode.jitter_target_ms,
         diag.decode.conceal_ratio * 100.0
     ));
+    let play_expected = diag.capture.expected_frames_per_sec.max(1.0);
+    if diag.playback.frames_per_sec > play_expected * 1.2 {
+        out.push_str(&format!(
+            "> 播放写出 {:.1} 帧/秒，是 {:.0} 帧/秒的 {:.1} 倍（缓冲深度 {:.0} ms）：目的地被写入了\
+             超过 1 倍实时的样本，听感是「断断续续、像颤音、延迟约 2 s」。混音器必须按真实时间\
+             发放输出配额，多路上游只能逐样本求和，不能「谁够一帧就给谁写一帧」。\n",
+            diag.playback.frames_per_sec,
+            play_expected,
+            diag.playback.frames_per_sec / play_expected,
+            diag.playback.ring_depth_ms
+        ));
+    }
     out.push_str(&stats_line("会话 tick 耗时", &diag.loop_stats.tick_ms));
 
     out.push_str("\n## 路由\n\n");
@@ -4738,6 +4864,8 @@ mod tests {
             frames: 0,
             samples: 0,
             last_write_at: None,
+            last_flush_at: None,
+            credit_frames: 0.0,
             underrun_baseline: 0,
             underruns: 0,
             device: None,
@@ -4749,6 +4877,19 @@ mod tests {
         }
     }
 
+    /// 按固定 20 ms 的播放时钟驱动一次 `flush`（真机 tick 约 2 ms 一次，这里按帧粒度推进）。
+    ///
+    /// 输出配额是按真实时间发的，所以测试里必须自己推进时钟，否则「一 tick 写几帧」没有意义。
+    fn flush_after(
+        node: &mut SinkNode,
+        format: &AudioFormat,
+        clock: &mut Instant,
+        ms: u64,
+    ) -> PlaybackTick {
+        *clock += Duration::from_millis(ms);
+        node.flush_at(format, *clock).unwrap()
+    }
+
     /// 播放欠载的口径：只有「刚写过数据、设备却读空」才算欠载；空闲期读空一律不计。
     ///
     /// 报告里的 799 次欠载有相当一部分是空闲目的地（路由切走、对端还没连上）在
@@ -4758,37 +4899,37 @@ mod tests {
         let format = AudioFormat::mono(48_000);
         let counter = Arc::new(AtomicU64::new(0));
         let mut node = fake_sink_node(format, counter.clone());
+        let mut clock = Instant::now();
         let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
         let frame = vec![0.1f32; frame_samples];
 
         // 从没写过数据时设备一直是空的：即使回调读空 5 次，也不算欠载。
         counter.store(5, Ordering::Relaxed);
-        let tick = node.flush(&format).unwrap();
+        let tick = flush_after(&mut node, &format, &mut clock, 20);
         assert_eq!(tick.underruns, 0, "idle device must not report underruns");
 
         // 正常供数：没有新欠载。
         node.mix.push("remote:1", &frame);
-        node.mix.push("remote:1", &frame);
-        let tick = node.flush(&format).unwrap();
-        assert_eq!(tick.frames, 2);
+        let tick = flush_after(&mut node, &format, &mut clock, 20);
+        assert_eq!(tick.frames, 1);
         assert_eq!(tick.underruns, 0);
 
         // 刚写过数据、设备读空 3 次 → 这 3 次是真欠载。
         counter.store(8, Ordering::Relaxed);
-        let tick = node.flush(&format).unwrap();
+        let tick = flush_after(&mut node, &format, &mut clock, 20);
         assert_eq!(tick.frames, 0);
         assert_eq!(tick.underruns, 3);
 
         // 空闲超过判定窗口后回调继续读空：只对齐基线，不累计。
-        std::thread::sleep(SINK_IDLE_BASELINE + Duration::from_millis(50));
+        clock += SINK_IDLE_BASELINE + Duration::from_millis(50);
         counter.store(20, Ordering::Relaxed);
-        let tick = node.flush(&format).unwrap();
+        let tick = flush_after(&mut node, &format, &mut clock, 20);
         assert_eq!(tick.underruns, 3, "idle stretch must not add underruns");
 
         // 重新供数之后再欠载，才继续累计（不会把空闲期那 12 次算进去）。
         counter.store(23, Ordering::Relaxed);
         node.mix.push("remote:1", &frame);
-        let tick = node.flush(&format).unwrap();
+        let tick = flush_after(&mut node, &format, &mut clock, 20);
         assert_eq!(tick.frames, 1);
         assert_eq!(tick.underruns, 6);
     }
@@ -4821,22 +4962,61 @@ mod tests {
         let format = AudioFormat::mono(48_000);
         let counter = Arc::new(AtomicU64::new(0));
         let mut node = fake_sink_node(format, counter);
+        let mut clock = Instant::now();
         let fs = format.samples_for_ms(micweave_core::FRAME_MS);
         let remote = vec![0.25f32; fs];
         let aec = vec![0.5f32; fs];
 
         node.mix.push("remote:1", &remote);
         node.mix.push("capture-to-network#1", &aec);
-        let tick = node.flush(&format).unwrap();
+        let tick = flush_after(&mut node, &format, &mut clock, 20);
         assert_eq!(tick.frames, 1, "两路 1 倍实时不能写出 2 倍实时");
         assert_eq!(node.samples, fs as u64);
 
         // 只有一路供数时照常推进，不会被另一路拖住。
         node.mix.push("remote:1", &remote);
-        let tick = node.flush(&format).unwrap();
+        let tick = flush_after(&mut node, &format, &mut clock, 20);
         assert_eq!(tick.frames, 1);
         // 空掉的道必须被回收，否则下一个 tick 还会拿它当「有上游」。
         assert!(node.mix.lanes.is_empty(), "{:?}", node.mix.lanes.keys());
+    }
+
+    /// 真实节奏：两路上游**不在同一个 tick** 凑够一帧（客户端音频来自网络包、AEC 结果来自
+    /// 采集回调），交替到达。写出去的速率必须仍然是 1 倍实时。
+    ///
+    /// 这是 0.3.1 实测报告里的形态：目的地写了 2838 帧 = `remote:1` 1440 + `capture-to-
+    /// network#1` 1398，播放 99.9 帧/秒，`ring_depth_ms` 恒等于 2000 ms 容量上限，一半的帧
+    /// 只有静音的那一路（回放电平因此比输入低 27 dB）——听感就是断续/颤音、延迟约 2 s。
+    #[test]
+    fn staggered_lanes_still_write_at_realtime() {
+        let format = AudioFormat::mono(48_000);
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut node = fake_sink_node(format, counter);
+        let mut clock = Instant::now();
+        let fs = format.samples_for_ms(micweave_core::FRAME_MS);
+        let remote = vec![0.25f32; fs];
+        let aec = vec![0.0f32; fs];
+
+        // 模拟 2 s：每 2 ms 一个 tick，两路各自 20 ms 一帧、相位错开 10 ms。
+        let mut written = 0u64;
+        for tick in 0..1_000u64 {
+            let ms = tick * 2;
+            if ms % 20 == 0 {
+                node.mix.push("remote:1", &remote);
+            }
+            if ms % 20 == 10 {
+                node.mix.push("capture-to-network#1", &aec);
+            }
+            clock += Duration::from_millis(2);
+            written += node.flush_at(&format, clock).unwrap().frames;
+        }
+        // 2 s 只允许写出约 100 帧（1 倍实时）；交替到达时的旧实现会写出 200 帧。
+        assert!(
+            (95..=105).contains(&written),
+            "2 s 写了 {written} 帧（20 ms 帧应约 100 帧，200 帧 = 2 倍实时 = 断续/颤音）"
+        );
+        // 静音那一路不能把有声的那一路挤成「一半帧是静音」：写出的样本总量也是 1 倍。
+        assert_eq!(node.samples, written * fs as u64);
     }
 
     /// 每一路的队列有上限：某一路突然追平（积压、AEC 打底）时不能把延迟攒成秒级。
