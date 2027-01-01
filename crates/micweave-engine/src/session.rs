@@ -2763,6 +2763,22 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         aec.bypassed,
         aec.backend
     ));
+    // 近端连续性：采集设备欠载会把「参考的副本」切碎（0.2.7 素材里 39938 次），
+    // 自适应滤波器无论怎么调都对不齐——这是「参考与近端看着高度相干、ERLE 却上不去」的
+    // 典型原因，所以必须在报告里显式点出来，而不是藏在附表里。
+    let capture_underruns = status
+        .routes
+        .iter()
+        .filter(|r| r.mode == "network-out")
+        .map(|r| r.underruns)
+        .max()
+        .unwrap_or(0);
+    if capture_underruns > 0 {
+        out.push_str(&format!(
+            "- 采集连续性：采集路由欠载 {capture_underruns} 次（>0 = 近端被切成不连续的片段，\
+             滤波器无法保持对齐；先解决采集设备的实时比/缓冲，再谈消回量）\n"
+        ));
+    }
     match aec.engine.as_ref() {
         Some(engine) => {
             out.push_str(&format!(
@@ -3325,10 +3341,12 @@ fn build_aec_status(cfg: &Config, graph: &Graph) -> AecStatus {
             .and_then(|n| n.settings.delay_ms)
             .unwrap_or(cfg.aec.delay_ms),
         engine: primary.and_then(|n| n.telemetry.diagnostics()),
-        erle_db: stats.map(|s| s.last_db),
+        // ERLE 钳到 120 dB：数值上「几乎完全抵消」时（浮点残差趋零）会算出几百 dB，
+        // 直接写进报告像 bug。120 dB 已经远超任何实际可用范围。
+        erle_db: stats.map(|s| s.last_db.min(120.0)),
         erle_min_db: stats.map(|s| s.min_db),
-        erle_max_db: stats.map(|s| s.max_db),
-        erle_mean_db: stats.map(|s| s.mean_db),
+        erle_max_db: stats.map(|s| s.max_db.min(120.0)),
+        erle_mean_db: stats.map(|s| s.mean_db.min(120.0)),
         erle_samples: stats.map(|s| s.samples).unwrap_or(0),
         reference_level_db: primary.and_then(|n| n.telemetry.reference_level_db()),
         reference_silent_ratio: primary
