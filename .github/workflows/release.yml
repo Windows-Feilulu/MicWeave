@@ -7,6 +7,10 @@
 # （`micweave calibrate-peer`）时用 `cargo build -p micweave-cli` 临时构建。
 # Android 通过可复用工作流产出 APK；iOS 不处理（无证书）。
 #
+# 发布链：四个打包 job 各自上传 artifact → `publish-release` 汇总后创建/更新
+# **同一个 tag 的 GitHub Release**，把四平台产物挂成 assets（`contents: write`）。
+# 手动 `workflow_dispatch` 只有填了 `tag` 才会发 Release，否则只构建产物、不发版。
+#
 # 注意：这里产出的 macOS pkg 默认未签名（无证书），签名/公证需在持有
 # Developer ID 的环境执行 packaging/macos/build-pkg.sh 并设置 PRODUCTSIGN_IDENTITY。
 # Windows 安装包只含应用与快捷方式，不含任何内核驱动；虚拟麦克风由用户安装
@@ -15,6 +19,13 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag（例如 v0.2.3）；留空则只构建产物、不创建 Release"
+        required: false
+      notes:
+        description: "附加 release notes（留空则用 GitHub 自动生成的 notes）"
+        required: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -39,13 +50,21 @@ jobs:
       - name: Build deb
         run: bash packaging/linux/build-deb.sh
       - name: Build AppImage
-        continue-on-error: true
+        # appimagetool 自己就是一个 AppImage：直接执行需要 runner 上有 libfuse.so.2，
+        # ubuntu-latest（24.04）默认没装，报 `dlopen(): error loading libfuse.so.2` 后 exit 1。
+        # 这里用官方推荐的 `APPIMAGE_EXTRACT_AND_RUN=1`：runtime 先自解压到临时目录再运行，
+        # 完全不需要 FUSE，也不需要 sudo 装包（比装 libfuse2t64 更稳，且不受镜像包名变化影响）。
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          APPIMAGETOOL: /tmp/appimagetool
         run: |
-          set -e
+          set -euo pipefail
           wget -q -O /tmp/appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          APPIMAGETOOL=/tmp/appimagetool bash packaging/linux/build-appimage.sh
+          bash packaging/linux/build-appimage.sh
+          # 脚本内部已校验产物；这里再兜一层，缺产物必须让 job 失败而不是安静上传空 artifact。
+          compgen -G 'dist/*.AppImage' > /dev/null
       - uses: actions/upload-artifact@v6
         with:
           name: micweave-linux
@@ -53,9 +72,11 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
+          # AppImage 是发布物之一：构建失败就让 job 失败，不要「静默少一个平台」，
+          # 所以这里不再用 continue-on-error + if-no-files-found: warn 的组合。
           name: micweave-linux-appimage
           path: dist/*.AppImage
-          if-no-files-found: warn
+          if-no-files-found: error
 
   package-windows:
     name: package (windows-x64)
@@ -79,6 +100,9 @@ jobs:
 
   package-macos:
     name: package (macos)
+    # `macos-latest` 目前是 arm64 的 runner 池。经常要排队十几分钟才被 pickup，
+    # 这是 GitHub 侧的容量问题（arm64 池比 x64 小），不是工作流配置问题，不做处理：
+    # 不要为了「看起来快」改回已下线的 macos-13 或自建 runner。
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -139,3 +163,76 @@ jobs:
     name: package (android)
     # 产出 debug APK、release APK（无自备证书时用 AGP 调试证书签名）与 AAB。
     uses: ./.github/workflows/android.yml
+
+  publish-release:
+    name: publish release
+    # 四个平台的打包 job 全部成功后才发版：宁可没有 Release，也不要缺平台的 Release。
+    needs: [package-linux, package-windows, package-macos, package-android]
+    # 推 tag 必发；手动触发只有填了 tag 才发（tag 必须已存在，由 --verify-tag 兜底校验）。
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      # 创建 Release 与上传 assets 需要写权限；其余保持默认（不额外授予）。
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Check that all four platforms produced artifacts
+        # 缺任何一个平台就直接失败：发布页不允许「少一个平台」还安静成功。
+        # （AppImage 等步骤已经用 if-no-files-found: error 兜过一层，这里是汇总校验。）
+        run: |
+          set -euo pipefail
+          ls -l release-assets
+          need() {
+            if ! compgen -G "release-assets/$1" > /dev/null; then
+              echo "::error::missing $2 artifact (release-assets/$1)"
+              exit 1
+            fi
+          }
+          need '*.exe' 'windows installer'
+          need '*.deb' 'linux deb'
+          need '*.AppImage' 'linux AppImage'
+          need '*.pkg' 'macos pkg'
+          need '*-release.apk' 'android release apk'
+
+      - name: Rename the Android APK
+        # 上游 artifact 里叫 app-release.apk，挂到 Release 上要能一眼看出是哪个版本/平台。
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          mv release-assets/app-release.apk "release-assets/micweave-${ver}-android.apk"
+          ls -l release-assets
+
+      - name: Create or update the GitHub Release
+        # 用 gh CLI（runner 自带）而不是第三方 action：少一个供应链依赖，行为也更容易核对。
+        # 重复运行是幂等的：已存在就 clobber 上传资产，不会因为「Release 已存在」失败。
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          assets=(release-assets/*)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "release $TAG exists; uploading assets with --clobber"
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [ -n "$NOTES" ]; then
+              printf '%s\n' "$NOTES" > /tmp/notes.md
+              gh release edit "$TAG" --notes-file /tmp/notes.md
+            fi
+          elif [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > /tmp/notes.md
+            gh release create "$TAG" "${assets[@]}" \
+              --verify-tag --title "$TAG" --notes-file /tmp/notes.md
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --verify-tag --title "$TAG" --generate-notes
+          fi
+          echo "release url: $(gh release view "$TAG" --json url --jq .url)"

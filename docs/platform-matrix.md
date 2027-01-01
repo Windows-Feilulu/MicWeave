@@ -73,7 +73,8 @@ Android 在界面上选择角色。会话状态文件的 `network` 段新增 `ro
   `cargo test --workspace --all-targets`，外加合成链路延迟报告与会话冒烟测试（无需声卡）。
   这是唯一保留的“编译”用途——测试需要完整 workspace（含 GUI）才能跑。
 - `android`：调用可复用工作流 `.github/workflows/android.yml`，真实产出 APK/AAB
-  （SDK 34 + build-tools 34 + cmake 3.22.1 + NDK r27 + JDK 17 + 自编译 libopus + Gradle 8.7）。
+  （SDK 34 + build-tools 36 + cmake 3.22.1 + NDK r27 + JDK 17 + 自编译 libopus +
+  Gradle 9.9.4 + AGP 9.5.3）。
 - `docs`：`cargo doc --workspace --no-deps`，`RUSTDOCFLAGS=-D warnings`。
 
 `.github/workflows/release.yml`（tag `v*` 或手动）：桌面三平台都只构建
@@ -103,9 +104,10 @@ iOS 故意不在矩阵里：没有 Apple 开发者证书与 provisioning profile
 
 | 组件 | 版本 | 说明 |
 |---|---|---|
-| Android SDK | cmdline-tools 12.0 | `platform-tools`、`platforms;android-34`、`build-tools;34.0.0`、`cmake;3.22.1`、`ndk;27.0.12077973` |
-| JDK | 17（OpenJDK 17.0.2） | AGP 8.5.2 不支持 JDK 21+；系统自带 JDK 26 不能直接用 |
-| Gradle | 8.7 | `mobile/android/gradlew` 已生成；`distributionUrl` 指向腾讯云镜像，可改回官方源 |
+| Android SDK | cmdline-tools 12.0 | `platform-tools`、`platforms;android-34`、**`build-tools;36.0.0`**（AGP 9.5 的硬性最低版本）、`cmake;3.22.1`、`ndk;27.0.12077973` |
+| JDK | 17（OpenJDK 17.0.2） | AGP 9.5 最低要求 JDK 17；系统自带的新版 JDK 不要直接用，显式指向 JDK 17 |
+| Gradle | 9.9.4 | `mobile/android/gradlew` 已生成；`distributionUrl` 指向腾讯云镜像，可改回官方源 |
+| AGP | 9.5.3 | 只支持 Gradle 9.x，因此与 Gradle 一起升级；Kotlin 由 AGP 内置支持编译（不再应用 `org.jetbrains.kotlin.android`） |
 | cargo-ndk | 4.1.2 | `cargo install cargo-ndk` |
 | Rust target | `aarch64-linux-android`、`armv7-linux-androideabi` | `rustup target add ...` |
 
@@ -154,6 +156,7 @@ Gradle 里的 `cargoNdk-<abi>` 任务会先执行 `cargo ndk`（逐 ABI 设置 `
 | `micweave-0.2.0-release.apk` | 8.70 MB | 同上（`versionCode 2` / `versionName 0.2.0`，`apksigner verify` 通过，v2 方案 true） |
 | `micweave-0.2.1-release.apk` | 8.30 MB | 同上（`versionCode 3` / `versionName 0.2.1`，`apksigner verify` 通过，v2 方案 true） |
 | `micweave-0.2.2-release.apk` | 8.37 MB | 同上（`versionCode 4` / `versionName 0.2.2`，`apksigner verify` 通过，v2 方案 true） |
+| `micweave-0.2.3-release.apk` | 8.38 MB | 同上，改用 Gradle 9.9.4 + AGP 9.5.3 + build-tools 36.0.0（`versionCode 5` / `versionName 0.2.3`，v2 方案 true） |
 
 macOS 构建机需要 autoconf/automake/libtool：`audiopus_sys` 把 opus 源码一起打包，其 build.rs
 在 unix 上固定执行 `autogen.sh`（`autoreconf -isf`）+ `configure` + `make`，缺工具会以

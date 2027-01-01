@@ -4,10 +4,17 @@
 #
 # 复用自 `ci.yml`（每次推送验证）与 `release.yml`（标签发布产物）。
 # 配方与仓库里跑通的本机构建一致（见 docs/platform-matrix.md 第 5 节）：
-#   1. JDK 17（AGP 8.5 不支持 JDK 21+）+ Android SDK 34 + build-tools 34 + cmake 3.22.1 + NDK r27；
+#   1. JDK 17（AGP 9.5 最低要求 JDK 17）+ Android SDK 34 + build-tools 36 +
+#      cmake 3.22.1 + NDK r27。build-tools 必须是 36.0.0 及以上（AGP 9.5 的硬性最低版本），
+#      低于它 AGP 会直接拒绝构建；
 #   2. 用 NDK 交叉编译静态 libopus.a（audiopus_sys 交叉编译找不到目标平台 opus）；
 #   3. `cargo-ndk` 逐 ABI 产出 libmicweave_ffi.so（Gradle 任务里设置 LIBOPUS_LIB_DIR）；
 #   4. Gradle 打包 debug APK、release APK（无自备证书时用 AGP 调试证书签名）与 AAB。
+#
+# 工具链版本（2027-01 核对）：Gradle 9.9.4（当前稳定版，与
+# mobile/android/gradle/wrapper/gradle-wrapper.properties 保持一致）+ AGP 9.5.3。
+# AGP 9.x 只支持 Gradle 9.x，所以两者不能分开升。
+# Kotlin 由 AGP 9 的内置 Kotlin 支持编译，app 模块不再应用 org.jetbrains.kotlin.android。
 #
 # 签名：仓库不存放任何密钥。要出签名 release 包，请把 keystore 放进 CI secret 并以
 # `MICWEAVE_KEYSTORE` 等四个环境变量注入（见 docs/platform-matrix.md 5.4）。
@@ -24,7 +31,7 @@ env:
   ANDROID_API: "34"
   NDK_VERSION: "27.0.12077973"
   CMAKE_VERSION: "3.22.1"
-  BUILD_TOOLS: "34.0.0"
+  BUILD_TOOLS: "36.0.0"
 
 jobs:
   apk:
@@ -98,7 +105,8 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "8.7"
+          # 与 gradle/wrapper/gradle-wrapper.properties 保持一致；AGP 9.5 要求 >= 9.6.0。
+          gradle-version: "9.9.4"
 
       - name: Build debug/release APK and AAB
         working-directory: mobile/android

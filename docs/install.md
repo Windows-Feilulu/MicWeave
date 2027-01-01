@@ -45,10 +45,10 @@ cargo check -p micweave-core -p micweave-transport -p micweave-ffi --target aarc
 
 | 组件 | 版本 | 获取方式 |
 |---|---|---|
-| Android SDK | `platforms;android-34`、`build-tools;34.0.0`、`platform-tools`、`cmake;3.22.1` | <https://developer.android.com/studio> 或 cmdline-tools 的 `sdkmanager` |
+| Android SDK | `platforms;android-34`、`build-tools;36.0.0`、`platform-tools`、`cmake;3.22.1` | <https://developer.android.com/studio> 或 cmdline-tools 的 `sdkmanager` |
 | Android NDK | 27.0.12077973 | `sdkmanager "ndk;27.0.12077973"` |
-| JDK | **17** | AGP 8.5.2 不支持 JDK 21+，不要用系统自带的新版 JDK |
-| Gradle | 8.7 | `mobile/android/gradlew` 已附带 wrapper |
+| JDK | **17** | AGP 9.5 最低要求 JDK 17；不要用系统自带的新版 JDK，显式指向 JDK 17 |
+| Gradle | 9.9.4 | `mobile/android/gradlew` 已附带 wrapper（AGP 9.5.3 要求 >= 9.6.0） |
 | cargo-ndk | 最新 | `cargo install cargo-ndk` |
 
 还需要先用 NDK 编译静态 `libopus.a`（`audiopus_sys` 交叉编译时的已知问题），

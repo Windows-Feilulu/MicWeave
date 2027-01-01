@@ -7,6 +7,11 @@
 # 依赖： appimagetool（https://github.com/AppImage/AppImageKit/releases），
 #        容器内可用 `--appimage-extract` 后的 appimagetool 运行。
 # 虚拟音频依赖宿主机的 PipeWire（pw-loopback），AppImage 不携带虚拟声卡实现。
+#
+# appimagetool 自身就是 AppImage，直接执行需要宿主机有 libfuse.so.2；没有 FUSE 的环境
+# （ubuntu-24.04 runner、容器）会报 `dlopen(): error loading libfuse.so.2` 后退出。
+# 这里默认改用官方 runtime 的「自解压再执行」模式：不需要 FUSE，也不需要 root 装包。
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -40,5 +45,9 @@ EOF
 chmod +x "$APPDIR/AppRun"
 
 mkdir -p dist
-ARCH=x86_64 "$APPIMAGETOOL" --no-appstream "$APPDIR" "dist/MicWeave-${VERSION}-x86_64.AppImage"
-echo "built dist/MicWeave-${VERSION}-x86_64.AppImage"
+OUT="dist/MicWeave-${VERSION}-x86_64.AppImage"
+ARCH=x86_64 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$OUT"
+# appimagetool 退出码为 0 但产物缺失属于「假成功」，必须在这里挡住，
+# 否则上层只能靠 upload-artifact 的 "No files were found" 才发现，信息很含混。
+[[ -s "$OUT" ]] || { echo "error: $OUT was not produced" >&2; exit 1; }
+echo "built $OUT"

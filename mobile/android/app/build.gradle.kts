@@ -7,12 +7,13 @@
 //
 // 构建前提（详见 docs/platform-matrix.md 的 Android 一节）：
 //   1. ANDROID_HOME 指向 SDK，ANDROID_NDK_HOME 指向 NDK 27.0.12077973；
-//   2. JAVA_HOME 指向 JDK 17（AGP 8.5 不支持 JDK 21+）；
+//   2. JAVA_HOME 指向 JDK 17（AGP 9.5 最低要求 JDK 17）；
 //   3. cargo install cargo-ndk，并已编译 libopus.a 到 prebuilt/opus/<abi>/；
 //   4. 发布签名参数放在 local.properties（不入库）：MICWEAVE_KEYSTORE 等四项。
+//
+// Kotlin 由 AGP 9 的内置 Kotlin 支持编译，这里不再应用 org.jetbrains.kotlin.android。
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 // local.properties 优先，其次读同名环境变量；两者都没有时 release 变体退回调试证书签名。
@@ -46,8 +47,8 @@ android {
         applicationId = "dev.micweave"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.2.2"
+        versionCode = 5
+        versionName = "0.2.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -98,9 +99,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     packaging {

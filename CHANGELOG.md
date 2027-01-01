@@ -1,6 +1,69 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.2**。
+本项目遵循语义化版本；当前为 **0.2.3**。
+
+## [0.2.3] — 2027-01-01
+
+发布链修复：推 tag 后真正产出 GitHub Release；Linux AppImage 在无 FUSE 的 runner 上能构建；
+Android 工具链从 Gradle 8.7 / AGP 8.5.2 升到当前稳定版。
+
+### 发布：推 tag 现在会创建 GitHub Release
+
+`release.yml` 原来只上传 artifact，从不创建 Release，所以推 tag 之后发布页是空的。新增
+`publish-release` 作业：
+
+- `needs` 四个打包作业（linux / windows / macos / android），**任何一个缺失就不发版**；
+- 作业级 `permissions: contents: write`（创建 Release 与上传 assets 最小必需权限）；
+- 先用脚本核对四平台产物确实都在（windows `.exe`、linux `.deb` + `.AppImage`、macOS `.pkg`、
+  Android release `.apk`），缺一个就 `::error::` 失败，不静默发半个版本；
+- 用 runner 自带的 `gh` CLI 创建/更新 Release（不引第三方 action）：`gh release create
+  <tag> <assets> --verify-tag --generate-notes`，APK 重命名为
+  `micweave-<version>-android.apk`，debug APK 不上发布页；
+- 幂等：Release 已存在时 `gh release upload --clobber` 覆盖资产，不会因「已存在」失败；
+- `workflow_dispatch` 可以填 `tag` 与 `notes`：填了 tag 才发 Release，`notes` 留空时用 GitHub
+  自动生成的 release notes。
+
+### Linux AppImage：不再依赖 FUSE
+
+`appimagetool` 自己就是一个 AppImage，直接执行需要 `libfuse.so.2`；ubuntu-latest(24.04) 没有，
+报 `dlopen(): error loading libfuse.so.2` 后 exit 1，而原来的 `continue-on-error: true` 又把它
+掩盖成一条「No files were found with the provided path: dist/*.AppImage」警告。
+
+- `packaging/linux/build-appimage.sh` 默认设置 `APPIMAGE_EXTRACT_AND_RUN=1`（runtime 自解压后
+  执行，不需要 FUSE，也不需要 root 装包），并在结束前校验产物存在且非空；
+- workflow 去掉 `continue-on-error`，改用 `if-no-files-found: error`：AppImage 是发布物之一，
+  构建失败就该让 job 失败，而不是「静默少一个平台」；
+- 汇总作业再按平台名核对一遍资产，形成第二道保险。
+
+### Android 工具链：Gradle 9.9.4 + AGP 9.5.3
+
+Gradle 8.7 已在淘汰边缘，且 AGP 8.x 无法在 Gradle 9 上运行，因此两者一起升级：
+
+| 组件 | 之前 | 现在 | 依据 |
+|---|---|---|---|
+| Gradle | 8.7 | **9.9.4** | 当前稳定版 |
+| AGP | 8.5.2 | **9.5.3** | 当前稳定版；最低要求 Gradle 9.6.0 / JDK 17 / Build Tools 36.0.0 |
+| SDK Build Tools | 34.0.0 | **36.0.0** | AGP 9.5 的硬性最低版本 |
+| Kotlin | KGP 1.9.24（显式插件） | **AGP 内置 Kotlin** | AGP 9 起内置并默认启用，显式应用 `org.jetbrains.kotlin.android` 属废弃用法 |
+
+`compileSdk`/`targetSdk` 保持 34、`minSdk` 26 不变（只换工具链，不改运行时行为）。
+`gradle/wrapper/gradle-wrapper.properties` 与 `gradle-wrapper.jar` 已刷新到 9.9.4
+（`distributionUrl` 仍指向腾讯云镜像），`.github/workflows/android.yml` 的
+`gradle-version` 同步改为 9.9.4、`BUILD_TOOLS` 改为 36.0.0。
+
+本地验证：`./gradlew.bat assembleRelease assembleDebug bundleRelease` 在本机
+（JDK 17 + SDK 34 + build-tools 36 + NDK 27）通过；只剩一条来自 AGP 内部的
+`Configuration.setVisible` 弃用提示（不影响构建）。
+
+### macOS 作业
+
+`macos-latest` 排队久是 arm64 runner 池容量问题，不是配置问题；已在 workflow 注释里写明，
+不做处理（不要改回已下线的 `macos-13` 或自建 runner）。
+
+### 未验证
+
+- 本轮 CI 改动**没有在 GitHub Actions 上跑过**（本地不推送，等外置脚本推送后观察）。
+- Release 创建、AppImage 构建、Gradle 9 工具链在 CI runner 上的实际结果均未看到。
 
 ## [0.2.2] — 2027-01-01
 
