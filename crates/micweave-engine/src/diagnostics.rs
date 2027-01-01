@@ -336,7 +336,7 @@ pub struct PipelineProbe {
     // ---- 播放 ----
     play_frames: u64,
     play_time: LatencyTracker,
-    play_ring_depth_samples: usize,
+    play_ring_depth_ms: f64,
     play_underruns: u64,
     play_errors: u64,
     // ---- 循环 ----
@@ -413,7 +413,7 @@ impl PipelineProbe {
             jitter_head_offset: None,
             play_frames: 0,
             play_time: tracker(),
-            play_ring_depth_samples: 0,
+            play_ring_depth_ms: 0.0,
             play_underruns: 0,
             play_errors: 0,
             ticks: 0,
@@ -566,10 +566,12 @@ impl PipelineProbe {
         self.jitter_head_offset = head_offset;
     }
 
-    pub fn played(&mut self, frames: u64, elapsed: Duration, ring_samples: usize) {
+    /// `ring_depth_ms` 由播放设备层直接给出毫秒值：设备采样率/声道数与会话格式不同时，
+    /// 用样本数换算会把深度算错（常见的是立体声设备把 55 ms 报成 110 ms）。
+    pub fn played(&mut self, frames: u64, elapsed: Duration, ring_depth_ms: f64) {
         self.play_frames += frames;
         self.play_time.push(elapsed.as_secs_f64() * 1000.0);
-        self.play_ring_depth_samples = ring_samples;
+        self.play_ring_depth_ms = ring_depth_ms;
     }
 
     pub fn playback_health(&mut self, underruns: u64, errors: u64) {
@@ -684,7 +686,7 @@ impl PipelineProbe {
             frames: self.play_frames,
             frames_per_sec: per_sec(self.play_frames - self.prev_play_frames),
             write_ms: self.play_time.stats(),
-            ring_depth_ms: self.samples_to_ms(self.play_ring_depth_samples),
+            ring_depth_ms: self.play_ring_depth_ms,
             underruns: self.play_underruns,
             errors: self.play_errors,
         };
@@ -909,7 +911,7 @@ mod tests {
     fn playback_underruns_are_reported_last() {
         let mut p = probe();
         p.playback_health(12, 0);
-        p.played(50, Duration::from_micros(200), 480);
+        p.played(50, Duration::from_micros(200), 10.0);
         p.capture_enabled_secs = 1.0;
         for _ in 0..50 {
             p.capture_frame(Instant::now());
@@ -925,7 +927,7 @@ mod tests {
         let mut p = probe();
         // 设备开着但没有任何源往里写：帧数 0、欠载也不再累计 → 不应把结论指向播放侧。
         p.playback_health(0, 0);
-        p.played(0, Duration::from_micros(0), 0);
+        p.played(0, Duration::from_micros(0), 0.0);
         p.capture_enabled_secs = 1.0;
         for _ in 0..50 {
             p.capture_frame(Instant::now());

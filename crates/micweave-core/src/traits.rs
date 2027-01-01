@@ -37,6 +37,21 @@ pub trait AudioSink: Send {
     fn buffered_samples(&self) -> usize {
         0
     }
+    /// 播放侧缓冲深度（毫秒）。
+    ///
+    /// 默认按 [`Self::format`] 换算，**设备层必须按真实设备格式覆盖**：`buffered_samples`
+    /// 数的是设备侧的交错样本（设备采样率 × 设备声道），而 `format()` 报的是会话格式。
+    /// 两者不同时（手机 48 kHz 立体声设 vs 16 kHz 单声道会话，或 2 倍升采样）直接换算
+    /// 会把 55 ms 的缓冲报成 110 ms，诊断据此判「缓冲很深还欠载」，结论就全错了。
+    fn buffered_ms(&self) -> f64 {
+        let format = self.format();
+        let per_ms = format.sample_rate as usize * format.channels as usize;
+        if per_ms == 0 {
+            0.0
+        } else {
+            self.buffered_samples() as f64 * 1000.0 / per_ms as f64
+        }
+    }
     /// 硬件回调因缓冲为空而补静音的次数（欠载）。
     fn underrun_count(&self) -> u64 {
         0

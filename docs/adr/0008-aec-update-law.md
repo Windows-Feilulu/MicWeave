@@ -139,7 +139,12 @@ r = 0.980，10 s，−52.2 dBFS）上的线性消回量只有 8.9 dB，目标是
 | < 70%，上游干净 | **未达标（需回去改结构）** | 这才是算法/结构差距：按 R9.67 的路线改子带 / 漂移 / 非线性建模 |
 
 「上游干净」的判据（四项同时满足）：`far_clip_ratio < 0.1%`、`reference_silent_ratio < 30%`、
-`coherence ≥ 0.5`、延迟已采信（`delay_updates > 0` 或 `delay_confidence ≥ 0.5`）。
+`coherence ≥ 0.5`、延迟已采信（`delay_accepts > 0` 或 `delay_confidence ≥ 0.5` 或
+`delay_correlation ≥ 0.5`）。
+
+> 0.2.13 起延迟采信有两条独立证据：PHAT 主峰相对次峰的清晰度（`delay_confidence`），
+> 或主峰 lag 上麦克风与参考的归一化互相关（`delay_correlation`）。连续强回放时前者会被
+> 次峰抹平（实测 0.49 / 峰值 0.011），后者依然接近 1（离线素材 0.99），所以判据要同时认两条。
 
 ### 为什么不用绝对 dB
 

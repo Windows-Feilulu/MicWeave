@@ -102,6 +102,13 @@ pub struct PfdaConfig {
     pub delay_interval_ms: f32,
     /// 采信延迟估计所需的最小清晰度（主峰/次峰）。
     pub delay_min_confidence: f32,
+    /// 采信延迟估计所需的第二条证据：主峰 lag 上麦克风与参考的归一化互相关。
+    ///
+    /// 连续强回放（回声占据麦克风绝大部分能量）时 PHAT 的主峰会被次峰抹平，清晰度
+    /// 长期卡在 0.5 以下，于是「测得又准又稳」的延迟一次也不被采信。这条互相关在
+    /// 回声强时接近 1，在近端为主/估计错位时接近 0，所以「清晰度达标 **或** 互相关
+    /// 达标」都可以采信，而误采信防护不变（错位的 lag 上互相关几乎为 0）。
+    pub delay_min_correlation: f32,
     /// 初始延迟（毫秒）：只作为第一次自动估计之前的起点，不是需要用户维护的配置。
     pub initial_delay_ms: f32,
 }
@@ -136,6 +143,7 @@ impl Default for PfdaConfig {
             delay_window_ms: 1_000.0,
             delay_interval_ms: 1_000.0,
             delay_min_confidence: 0.5,
+            delay_min_correlation: 0.5,
             initial_delay_ms: 0.0,
         }
     }
@@ -292,6 +300,10 @@ pub struct PfdaAec {
     delay_ms: f32,
     delay_confidence: f32,
     delay_peak: f32,
+    /// 主峰 lag 上麦克风与参考的归一化互相关（第二条采信证据）。
+    delay_correlation: f32,
+    /// 采信过多少次估计（含「采信但因为小于 2 ms 滞回而没有改写」的那些）。
+    delay_accepts: u64,
     delay_updates: u64,
     delay_searches: u64,
     blocks_since_search: usize,
@@ -381,6 +393,8 @@ impl PfdaAec {
             delay_ms: delay as f32 * 1000.0 / AEC_SAMPLE_RATE as f32,
             delay_confidence: 0.0,
             delay_peak: 0.0,
+            delay_correlation: 0.0,
+            delay_accepts: 0,
             delay_updates: 0,
             delay_searches: 0,
             blocks_since_search: 0,
@@ -443,9 +457,20 @@ impl PfdaAec {
         );
         self.delay_confidence = estimate.confidence;
         self.delay_peak = estimate.peak;
-        if estimate.confidence < self.cfg.delay_min_confidence || estimate.peak < 0.02 {
+        self.delay_correlation = estimate.correlation;
+        // 两条独立的证据，满足任意一条即可采信：
+        //   * `confidence`：PHAT 主峰相对次峰够清晰（回声干净、单峰明显时走这条）；
+        //   * `correlation`：**在估计出的这个 lag 上**麦克风与参考真的高度相关
+        //     （回声强、相干度高、但 PHAT 面被抹平时走这条）。
+        // 两条都不满足就拒绝——这不是「放低门限」，而是承认「清晰度」在连续强回放
+        // 下本来就会失效；错位的 lag 上互相关几乎为 0，所以误采信防护没有变弱。
+        let confident =
+            estimate.confidence >= self.cfg.delay_min_confidence && estimate.peak >= 0.02;
+        let correlated = estimate.correlation >= self.cfg.delay_min_correlation;
+        if !confident && !correlated {
             return;
         }
+        self.delay_accepts += 1;
         let target = estimate.delay_samples.max(0) as usize;
         let diff = target.abs_diff(self.delay);
         // 滞回：小于 2 ms 的抖动不理会，避免反复清空滤波器。
@@ -472,6 +497,7 @@ impl PfdaAec {
         tracing::debug!(
             delay_ms = self.delay_ms,
             confidence = estimate.confidence,
+            correlation = estimate.correlation,
             peak = estimate.peak,
             "pfda reference delay updated"
         );
@@ -1049,6 +1075,8 @@ impl AecEngine for PfdaAec {
             estimated_delay_ms: self.delay_ms,
             delay_confidence: self.delay_confidence,
             delay_peak: self.delay_peak,
+            delay_correlation: self.delay_correlation,
+            delay_accepts: self.delay_accepts,
             delay_updates: self.delay_updates,
             delay_searches: self.delay_searches,
             erle_curve_db: self.erle_history(),

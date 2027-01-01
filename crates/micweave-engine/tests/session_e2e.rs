@@ -769,6 +769,57 @@ fn aec_runs_per_client_with_the_client_uplink_as_reference() {
 }
 
 #[test]
+fn aec_uplink_and_push_edge_do_not_double_send_the_microphone() {
+    // 实测报告的故障形态：客户端勾上「按客户端 AEC」之后，同一个采集帧会同时走
+    // 「原始推流（mic → network）」和「AEC 上行」两条流。Connect 角色下网桥会把两
+    // 条流的 stream_id 都改成本端 ClientId，于是接收端在**同一条** wire 流上看到两套
+    // seq（0,0,1,1,…）：收包数正好是解码帧数的两倍，`seq_duplicates` ≈ 收包数一半，
+    // 而 `seq_jumps` / `seq_backwards` 都是 0（序号本身没跳，只是重复）。
+    let port = free_udp_port();
+    let server =
+        SessionHandle::spawn(synthetic_options(listener_config(port, None, "dup-server"))).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut cfg = sender_config(port, None, "dup-client");
+    cfg.aec.enabled = true;
+    let client = SessionHandle::spawn(synthetic_options(cfg)).unwrap();
+    std::thread::sleep(Duration::from_millis(1_200));
+
+    // 前提：客户端真的挂上了 AEC 上行（它那侧的参考是服务端下行音频，这个用例里服务端
+    // 不发声，所以参考为空，但「消完回声再发回服务端」这条上行流照样在发）。
+    let client_status = client.status().expect("client status");
+    let aec = client_status
+        .aec
+        .clients
+        .first()
+        .expect("client-side AEC entry");
+    assert!(aec.enabled, "client AEC not enabled: {aec:?}");
+
+    // 1 s 的上行速率：正常是 50 帧/秒（一条流），双发时接近 100。
+    let first = server
+        .status()
+        .expect("server status")
+        .network
+        .expect("network section")
+        .clients[0]
+        .rx_frames;
+    std::thread::sleep(Duration::from_millis(1_000));
+    let live = server.status().expect("server status");
+    let record = &live.network.expect("network section").clients[0];
+    let rate = record.rx_frames.saturating_sub(first) as f64;
+    assert!(
+        rate < 60.0,
+        "uplink carries both the raw and the AEC stream: {rate} frames/s ({record:?})"
+    );
+    assert_eq!(
+        record.seq_duplicates, 0,
+        "duplicate uplink packets on one wire stream: {record:?}"
+    );
+
+    client.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn every_local_preset_runs_with_synthetic_endpoints() {
     // `network-to-virtual-mic` needs a live peer and is covered by the pair test above.
     let mut ran = 0;

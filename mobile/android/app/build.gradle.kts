@@ -47,8 +47,8 @@ android {
         applicationId = "dev.micweave"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "0.2.12"
+        versionCode = 15
+        versionName = "0.2.13"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

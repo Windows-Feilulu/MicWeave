@@ -40,7 +40,16 @@ pub struct AecDiagnostics {
     pub delay_confidence: f32,
     /// 延迟估计的 PHAT 主峰高度（0..=1）。
     pub delay_peak: f32,
-    /// 实际成功改写延迟的次数与尝试估计的次数。
+    /// 主峰 lag 上麦克风与参考的归一化互相关（0..=1）。
+    ///
+    /// 第二条采信证据：连续强回放时 [`Self::delay_confidence`] 会被次峰抹平到 0.5 以下，
+    /// 但这条互相关依然接近 1（回声就是参考的线性副本），因此可以单独支撑采信。
+    pub delay_correlation: f32,
+    /// 采信过多少次延迟估计（含因为小于滞回阈值而没有真正改写的），与尝试估计的次数。
+    ///
+    /// `delay_updates` 只统计「真的改写了延迟」，用它算采信率会误判：延迟本来就对时
+    /// 每次采信都会因为滞回被跳过，看着像「一次都没采信」。
+    pub delay_accepts: u64,
     pub delay_updates: u64,
     pub delay_searches: u64,
     /// 每块 ERLE 的最近若干点（dB），用于画曲线。

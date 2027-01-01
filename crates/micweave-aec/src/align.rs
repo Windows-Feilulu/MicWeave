@@ -45,6 +45,16 @@ pub struct PhatEstimate {
     /// PHAT 相关面的主峰高度（0..=1）。理想回声路径（只有时延）≈ 1；混响/非线性/加性
     /// 噪声会把它压低，但不像归一化互相关那样被幅度差直接稀释成 0。
     pub peak: f32,
+    /// 在主峰对应的 lag 上，麦克风与参考的**归一化互相关**（0..=1，负相关记为 0）。
+    ///
+    /// `confidence` 量的是「主峰相对次峰有多清晰」，连续强回放时次峰被抹平，主峰本身
+    /// 又很低，置信度会掉到 0.5 以下——可「回声确实很强、相干度很高」这个事实没变。
+    /// 这条互相关换了个问法：**在估计出来的这个 lag 上，麦克风里到底有多少是参考的
+    /// 线性副本**。回声强时它接近 1（实测素材 0.96 以上），近端为主或 lag 错位时接近 0。
+    ///
+    /// 因此它可以当第二条采信证据，比「把 `confidence` 门限调低」安全得多：错位的 lag
+    /// 上互相关几乎为 0，不会把噪声峰采信成延迟。
+    pub correlation: f32,
     /// 前几个候选延迟（样本，按峰值降序），供多轮投票使用。
     pub candidates: Vec<(isize, f32)>,
 }
@@ -56,6 +66,7 @@ impl PhatEstimate {
             delay_ms: 0.0,
             confidence: 0.0,
             peak: 0.0,
+            correlation: 0.0,
             candidates: Vec::new(),
         }
     }
@@ -368,13 +379,46 @@ pub fn estimate_delay_phat(
         0.0
     };
     let delay_samples = candidates[0].0;
+    let correlation = normalized_correlation(mic, reference, delay_samples);
     PhatEstimate {
         delay_samples,
         delay_ms: delay_samples as f64 * 1000.0 / sample_rate as f64,
         confidence,
         peak: peak_value.clamp(0.0, 1.0),
+        correlation,
         candidates,
     }
+}
+
+/// `mic[i]` 与 `reference[i - lag]` 的归一化互相关（去均值，只保留正相关，0..=1）。
+///
+/// 与 [`estimate_delay`] 的区别是「只算**一个** lag」：延迟已经由 PHAT 定下来了，
+/// 这里只回答「这个 lag 上的回声有多像」。
+fn normalized_correlation(mic: &[f32], reference: &[f32], lag: isize) -> f32 {
+    let n = mic.len().min(reference.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mic_mean = mic[..n].iter().map(|v| *v as f64).sum::<f64>() / n as f64;
+    let ref_mean = reference[..n].iter().map(|v| *v as f64).sum::<f64>() / n as f64;
+    let mut dot = 0.0f64;
+    let mut e_mic = 0.0f64;
+    let mut e_ref = 0.0f64;
+    for (i, &sample) in mic.iter().enumerate().take(n) {
+        let j = i as isize - lag;
+        if j < 0 || j >= n as isize {
+            continue;
+        }
+        let m = sample as f64 - mic_mean;
+        let r = reference[j as usize] as f64 - ref_mean;
+        dot += m * r;
+        e_mic += m * m;
+        e_ref += r * r;
+    }
+    if e_mic <= 1e-12 || e_ref <= 1e-12 {
+        return 0.0;
+    }
+    ((dot / (e_mic * e_ref).sqrt()) as f32).clamp(0.0, 1.0)
 }
 
 /// 把一段时域样本（去均值后）拷进 FFT 输入的前段，其余补零。
@@ -652,6 +696,68 @@ mod tests {
                 legacy.confidence
             );
         }
+    }
+
+    /// 干净延迟副本：`correlation` 应接近 1 —— 这是「回声强、相干度高」的定义。
+    #[test]
+    fn correlation_is_near_one_for_a_delayed_copy() {
+        let mut rng = Rng::new(11);
+        let reference = rng.white_noise(48_000, 0.3);
+        let delay = 4_800; // 100 ms @48k
+        let mut mic = vec![0.0f32; reference.len()];
+        mic[delay..].copy_from_slice(&reference[..reference.len() - delay]);
+        let est = estimate_delay_phat(&mic, &reference, 500.0, 48_000);
+        assert!(
+            (est.delay_ms - 100.0).abs() < 1.0,
+            "delay {} ms",
+            est.delay_ms
+        );
+        assert!(est.correlation > 0.95, "correlation {}", est.correlation);
+    }
+
+    /// 防护：两条信号毫无关系时（近端为主、回声很小）互相关必须很低。
+    ///
+    /// 「清晰度不够时可以靠互相关采信」这条新增路径不能变成「随便哪个峰都采信」：
+    /// 错位的 lag 上互相关几乎为 0，所以它天然不会把噪声峰采信成延迟。
+    #[test]
+    fn correlation_is_low_for_an_unrelated_near_end() {
+        let mut rng = Rng::new(31);
+        let reference = rng.white_noise(48_000, 0.3);
+        let mic = rng.white_noise(48_000, 0.3);
+        let est = estimate_delay_phat(&mic, &reference, 500.0, 48_000);
+        println!(
+            "无关信号：置信度 {:.3} · 互相关 {:.3}（{} ms）",
+            est.confidence, est.correlation, est.delay_ms
+        );
+        assert!(est.correlation < 0.3, "correlation {}", est.correlation);
+    }
+
+    /// 强回放（两个几乎等强的回声）下，清晰度会被次峰抹平，但互相关依然很高——
+    /// 这正是报告里「置信度 0.49、87 次搜索只采信 1 次」的场景。
+    #[test]
+    fn correlation_survives_when_phat_confidence_is_diluted() {
+        let mut rng = Rng::new(7);
+        let reference = rng.white_noise(48_000, 0.3);
+        let mut mic = vec![0.0f32; reference.len()];
+        for i in 4_800..reference.len() {
+            mic[i] += 0.6 * reference[i - 4_800];
+        }
+        for i in 5_760..reference.len() {
+            mic[i] += 0.5 * reference[i - 5_760];
+        }
+        let est = estimate_delay_phat(&mic, &reference, 500.0, 48_000);
+        println!(
+            "强回放：置信度 {:.3} · 互相关 {:.3} · 主峰 {:.3}（{} ms）",
+            est.confidence, est.correlation, est.peak, est.delay_ms
+        );
+        assert!(
+            (est.delay_ms - 100.0).abs() < 5.0,
+            "delay {} ms",
+            est.delay_ms
+        );
+        // 次峰把清晰度压到 0.5 以下（实测 0.33），但互相关仍有 0.77：第二条证据成立。
+        assert!(est.confidence < 0.5, "confidence {}", est.confidence);
+        assert!(est.correlation > 0.7, "correlation {}", est.correlation);
     }
 
     #[test]

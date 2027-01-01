@@ -783,6 +783,7 @@ mod tests {
             delay_ms: 100.0,
             confidence: 0.7,
             peak: 0.6,
+            correlation: 0.9,
             candidates: vec![(4_800, 0.6), (6_240, 0.3)],
         };
         let reflection = PhatEstimate {
@@ -790,6 +791,7 @@ mod tests {
             delay_ms: 130.0,
             confidence: 0.4,
             peak: 0.7,
+            correlation: 0.6,
             candidates: vec![(6_240, 0.7), (4_800, 0.4)],
         };
         let outcome = vote_candidates(&[&direct, &direct, &reflection], 48_000);

@@ -46,6 +46,14 @@ pub struct AecTelemetry {
     reference_level_bits: AtomicU32,
     reference_frames: AtomicU64,
     reference_silent_frames: AtomicU64,
+    /// 整段能量的累加（f64 存在 u64 里）：用来算**整段平均电平**，而不是「最后一帧」。
+    ///
+    /// 电平差（参考 vs 麦克风）是判断「回声比本机声音弱多少」的唯一依据，取最后一帧
+    /// 等于拿两个随机时刻相减：正好落在静音间隙时差 30 dB，结论就完全反了。
+    reference_energy_bits: AtomicU64,
+    reference_energy_frames: AtomicU64,
+    mic_energy_bits: AtomicU64,
+    mic_energy_frames: AtomicU64,
     /// 1 = 收到过有声音的远端参考（AEC 真的在跑），0 = 一直在透传。
     reference_seen: AtomicU64,
     /// 1 = 当前走的是真正跑 AEC 的处理路径。
@@ -134,6 +142,29 @@ impl AecTelemetry {
         (self.hops() > 0).then(|| Self::load_db(&self.mic_level_bits))
     }
 
+    /// 整段平均的远端参考电平（dBFS）：按能量累加后再开方，不是「最后一帧」。
+    pub fn reference_mean_level_db(&self) -> Option<f32> {
+        Self::mean_level_db(&self.reference_energy_bits, &self.reference_energy_frames)
+    }
+
+    /// 整段平均的麦克风电平（dBFS，进 AEC 之前）。
+    pub fn mic_mean_level_db(&self) -> Option<f32> {
+        Self::mean_level_db(&self.mic_energy_bits, &self.mic_energy_frames)
+    }
+
+    fn mean_level_db(energy_bits: &AtomicU64, frames: &AtomicU64) -> Option<f32> {
+        let count = frames.load(Ordering::Relaxed);
+        if count == 0 {
+            return None;
+        }
+        // 记的是「每帧 RMS 的平方和」，除以帧数再开方就是整段的 RMS。
+        let energy = f64::from_bits(energy_bits.load(Ordering::Relaxed)) / count as f64;
+        if !energy.is_finite() || energy <= 1e-20 {
+            return Some(-100.0);
+        }
+        Some((10.0 * energy.log10()).clamp(-100.0, 0.0) as f32)
+    }
+
     pub fn reference_seen(&self) -> bool {
         self.reference_seen.load(Ordering::Relaxed) != 0
     }
@@ -146,6 +177,11 @@ impl AecTelemetry {
         self.reference_frames.fetch_add(1, Ordering::Relaxed);
         let level = dbfs(far_end);
         Self::store_db(&self.reference_level_bits, level);
+        Self::accumulate_power(
+            &self.reference_energy_bits,
+            &self.reference_energy_frames,
+            mean_power(far_end),
+        );
         if level <= dbfs_threshold(REFERENCE_SILENCE) {
             self.reference_silent_frames.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -155,6 +191,18 @@ impl AecTelemetry {
 
     fn record_mic(&self, mic: &[f32]) {
         Self::store_db(&self.mic_level_bits, dbfs(mic));
+        Self::accumulate_power(
+            &self.mic_energy_bits,
+            &self.mic_energy_frames,
+            mean_power(mic),
+        );
+    }
+
+    /// 累加一帧的均方功率（只有管线线程写，读侧 relaxed load，不需要锁）。
+    fn accumulate_power(energy_bits: &AtomicU64, frames: &AtomicU64, power: f64) {
+        let sum = f64::from_bits(energy_bits.load(Ordering::Relaxed)) + power;
+        energy_bits.store(sum.to_bits(), Ordering::Relaxed);
+        frames.fetch_add(1, Ordering::Relaxed);
     }
 
     fn set_processing(&self, processing: bool) {
@@ -218,6 +266,21 @@ fn dbfs(samples: &[f32]) -> f32 {
     } else {
         (20.0 * rms.log10()).clamp(-100.0, 0.0)
     }
+}
+
+/// 一段样本的平均功率（均方）。
+///
+/// 电平要说「整段平均」时必须先平均功率再开方（`10·log10(mean(x²))`），
+/// 直接平均 dB 值会被静音帧的 -100 dB 拖死。
+fn mean_power(samples: &[f32]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples
+        .iter()
+        .map(|s| (*s as f64) * (*s as f64))
+        .sum::<f64>()
+        / samples.len() as f64
 }
 
 /// 幅度阈值换算成 dBFS（用于判断参考帧是否算「静音」）。

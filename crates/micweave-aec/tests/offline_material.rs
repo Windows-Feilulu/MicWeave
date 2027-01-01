@@ -391,11 +391,13 @@ fn offline_material_rerun() {
     }
     let diag = engine.diagnostics().expect("diagnostics");
     println!(
-        "引擎：延迟估计 {:.1} ms · 置信度 {:.2} · 采信 {}/{} 次 · 相干度 {:.2}",
+        "引擎：延迟估计 {:.1} ms · 置信度 {:.2} / 互相关 {:.2} · 采信 {}/{} 次（改写 {} 次）· 相干度 {:.2}",
         diag.estimated_delay_ms,
         diag.delay_confidence,
-        diag.delay_updates,
+        diag.delay_correlation,
+        diag.delay_accepts,
         diag.delay_searches,
+        diag.delay_updates,
         diag.coherence
     );
 
@@ -521,13 +523,15 @@ fn offline_material_rerun() {
         let per = erle_by_second(&mic[..n], &out[..n], sec);
         let d = engine.diagnostics().expect("diag");
         println!(
-            "{tag:<14} 均值 {:.1} dB · 末秒 {:.1} dB · 线性 {:.1} dB · 延迟 {:.1} ms · 采信 {}/{}",
+            "{tag:<14} 均值 {:.1} dB · 末秒 {:.1} dB · 线性 {:.1} dB · 延迟 {:.1} ms · 采信 {}/{} 改写 {} · 互相关 {:.2}",
             mean(&per),
             per.last().copied().unwrap_or(0.0),
             d.erle_filter_db,
             d.estimated_delay_ms,
+            d.delay_accepts,
+            d.delay_searches,
             d.delay_updates,
-            d.delay_searches
+            d.delay_correlation
         );
     }
 

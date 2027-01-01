@@ -148,12 +148,21 @@ pub struct AecStatus {
     /// 最近一帧远端参考电平（dBFS）。
     #[serde(default)]
     pub reference_level_db: Option<f32>,
+    /// 整段平均的远端参考电平（dBFS，按能量累加，不是取最后一帧）。
+    ///
+    /// 「参考-麦克风电平差」这种结论必须用整段平均：最后一帧可能正好落在静音间隙里，
+    /// 直接相减得到的是「两个随机时刻的电平差」，不是回声路径的增益差。
+    #[serde(default)]
+    pub reference_mean_level_db: Option<f32>,
     /// 参考信号里全静音帧的占比（0..=1）。接近 1 说明对端根本在放空。
     #[serde(default)]
     pub reference_silent_ratio: f64,
     /// 最近一帧麦克风电平（dBFS，进 AEC 之前）。
     #[serde(default)]
     pub mic_level_db: Option<f32>,
+    /// 整段平均的麦克风电平（dBFS，进 AEC 之前，按能量累加）。
+    #[serde(default)]
+    pub mic_mean_level_db: Option<f32>,
     /// 是否真的收到过有声音的远端参考（false = 整条 AEC 在透传）。
     #[serde(default)]
     pub reference_seen: bool,
@@ -211,6 +220,10 @@ pub struct ClientAecStatus {
     /// 引擎自动估计出的参考延迟（毫秒）。
     pub estimated_delay_ms: f64,
     pub delay_confidence: f32,
+    /// 主峰 lag 上麦克风与参考的归一化互相关（第二条采信证据）。
+    pub delay_correlation: f32,
+    /// 采信 / 真正改写 / 尝试估计的次数。
+    pub delay_accepts: u64,
     pub delay_updates: u64,
     pub delay_searches: u64,
     /// 当前是否在真正跑 AEC（false = 没有参考或没有近端，整条在透传）。
@@ -219,8 +232,10 @@ pub struct ClientAecStatus {
     pub hops: u64,
     pub erle_db: Option<f32>,
     pub reference_level_db: Option<f32>,
+    pub reference_mean_level_db: Option<f32>,
     pub reference_silent_ratio: f64,
     pub mic_level_db: Option<f32>,
+    pub mic_mean_level_db: Option<f32>,
 }
 
 /// 一个客户端 AEC 的运行时：独立的引擎、滤波器与延迟。
@@ -275,6 +290,8 @@ impl ClientAecNode {
                 .map(|d| d.estimated_delay_ms as f64)
                 .unwrap_or(0.0),
             delay_confidence: diag.as_ref().map(|d| d.delay_confidence).unwrap_or(0.0),
+            delay_correlation: diag.as_ref().map(|d| d.delay_correlation).unwrap_or(0.0),
+            delay_accepts: diag.as_ref().map(|d| d.delay_accepts).unwrap_or(0),
             delay_updates: diag.as_ref().map(|d| d.delay_updates).unwrap_or(0),
             delay_searches: diag.as_ref().map(|d| d.delay_searches).unwrap_or(0),
             processing: self.telemetry.processing(),
@@ -282,8 +299,10 @@ impl ClientAecNode {
             hops: self.telemetry.hops(),
             erle_db: self.telemetry.erle_db(),
             reference_level_db: self.telemetry.reference_level_db(),
+            reference_mean_level_db: self.telemetry.reference_mean_level_db(),
             reference_silent_ratio: self.telemetry.reference_silent_ratio(),
             mic_level_db: self.telemetry.mic_level_db(),
+            mic_mean_level_db: self.telemetry.mic_mean_level_db(),
         }
     }
 }
@@ -578,6 +597,12 @@ const BACKLOG_KEEP_FRAMES: usize = 5;
 /// 线程几乎一直卡在打开设备上，采集只剩零星几帧。
 const OPEN_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
+/// 播放目的地超过这么久没写进过任何数据，就认为它「空闲」。
+///
+/// 空闲期设备回调读空是正常现象（设备开着但这一路没接通），不能记成欠载：一个始终没接
+/// 源的目的地一秒能攒 50 次假欠载，报告里的「播放侧欠载 799 次」大半来自这种口径错误。
+const SINK_IDLE_BASELINE: Duration = Duration::from_millis(500);
+
 /// How often the session compares the bound devices with the live device list.
 const DEVICE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -791,6 +816,8 @@ struct SourceNode {
     frame_buf: Vec<f32>,
     /// 按客户端 AEC 的临时缓冲：每个客户端一份处理后的帧，互不覆盖。
     aec_buf: Vec<f32>,
+    /// 原始推流的目标客户端（剔除掉已走 AEC 上行的那些），每帧复用不分配。
+    push_targets: BTreeSet<ClientId>,
     frames: u64,
     samples: u64,
     underruns: u64,
@@ -821,8 +848,12 @@ struct SinkNode {
     frame_buf: Vec<f32>,
     frames: u64,
     samples: u64,
-    /// 第一次写入播放设备时的欠载计数基线（空闲期读空不计欠载）。
+    /// 最后一次真正写进设备的时刻（`None` = 还没写过，用来识别空闲期）。
+    last_write_at: Option<Instant>,
+    /// 播放设备欠载计数基线（只统计自上次对账以来的增量）。
     underrun_baseline: u64,
+    /// 累计「该有声音却读空」的次数（空闲期不计，设备重建也不会串账）。
+    underruns: u64,
     device: Option<String>,
     is_default: bool,
     state: DeviceState,
@@ -1226,13 +1257,35 @@ impl Graph {
                         }
                     }
                     // 只有用户点了「开始采集」才推送（未做 AEC 的）麦克风音频。
+                    //
+                    // 已经启用「按客户端 AEC 上行」的客户端要排除掉：同一个采集帧否则会被
+                    // 编成两条独立的流同时发给它（原始 mic + 消完回声的 mic）。两条流各有
+                    // 自己的 seq，而网桥在 Connect 角色下会把 stream_id 一律改成本端
+                    // ClientId（见 `network.rs` 的上行分支），于是接收端在同一条 wire 流上
+                    // 看到 0,0,1,1,…：一半收包被判成「重复」，抖动缓冲白做一次判重，
+                    // 解码帧数正好只有收包数的一半。
                     if env.push && !dests.clients.is_empty() {
-                        if let Some(out) = self.outs.get_mut(&src.name) {
-                            let started = Instant::now();
-                            let encoded = out.send(&src.frame_buf, &dests.clients, env.outbound);
-                            let elapsed = started.elapsed();
-                            let bytes = timed!("encode", encoded)?;
-                            diag.encoded(1, bytes as u64, elapsed, 0);
+                        let targets = if self.aec_clients.is_empty() {
+                            &dests.clients
+                        } else {
+                            src.push_targets.clear();
+                            src.push_targets.extend(
+                                dests
+                                    .clients
+                                    .iter()
+                                    .copied()
+                                    .filter(|id| !self.aec_clients.contains(id)),
+                            );
+                            &src.push_targets
+                        };
+                        if !targets.is_empty() {
+                            if let Some(out) = self.outs.get_mut(&src.name) {
+                                let started = Instant::now();
+                                let encoded = out.send(&src.frame_buf, targets, env.outbound);
+                                let elapsed = started.elapsed();
+                                let bytes = timed!("encode", encoded)?;
+                                diag.encoded(1, bytes as u64, elapsed, 0);
+                            }
                         }
                     }
                 }
@@ -1269,9 +1322,17 @@ impl Graph {
         }
 
         // ---- 4. 目的地混音：按帧写入设备 ----
-        for sink in self.sinks.iter_mut() {
-            timed!("playback-write", sink.flush(&env.format, diag))?;
-        }
+        // 多个目的地各写各的设备，欠载/深度要**汇总**而不是「最后写的那个说了算」：
+        // 之前同一个诊断字段被每个 sink 轮流覆盖，报告里那个数时而来自有声音的
+        // 目的地、时而来自空闲目的地，根本没法判读。
+        let mut playback = PlaybackTick::default();
+        timed!("playback-write", {
+            for sink in self.sinks.iter_mut() {
+                playback.merge(&sink.flush(&env.format)?);
+            }
+        });
+        diag.played(playback.frames, playback.elapsed, playback.depth_ms);
+        diag.playback_health(playback.underruns, playback.errors);
         Ok(slowest)
     }
 
@@ -1410,8 +1471,30 @@ impl SourceNode {
     }
 }
 
+/// 一个本机目的地这一 tick 的播放指标（多个目的地由 [`Graph::tick`] 汇总）。
+#[derive(Debug, Clone, Copy, Default)]
+struct PlaybackTick {
+    frames: u64,
+    elapsed: Duration,
+    /// 播放缓冲深度（毫秒，设备真实格式）。
+    depth_ms: f64,
+    /// 累计欠载次数（只统计「该有声音却读空」的）。
+    underruns: u64,
+    errors: u64,
+}
+
+impl PlaybackTick {
+    fn merge(&mut self, other: &Self) {
+        self.frames += other.frames;
+        self.elapsed += other.elapsed;
+        self.depth_ms = self.depth_ms.max(other.depth_ms);
+        self.underruns += other.underruns;
+        self.errors += other.errors;
+    }
+}
+
 impl SinkNode {
-    fn flush(&mut self, format: &AudioFormat, diag: &mut PipelineProbe) -> Result<()> {
+    fn flush(&mut self, format: &AudioFormat) -> Result<PlaybackTick> {
         let fs = self.frame_buf.len();
         let started = Instant::now();
         let mut written = 0u64;
@@ -1421,12 +1504,6 @@ impl SinkNode {
             for stage in &mut self.stages {
                 stage.process(&mut self.frame_buf, format)?;
             }
-            if self.frames == 0 {
-                // 第一次写入之前设备是「开着但没人供数」的空闲状态，回调读空是正常的；
-                // 记下基线，之后只统计真正「该有声音却读空」的次数
-                // （手机实测报告里 playback 0 帧却有 2344 次欠载，把结论误判成播放侧欠载）。
-                self.underrun_baseline = self.sink.underrun_count();
-            }
             // 接收端显示的是「AEC 之后」的回放电平。
             let level = rms_dbfs(&self.frame_buf);
             self.level_db = 0.6 * self.level_db + 0.4 * level;
@@ -1434,14 +1511,22 @@ impl SinkNode {
             self.frames += 1;
             self.samples += fs as u64;
             written += 1;
+            self.last_write_at = Some(Instant::now());
         }
-        diag.played(written, started.elapsed(), self.sink.buffered_samples());
-        diag.playback_health(
-            self.sink
-                .underrun_count()
-                .saturating_sub(self.underrun_baseline),
-            self.sink.error_count(),
-        );
+        let counter = self.sink.underrun_count();
+        let idle = self
+            .last_write_at
+            .map(|at| at.elapsed() > SINK_IDLE_BASELINE)
+            .unwrap_or(true);
+        if idle {
+            // 设备开着但这一路没数据（还没连上、路由切走、源关了）：回调读空是正常的，
+            // 只把基线对齐到当前值，不计欠载。否则一个始终没供数的目的地一秒就能攒出
+            // 50 次「欠载」，把「播放侧欠载」的结论彻底带偏。
+            self.underrun_baseline = counter;
+        } else {
+            self.underruns += counter.saturating_sub(self.underrun_baseline);
+            self.underrun_baseline = counter;
+        }
         // 没有任何源供数时不要让混音缓冲无限增长（例如对端掉线）。
         let cap = fs * 25;
         if self.mix.len() > cap {
@@ -1449,7 +1534,13 @@ impl SinkNode {
             self.mix.drain(..excess);
             tracing::debug!(sink = %self.name, "playback mix buffer overflow, dropping oldest samples");
         }
-        Ok(())
+        Ok(PlaybackTick {
+            frames: written,
+            elapsed: started.elapsed(),
+            depth_ms: self.sink.buffered_ms(),
+            underruns: self.underruns,
+            errors: self.sink.error_count(),
+        })
     }
 }
 
@@ -2160,6 +2251,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 frames: 0,
                 samples: 0,
                 underrun_baseline: 0,
+                last_write_at: None,
+                underruns: 0,
                 device: opened.device,
                 is_default: opened.is_default,
                 state: DeviceState::Ok,
@@ -2210,6 +2303,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 read_buf: vec![0.0; 2048.max(frame_samples)],
                 frame_buf: vec![0.0; frame_samples],
                 aec_buf: vec![0.0; frame_samples],
+                push_targets: BTreeSet::new(),
                 frames: 0,
                 samples: 0,
                 underruns: 0,
@@ -2337,6 +2431,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                             frames: 0,
                             samples: 0,
                             underrun_baseline: 0,
+                            last_write_at: None,
+                            underruns: 0,
                             device: opened.device,
                             is_default: opened.is_default,
                             state: DeviceState::Ok,
@@ -2622,7 +2718,9 @@ fn aec_acceptance(aec: &AecStatus, engine: &AecDiagnostics) -> (&'static str, St
     let upstream_ok = engine.far_clip_ratio < 0.001
         && aec.reference_silent_ratio < 0.3
         && engine.coherence >= 0.5
-        && (engine.delay_updates > 0 || engine.delay_confidence >= 0.5);
+        && (engine.delay_accepts > 0
+            || engine.delay_confidence >= 0.5
+            || engine.delay_correlation >= 0.5);
     if achieved >= 0.7 {
         (
             "观察",
@@ -2644,7 +2742,7 @@ fn aec_acceptance(aec: &AecStatus, engine: &AecDiagnostics) -> (&'static str, St
                 engine.far_clip_ratio * 100.0,
                 aec.reference_silent_ratio * 100.0,
                 engine.coherence,
-                engine.delay_updates
+                engine.delay_accepts
             ),
         )
     } else {
@@ -2657,7 +2755,7 @@ fn aec_acceptance(aec: &AecStatus, engine: &AecDiagnostics) -> (&'static str, St
                 engine.far_clip_ratio * 100.0,
                 aec.reference_silent_ratio * 100.0,
                 engine.coherence,
-                engine.delay_updates
+                engine.delay_accepts
             ),
         )
     }
@@ -2700,8 +2798,13 @@ fn echo_verdict(aec: &AecStatus) -> String {
         Some(erle) => {
             let delay = match aec.engine.as_ref() {
                 Some(engine) => format!(
-                    "自动估计的参考延迟 {:.1} ms（置信度 {:.2}，已采信 {} 次）",
-                    engine.estimated_delay_ms, engine.delay_confidence, engine.delay_updates
+                    "自动估计的参考延迟 {:.1} ms（置信度 {:.2} / 互相关 {:.2}，采信 {}/{} 次，改写 {} 次）",
+                    engine.estimated_delay_ms,
+                    engine.delay_confidence,
+                    engine.delay_correlation,
+                    engine.delay_accepts,
+                    engine.delay_searches,
+                    engine.delay_updates
                 ),
                 None => "引擎还没给出延迟估计".into(),
             };
@@ -2753,16 +2856,19 @@ fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
     }
     if aec.reference_seen && aec.erle_mean_db.unwrap_or(0.0) < 6.0 {
         match aec.engine.as_ref() {
-            Some(engine) if engine.delay_updates == 0 => actions.push(
+            Some(engine) if engine.delay_accepts == 0 => actions.push(
                 "引擎还没采信过一次延迟估计：参考信号太弱或太吵（对端外放音量、麦克风增益），\
                  先把回声能量抬高再评估"
                     .into(),
             ),
-            Some(engine) if engine.delay_confidence < 0.5 => actions.push(format!(
-                "延迟估计置信度只有 {:.2}：参考里没有清晰的直达声峰，检查本机是否在向虚拟声卡/耳机静音输出，\
-                 或对端是否把对端声音混进了别的处理",
-                engine.delay_confidence
-            )),
+            Some(engine) if engine.delay_confidence < 0.5 && engine.delay_correlation < 0.5 => {
+                actions.push(format!(
+                    "延迟估计两条证据都不足（置信度 {:.2}、互相关 {:.2}）：参考里既没有清晰的直达声峰，\
+                     麦克风里也没有多少参考的线性副本；检查本机是否在向虚拟声卡/耳机静音输出，\
+                     或对端是否把对端声音混进了别的处理",
+                    engine.delay_confidence, engine.delay_correlation
+                ))
+            }
             _ => {}
         }
     }
@@ -2877,13 +2983,21 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
     match aec.engine.as_ref() {
         Some(engine) => {
             out.push_str(&format!(
-                "- 参考-麦克风延迟（**自动估计**）：{:.1} ms · 置信度 {:.2} · 主峰 {:.2} · 采信 {} 次 / 搜索 {} 次\n",
+                "- 参考-麦克风延迟（**自动估计**）：{:.1} ms · 置信度 {:.2} · 互相关 {:.2} · 主峰 {:.2} · \
+                 采信 {} 次 / 改写 {} 次 / 搜索 {} 次\n",
                 engine.estimated_delay_ms,
                 engine.delay_confidence,
+                engine.delay_correlation,
                 engine.delay_peak,
+                engine.delay_accepts,
                 engine.delay_updates,
                 engine.delay_searches
             ));
+            out.push_str(
+                "- 两条采信证据（满足任一即采信）：**置信度** = PHAT 主峰相对次峰的清晰度（连续强回放时\
+                 峰会被抹平）；**互相关** = 主峰 lag 上麦克风与参考的归一化相关（回声强、相干度高时接近 1）。\
+                 两者都不够才拒绝，所以错位/噪声峰不会被采信\n",
+            );
             out.push_str(&format!(
                 "- 自适应滤波器：{} 个分区块 × {:.0} ms = {:.0} ms 回声尾巴（覆盖房间混响与设备缓冲）\n",
                 engine.partitions, engine.frame_ms, engine.tail_ms
@@ -2917,7 +3031,8 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         );
         for client in &aec.clients {
             out.push_str(&format!(
-                "- 客户端 #{}：AEC {} · 实测初始延迟 {}（引擎生效 {:.1} ms）· 自动估计 {:.1} ms（置信度 {:.2}，采信 {}/{} 次）· \
+                "- 客户端 #{}：AEC {} · 实测初始延迟 {}（引擎生效 {:.1} ms）· 自动估计 {:.1} ms\
+                 （置信度 {:.2} / 互相关 {:.2}，采信 {}/{} 次，改写 {} 次）· \
                  ERLE {} · hop {} · 参考{} · 近端采集{}\n",
                 client.id,
                 if client.enabled {
@@ -2932,15 +3047,25 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
                 client.applied_delay_ms,
                 client.estimated_delay_ms,
                 client.delay_confidence,
-                client.delay_updates,
+                client.delay_correlation,
+                client.delay_accepts,
                 client.delay_searches,
+                client.delay_updates,
                 client
                     .erle_db
                     .map(|v| format!("{v:.1} dB"))
                     .unwrap_or_else(|| "无样本".into()),
                 client.hops,
-                if client.reference_seen { "到达" } else { "未到达" },
-                if client.processing { "中" } else { "未在采集" }
+                if client.reference_seen {
+                    "到达"
+                } else {
+                    "未到达"
+                },
+                if client.processing {
+                    "中"
+                } else {
+                    "未在采集"
+                }
             ));
         }
     }
@@ -3013,12 +3138,16 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
     }
 
     out.push_str("\n## 参考信号质量\n\n");
+    // 电平一律给「整段平均」：最后一帧可能正好落在静音间隙里，拿两帧相减得到的是
+    // 「两个随机时刻的电平差」，不是回声路径的增益差（实测报告里 -15.6 dB 就是这么来的）。
+    let reference_level = aec.reference_mean_level_db.or(aec.reference_level_db);
+    let mic_level = aec.mic_mean_level_db.or(aec.mic_level_db);
     out.push_str(&format!(
-        "- 远端参考电平：{} · 麦克风电平（进 AEC 前）：{}\n",
-        aec.reference_level_db
+        "- 远端参考电平（整段平均）：{} · 麦克风电平（进 AEC 前，整段平均）：{}\n",
+        reference_level
             .map(|v| format!("{v:.1} dBFS"))
             .unwrap_or_else(|| "无样本".into()),
-        aec.mic_level_db
+        mic_level
             .map(|v| format!("{v:.1} dBFS"))
             .unwrap_or_else(|| "无样本".into()),
     ));
@@ -3026,9 +3155,9 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         "- 参考静音占比：{:.0}%（接近 100% = 对端根本没在放音，AEC 无参考可消）\n",
         aec.reference_silent_ratio * 100.0
     ));
-    if let (Some(mic), Some(reference)) = (aec.mic_level_db, aec.reference_level_db) {
+    if let (Some(mic), Some(reference)) = (mic_level, reference_level) {
         out.push_str(&format!(
-            "- 参考-麦克风电平差：{:+.1} dB（回声比本机声音弱太多时，消回后的残留更容易被听出来）\n",
+            "- 参考-麦克风电平差（整段平均）：{:+.1} dB（回声比本机声音弱太多时，消回后的残留更容易被听出来）\n",
             reference - mic
         ));
     }
@@ -3544,10 +3673,12 @@ fn build_aec_status(cfg: &Config, graph: &Graph) -> AecStatus {
         erle_mean_db: stats.map(|s| s.mean_db.min(120.0)),
         erle_samples: stats.map(|s| s.samples).unwrap_or(0),
         reference_level_db: primary.and_then(|n| n.telemetry.reference_level_db()),
+        reference_mean_level_db: primary.and_then(|n| n.telemetry.reference_mean_level_db()),
         reference_silent_ratio: primary
             .map(|n| n.telemetry.reference_silent_ratio())
             .unwrap_or(0.0),
         mic_level_db: primary.and_then(|n| n.telemetry.mic_level_db()),
+        mic_mean_level_db: primary.and_then(|n| n.telemetry.mic_mean_level_db()),
         reference_seen: graph
             .aec
             .values()
@@ -4162,6 +4293,7 @@ mod tests {
             read_buf: vec![0.0; 2048.max(frame_samples)],
             frame_buf: vec![0.0; frame_samples],
             aec_buf: vec![0.0; frame_samples],
+            push_targets: BTreeSet::new(),
             frames: 0,
             samples: 0,
             underruns: 0,
@@ -4203,6 +4335,7 @@ mod tests {
             read_buf: vec![0.0; 2048.max(frame_samples)],
             frame_buf: vec![0.0; frame_samples],
             aec_buf: vec![0.0; frame_samples],
+            push_targets: BTreeSet::new(),
             frames: 0,
             samples: 0,
             underruns: 0,
@@ -4227,6 +4360,107 @@ mod tests {
             "pending {} frames",
             node.pending.len() / frame_samples
         );
+    }
+
+    /// 能手动设置欠载计数的假播放设备（没有声卡也能验证欠载口径）。
+    struct FakeSink {
+        format: AudioFormat,
+        underruns: Arc<AtomicU64>,
+        written: usize,
+    }
+
+    impl AudioSink for FakeSink {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        fn format(&self) -> AudioFormat {
+            self.format
+        }
+
+        fn write(&mut self, input: &[f32]) -> Result<usize> {
+            self.written += input.len();
+            Ok(input.len())
+        }
+
+        fn buffered_samples(&self) -> usize {
+            0
+        }
+
+        fn underrun_count(&self) -> u64 {
+            self.underruns.load(Ordering::Relaxed)
+        }
+    }
+
+    fn fake_sink_node(format: AudioFormat, counter: Arc<AtomicU64>) -> SinkNode {
+        let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
+        SinkNode {
+            name: "fake".into(),
+            ep: EndpointConfig::Null,
+            sink: Box::new(FakeSink {
+                format,
+                underruns: counter,
+                written: 0,
+            }),
+            stages: Vec::new(),
+            mix: Vec::new(),
+            frame_buf: vec![0.0; frame_samples],
+            frames: 0,
+            samples: 0,
+            last_write_at: None,
+            underrun_baseline: 0,
+            underruns: 0,
+            device: None,
+            is_default: false,
+            state: DeviceState::Ok,
+            hotplug_events: 0,
+            last_device_probe: Instant::now(),
+            level_db: -100.0,
+        }
+    }
+
+    /// 播放欠载的口径：只有「刚写过数据、设备却读空」才算欠载；空闲期读空一律不计。
+    ///
+    /// 报告里的 799 次欠载有相当一部分是空闲目的地（路由切走、对端还没连上）在
+    /// 一秒 50 次地刷出来的假欠载，被当成「播放侧缓冲垫不住」的证据。
+    #[test]
+    fn idle_playback_device_is_not_counted_as_underrun() {
+        let format = AudioFormat::mono(48_000);
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut node = fake_sink_node(format, counter.clone());
+        let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
+
+        // 从没写过数据时设备一直是空的：即使回调读空 5 次，也不算欠载。
+        counter.store(5, Ordering::Relaxed);
+        let tick = node.flush(&format).unwrap();
+        assert_eq!(tick.underruns, 0, "idle device must not report underruns");
+
+        // 正常供数：没有新欠载。
+        node.mix
+            .extend(std::iter::repeat_n(0.1f32, frame_samples * 2));
+        let tick = node.flush(&format).unwrap();
+        assert_eq!(tick.frames, 2);
+        assert_eq!(tick.underruns, 0);
+
+        // 刚写过数据、设备读空 3 次 → 这 3 次是真欠载。
+        counter.store(8, Ordering::Relaxed);
+        let tick = node.flush(&format).unwrap();
+        assert_eq!(tick.frames, 0);
+        assert_eq!(tick.underruns, 3);
+
+        // 空闲超过判定窗口后回调继续读空：只对齐基线，不累计。
+        std::thread::sleep(SINK_IDLE_BASELINE + Duration::from_millis(50));
+        counter.store(20, Ordering::Relaxed);
+        let tick = node.flush(&format).unwrap();
+        assert_eq!(tick.underruns, 3, "idle stretch must not add underruns");
+
+        // 重新供数之后再欠载，才继续累计（不会把空闲期那 12 次算进去）。
+        counter.store(23, Ordering::Relaxed);
+        node.mix
+            .extend(std::iter::repeat_n(0.1f32, frame_samples));
+        let tick = node.flush(&format).unwrap();
+        assert_eq!(tick.frames, 1);
+        assert_eq!(tick.underruns, 6);
     }
 
     /// 模拟真实设备节奏的采集源：每 `period` 才供一帧，其余时刻读到 0。
@@ -4285,6 +4519,7 @@ mod tests {
             read_buf: vec![0.0; 2048.max(frame_samples)],
             frame_buf: vec![0.0; frame_samples],
             aec_buf: vec![0.0; frame_samples],
+            push_targets: BTreeSet::new(),
             frames: 0,
             samples: 0,
             underruns: 0,
@@ -4383,6 +4618,8 @@ mod tests {
                     estimated_delay_ms: 121.5,
                     delay_confidence: 0.82,
                     delay_peak: 0.41,
+                    delay_correlation: 0.96,
+                    delay_accepts: 8,
                     delay_updates: 6,
                     delay_searches: 9,
                     erle_curve_db: vec![4.0, 12.0, 19.0, 23.5, 25.0, 26.5],
@@ -4402,8 +4639,10 @@ mod tests {
                 erle_mean_db: Some(16.5),
                 erle_samples: 640,
                 reference_level_db: Some(-21.0),
+                reference_mean_level_db: Some(-22.4),
                 reference_silent_ratio: 0.12,
                 mic_level_db: Some(-34.0),
+                mic_mean_level_db: Some(-33.1),
                 reference_seen: true,
                 processing: true,
                 hops: 640,
@@ -4414,6 +4653,8 @@ mod tests {
                     applied_delay_ms: 120.0,
                     estimated_delay_ms: 121.5,
                     delay_confidence: 0.82,
+                    delay_correlation: 0.96,
+                    delay_accepts: 8,
                     delay_updates: 6,
                     delay_searches: 9,
                     processing: true,
@@ -4421,8 +4662,10 @@ mod tests {
                     hops: 640,
                     erle_db: Some(18.0),
                     reference_level_db: Some(-21.0),
+                    reference_mean_level_db: Some(-22.4),
                     reference_silent_ratio: 0.12,
                     mic_level_db: Some(-34.0),
+                    mic_mean_level_db: Some(-33.1),
                 }],
             },
             forwards: Vec::new(),
@@ -4528,7 +4771,15 @@ mod tests {
         assert!(md.contains("16.5 dB"), "ERLE mean missing");
         assert!(md.contains("ERLE 曲线"), "ERLE curve missing");
         assert!(md.contains("21.0 dB"), "filter-only ERLE missing");
-        assert!(md.contains("-21.0 dBFS"), "reference level missing");
+        // 电平一律给整段平均（不是最后一帧），电平差也要用平均值算。
+        assert!(
+            md.contains("整段平均") && md.contains("-22.4 dBFS"),
+            "reference mean level missing"
+        );
+        assert!(
+            md.contains("参考-麦克风电平差（整段平均）：+10.7 dB"),
+            "level difference must use the whole-session average"
+        );
         assert!(md.contains("双讲占比：18%"), "double-talk share missing");
         assert!(
             md.contains("削波样本占比：0.400%"),

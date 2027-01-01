@@ -196,6 +196,12 @@ impl AudioSink for ResamplingSink {
         self.inner.buffered_samples()
     }
 
+    fn buffered_ms(&self) -> f64 {
+        // 深度是**设备侧**的，必须问设备层要毫秒值：这里的 `format()` 是会话格式，
+        // 拿它换算会把设备采样率/声道数算错（正好是报告里「缓冲 110 ms」的来源）。
+        self.inner.buffered_ms()
+    }
+
     fn underrun_count(&self) -> u64 {
         self.inner.underrun_count()
     }
