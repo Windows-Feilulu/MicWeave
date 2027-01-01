@@ -45,7 +45,7 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 | 断断续续、一秒只出一小段 | 看 `status` 的 `pipeline` 段（或点「导出诊断报告」）：先看 `pipeline.verdict` 的中文结论，再对照下表 | 见下面 §3.1 |
 | `device_state = "degraded"` | 绑定设备被拔出或默认设备切换 | 重新插回设备，MicWeave 会在 2 秒探测周期后自动重建；`hotplug_events` 记录次数 |
 | 远端听到自己的回声 | 本机扬声器被麦克风拾取 | 开 `--aec`；或改用 `network-to-virtual-mic` 不走扬声器 |
-| AEC 开了没效果 | reference 取错 | 确认 `use_loopback_reference = true` 且系统 loopback 可用；`micweave aec probe` 确认后端 |
+| AEC 开了没效果 | 参考信号用错 | AEC 现在按客户端运行：在「客户端」面板勾选该客户端的 AEC，并确认本机在采集、该客户端的声音真的外放在某个设备上（参考 = 该客户端上传的音频） |
 | 音调偏高/偏低 | 采样率不匹配或漂移补偿异常 | 检查 `[session].sample_rate` 与设备是否一致；`drift_compensation` 阶段是否存在 |
 | 延迟明显偏高 | 抖动缓冲过深 | 降低 `jitter_target_ms`（默认 40，自适应上界 80） |
 
@@ -153,7 +153,7 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 | 现象 | 处理 |
 |---|---|
 | `aec probe` 显示 `nlms` 而非 `localvqe` | 桥接库/模型未找到：用 `--model <目录>` 指定，或把 `libpylocalvqe` 放到库搜索路径（正常通话用默认引擎 `pfda-cpu`，不需要模型） |
-| `aec.engine.estimated_delay_ms` 一直是 0 / 置信度很低 | 参考里没有清晰的直达声：确认 `use_loopback_reference = true`、对端真的在放音、本机输出没被静音到虚拟声卡 |
+| `aec.clients[].estimated_delay_ms` 一直是 0 / 置信度很低 | 参考里没有清晰的直达声：确认该客户端的音频在**本机某个设备上外放**（不是虚拟声卡/静音）、对端外放音量别太小；报告里 `reference_silent_ratio` 接近 100% 就是「根本没声音」 |
 | `aec bench` p95 超过 16 ms | 默认引擎纯 CPU 实测 p95 ≈ 0.06 ms，超预算基本说明机器负载异常；LocalVQE 场景才需要 `--gpu` |
 | `--gpu` 但后端仍是 cpu | 无 NVIDIA/CUDA 运行时，自动回退属预期行为（且仅对 LocalVQE 生效） |
 | 启动即报设备忙 | 其他程序独占设备；改用共享模式或换设备 |

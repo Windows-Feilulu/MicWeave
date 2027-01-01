@@ -160,9 +160,12 @@ pub struct AecStatus {
     /// 当前是否在真正跑 AEC 处理（false = 无参考透传）。
     #[serde(default)]
     pub processing: bool,
-    /// AEC 已处理的 hop 数。
+    /// AEC 已处理的 hop 数（所有客户端实例之和）。
     #[serde(default)]
     pub hops: u64,
+    /// 按客户端的 AEC 实例状态：每个客户端一套独立引擎与延迟。
+    #[serde(default)]
+    pub clients: Vec<ClientAecStatus>,
 }
 
 /// 一条「源 → 目的地」转发边。
@@ -176,13 +179,103 @@ pub struct ForwardEdge {
     pub enabled: bool,
 }
 
-/// Live view of the AEC stage created for a route, shared with the status writer.
-#[derive(Clone)]
-struct AecRuntime {
+/// 单个客户端的 AEC 设置（按客户端编号保存在 [`SessionControl`] 里）。
+///
+/// 每个客户端的回声路径（外放设备、系统混音延迟）都不一样，所以延迟与开关都按客户端存。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientAecSettings {
+    /// 是否为这个客户端启用 AEC：参考 = 该客户端上行音频，近端 = 本机麦克风。
+    pub enabled: bool,
+    /// 「测试回声」实测的回声延迟（毫秒），作为该客户端 AEC 的初始参考延迟。
+    pub delay_ms: Option<f64>,
+}
+
+impl ClientAecSettings {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            delay_ms: None,
+        }
+    }
+}
+
+/// 一个客户端 AEC 实例的运行状态（状态文件 / 诊断报告的来源）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientAecStatus {
+    pub id: ClientId,
+    pub enabled: bool,
+    /// 「测试回声」实测、并已作为初始延迟下发给引擎的值（毫秒）。
+    pub measured_delay_ms: Option<f64>,
+    /// 引擎里**实际生效**的初始参考延迟（毫秒，量化到 16 kHz 采样点）。
+    pub applied_delay_ms: f64,
+    /// 引擎自动估计出的参考延迟（毫秒）。
+    pub estimated_delay_ms: f64,
+    pub delay_confidence: f32,
+    pub delay_updates: u64,
+    pub delay_searches: u64,
+    /// 当前是否在真正跑 AEC（false = 没有参考或没有近端，整条在透传）。
+    pub processing: bool,
+    pub reference_seen: bool,
+    pub hops: u64,
+    pub erle_db: Option<f32>,
+    pub reference_level_db: Option<f32>,
+    pub reference_silent_ratio: f64,
+    pub mic_level_db: Option<f32>,
+}
+
+/// 一个客户端 AEC 的运行时：独立的引擎、滤波器与延迟。
+///
+/// 参考信号是**该客户端上传的音频**（在 [`Graph::tick`] 第 2 步解码后直接喂进来），
+/// 近端是本机麦克风，输出按客户端单独编码发回，因此每个客户端互不影响。
+struct ClientAecNode {
+    settings: ClientAecSettings,
+    stage: AecStage,
+    telemetry: Arc<AecTelemetry>,
     backend: String,
     algorithmic_latency_ms: f64,
-    delay_ms: f64,
-    telemetry: Arc<AecTelemetry>,
+}
+
+impl ClientAecNode {
+    fn new(cfg: &Config, settings: ClientAecSettings) -> Result<Self> {
+        let format = AudioFormat::new(cfg.session.sample_rate, cfg.session.channels);
+        validate_aec_format(&format)?;
+        let engine = create_engine(&cfg.aec)?;
+        let telemetry = Arc::new(AecTelemetry::new());
+        let delay_ms = settings.delay_ms.unwrap_or(cfg.aec.delay_ms);
+        let stage =
+            AecStage::with_options(format, engine, cfg.aec.bypass, delay_ms, telemetry.clone())?;
+        Ok(Self {
+            backend: stage.backend_name().to_string(),
+            algorithmic_latency_ms: stage.algorithmic_latency_ms(),
+            settings,
+            stage,
+            telemetry,
+        })
+    }
+
+    fn status(&self, id: ClientId) -> ClientAecStatus {
+        let diag = self.telemetry.diagnostics();
+        ClientAecStatus {
+            id,
+            enabled: self.settings.enabled,
+            measured_delay_ms: self.settings.delay_ms,
+            applied_delay_ms: self.stage.reference_delay_ms(),
+            estimated_delay_ms: diag
+                .as_ref()
+                .map(|d| d.estimated_delay_ms as f64)
+                .unwrap_or(0.0),
+            delay_confidence: diag.as_ref().map(|d| d.delay_confidence).unwrap_or(0.0),
+            delay_updates: diag.as_ref().map(|d| d.delay_updates).unwrap_or(0),
+            delay_searches: diag.as_ref().map(|d| d.delay_searches).unwrap_or(0),
+            processing: self.telemetry.processing(),
+            reference_seen: self.telemetry.reference_seen(),
+            hops: self.telemetry.hops(),
+            erle_db: self.telemetry.erle_db(),
+            reference_level_db: self.telemetry.reference_level_db(),
+            reference_silent_ratio: self.telemetry.reference_silent_ratio(),
+            mic_level_db: self.telemetry.mic_level_db(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,9 +324,11 @@ pub struct SessionControl {
     tap_client: Mutex<Option<ClientId>>,
     /// 待启动的通讯数据测试（被会话线程取走后清空）。
     link_test: Mutex<Option<LinkTestOptions>>,
-    /// 待应用的远端参考延迟（毫秒）。每个客户端的回声路径不同，界面上给每个客户端
-    /// 一行独立的值，切换时把该客户端算出来的值推给正在跑的 AEC。
-    aec_delay_ms: Mutex<Option<f64>>,
+    /// 每个客户端的 AEC 设置（按客户端编号）。界面按客户端一行开关，写入这里，
+    /// 会话线程发现版本变化后重建/更新对应的 AEC 实例。
+    aec_clients: Mutex<BTreeMap<ClientId, ClientAecSettings>>,
+    /// 新客户端的 AEC 默认开关（会话启动时取 `aec.enabled`）。
+    aec_default_enabled: AtomicBool,
 }
 
 impl SessionControl {
@@ -244,20 +339,52 @@ impl SessionControl {
             edges: Mutex::new(BTreeMap::new()),
             tap_client: Mutex::new(None),
             link_test: Mutex::new(None),
-            aec_delay_ms: Mutex::new(None),
+            aec_clients: Mutex::new(BTreeMap::new()),
+            aec_default_enabled: AtomicBool::new(false),
         }
     }
 
-    /// 请求把远端参考延迟改成 `ms`（下一次 tick 生效）。
-    pub fn set_aec_delay_ms(&self, ms: f64) {
-        if let Ok(mut guard) = self.aec_delay_ms.lock() {
-            *guard = Some(ms);
+    /// 会话启动时用配置里的总开关作为「新客户端」的默认值。
+    pub fn set_aec_default_enabled(&self, enabled: bool) {
+        self.aec_default_enabled.store(enabled, Ordering::Relaxed);
+        self.bump();
+    }
+
+    /// 某个客户端当前的 AEC 设置（没有显式设置过就用默认开关）。
+    pub fn client_aec(&self, client: ClientId) -> ClientAecSettings {
+        if let Some(settings) = self
+            .aec_clients
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&client).cloned())
+        {
+            return settings;
+        }
+        ClientAecSettings::new(self.aec_default_enabled.load(Ordering::Relaxed))
+    }
+
+    /// 改某个客户端的 AEC 开关。
+    pub fn set_client_aec(&self, client: ClientId, enabled: bool) {
+        if let Ok(mut guard) = self.aec_clients.lock() {
+            let entry = guard
+                .entry(client)
+                .or_insert_with(|| ClientAecSettings::new(enabled));
+            entry.enabled = enabled;
         }
         self.bump();
     }
 
-    fn take_aec_delay_ms(&self) -> Option<f64> {
-        self.aec_delay_ms.lock().ok().and_then(|mut g| g.take())
+    /// 把「测试回声」的实测值作为该客户端的初始参考延迟（下一次路由重建时生效）。
+    pub fn set_client_aec_delay(&self, client: ClientId, ms: f64) {
+        if let Ok(mut guard) = self.aec_clients.lock() {
+            let default = self.aec_default_enabled.load(Ordering::Relaxed);
+            let entry = guard
+                .entry(client)
+                .or_insert_with(|| ClientAecSettings::new(default));
+            entry.delay_ms = Some(ms.clamp(0.0, 1_000.0));
+            entry.enabled = true;
+        }
+        self.bump();
     }
 
     pub fn capture(&self) -> &Arc<AtomicBool> {
@@ -508,6 +635,30 @@ impl RemoteOut {
         self.frames += 1;
         Ok(n)
     }
+
+    /// 只发给一个客户端（按客户端 AEC 的独立上行流）。
+    fn send_to(
+        &mut self,
+        frame: &[f32],
+        client: ClientId,
+        tx: Option<&OutboundSender>,
+    ) -> Result<usize> {
+        let n = self.encoder.encode(frame, &mut self.payload)?;
+        if let Some(tx) = tx {
+            let _ = tx.send(OutboundAudio {
+                target: Some(client),
+                stream_id: self.stream_id,
+                seq: self.seq,
+                timestamp: self.timestamp,
+                frame_type: FrameType::Opus,
+                payload: self.payload[..n].to_vec(),
+            });
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.timestamp += (self.frame_samples / self.channels as usize) as u64;
+        self.frames += 1;
+        Ok(n)
+    }
 }
 
 /// 一次 `RemoteIn::pump` 解出的帧数明细（用于诊断补偿占比）。
@@ -606,12 +757,12 @@ struct SourceNode {
     name: String,
     ep: EndpointConfig,
     source: Option<Box<dyn AudioSource>>,
-    reference: Option<Box<dyn AudioSource>>,
     stages: Vec<Box<dyn ProcessingStage>>,
     pending: Vec<f32>,
     read_buf: Vec<f32>,
-    ref_buf: Vec<f32>,
     frame_buf: Vec<f32>,
+    /// 按客户端 AEC 的临时缓冲：每个客户端一份处理后的帧，互不覆盖。
+    aec_buf: Vec<f32>,
     frames: u64,
     samples: u64,
     underruns: u64,
@@ -654,7 +805,10 @@ struct SinkNode {
 #[derive(Default, Clone)]
 struct Dests {
     sinks: Vec<usize>,
+    /// 走共享编码流的客户端（不做按客户端 AEC）。
     clients: BTreeSet<ClientId>,
+    /// 需要按客户端 AEC 单独处理 + 单独编码的客户端。
+    aec_clients: BTreeSet<ClientId>,
 }
 
 #[derive(Default)]
@@ -841,7 +995,19 @@ struct Graph {
     sinks: Vec<SinkNode>,
     remotes: BTreeMap<(ClientId, u16), RemoteIn>,
     outs: BTreeMap<String, RemoteOut>,
+    /// 按客户端的 AEC 实例（每个客户端一套引擎、滤波器与延迟）。
+    aec: BTreeMap<ClientId, ClientAecNode>,
     routes: Vec<RouteView>,
+}
+
+/// 按客户端编码的上行流键名：`<源名>#<客户端>`。
+fn aec_out_key(source: &str, client: ClientId) -> String {
+    format!("{source}#{client}")
+}
+
+/// 按客户端编码的上行流编号（服务端 → 客户端方向，避免与整条源的共享流撞号）。
+fn aec_stream_id(client: ClientId) -> u16 {
+    0x2000u16.wrapping_add(client)
 }
 
 fn rms_dbfs(buf: &[f32]) -> f32 {
@@ -950,6 +1116,13 @@ impl Graph {
                         }
                     }
                 }
+                // 按客户端 AEC 的远端参考：这个客户端上传的音频就是「在本机放出来、
+                // 又被本机麦克风收回去」的那路信号，直接喂给它自己那套 AEC 实例。
+                if let Some(node) = self.aec.get_mut(peer) {
+                    if node.settings.enabled {
+                        node.stage.feed_reference(&rx.frame_buf)?;
+                    }
+                }
                 if let Some(dests) = dests {
                     for idx in &dests.sinks {
                         if let Some(sink) = self.sinks.get_mut(*idx) {
@@ -1027,6 +1200,30 @@ impl Graph {
                             diag.encoded(1, bytes as u64, elapsed, 0);
                         }
                     }
+                    // 按客户端 AEC：每个客户端用**自己的上行音频**作参考、消掉本机麦克风里的
+                    // 回声后再单独编码发回，所以每个客户端一份处理后的帧与一条独立编码流。
+                    if env.capture {
+                        for client in dests.aec_clients.iter().copied() {
+                            let Some(node) = self.aec.get_mut(&client) else {
+                                continue;
+                            };
+                            src.aec_buf.copy_from_slice(&src.frame_buf);
+                            let process_started = Instant::now();
+                            node.stage.process(&mut src.aec_buf, &env.format)?;
+                            let process_ms = process_started.elapsed().as_secs_f64() * 1000.0;
+                            if process_ms > slowest.1 {
+                                slowest = ("aec-client", process_ms);
+                            }
+                            let key = aec_out_key(&src.name, client);
+                            if let Some(out) = self.outs.get_mut(&key) {
+                                let started = Instant::now();
+                                let encoded = out.send_to(&src.aec_buf, client, env.outbound);
+                                let elapsed = started.elapsed();
+                                let bytes = timed!("encode", encoded)?;
+                                diag.encoded(1, bytes as u64, elapsed, 0);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1036,6 +1233,30 @@ impl Graph {
             timed!("playback-write", sink.flush(&env.format, diag))?;
         }
         Ok(slowest)
+    }
+
+    /// 按当前设置（重）建每个客户端的 AEC 实例。
+    ///
+    /// 设置没变就复用（滤波器状态不丢）；开关、实测延迟变了就重建一个（延迟变了旧滤波器
+    /// 的历史对不上，必须重新收敛）；客户端离开就释放它的引擎与缓冲。
+    fn sync_client_aec(
+        &mut self,
+        cfg: &Config,
+        settings: &BTreeMap<ClientId, ClientAecSettings>,
+    ) -> Result<()> {
+        self.aec.retain(|id, _| settings.contains_key(id));
+        for (id, want) in settings {
+            if self
+                .aec
+                .get(id)
+                .map(|node| node.settings == *want)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            self.aec.insert(*id, ClientAecNode::new(cfg, want.clone())?);
+        }
+        Ok(())
     }
 }
 
@@ -1047,16 +1268,8 @@ impl SourceNode {
     /// 打开（或重新打开）采集设备。`capture` 关闭时不调用，设备保持未打开状态。
     fn open(&mut self, cfg: &Config, synthetic: bool) -> Result<()> {
         let format = AudioFormat::new(cfg.session.sample_rate, cfg.session.channels);
-        let processing: Vec<ProcessingConfig> = cfg
-            .routes
-            .iter()
-            .find(|r| r.name == self.name)
-            .map(|r| r.processing.clone())
-            .unwrap_or_default();
-        let reference = open_reference(cfg, &processing, &self.ep, synthetic)?;
         let opened = build_source(&self.ep, format, synthetic, &self.name)?;
         self.source = Some(opened.source);
-        self.reference = reference;
         self.device = opened.device;
         self.is_default = opened.is_default;
         self.state = DeviceState::Ok;
@@ -1066,7 +1279,6 @@ impl SourceNode {
     /// 关掉采集设备（用户停止采集时调用）。
     fn close(&mut self) {
         self.source = None;
-        self.reference = None;
         self.device = None;
         self.state = DeviceState::Idle;
         self.pending.clear();
@@ -1136,21 +1348,6 @@ impl SourceNode {
             source.overflow_samples(),
             source.error_count(),
         );
-        // Feed far-end reference to stages that need it (AEC).
-        if let Some(reference) = self.reference.as_mut() {
-            loop {
-                let n = reference.read(&mut self.ref_buf).unwrap_or_default();
-                if n == 0 {
-                    break;
-                }
-                for stage in self.stages.iter_mut() {
-                    let _ = stage.feed_reference(&self.ref_buf[..n]);
-                }
-                if n < self.ref_buf.len() {
-                    break;
-                }
-            }
-        }
     }
 }
 
@@ -1291,37 +1488,24 @@ fn device_binding_changed(recorded: &str, is_default: bool, devices: &[(String, 
     false
 }
 
-/// Processing chain built for one route, plus the AEC runtime view when the route has AEC.
-type BuiltStages = (Vec<Box<dyn ProcessingStage>>, Option<AecRuntime>);
-
+/// 手写的采集路由处理链。
+///
+/// AEC **不在这里**：回声消除按客户端运行（参考 = 该客户端上行音频、近端 = 本机麦克风），
+/// 由 [`Graph::sync_client_aec`] 为每个客户端单独维护一套实例，路由上的 `aec` 只保留意图。
 fn build_stages(
     cfg: &Config,
     route_name: &str,
     processing: &[ProcessingConfig],
-) -> Result<BuiltStages> {
+) -> Result<Vec<Box<dyn ProcessingStage>>> {
     let format = AudioFormat::new(cfg.session.sample_rate, cfg.session.channels);
     let mut stages: Vec<Box<dyn ProcessingStage>> = Vec::new();
-    let mut aec: Option<AecRuntime> = None;
     for p in processing {
         match p {
             ProcessingConfig::Aec => {
-                validate_aec_format(&format)?;
-                let engine = create_engine(&cfg.aec)?;
-                let telemetry = Arc::new(AecTelemetry::new());
-                let stage = AecStage::with_options(
-                    format,
-                    engine,
-                    cfg.aec.bypass,
-                    cfg.aec.delay_ms,
-                    telemetry.clone(),
-                )?;
-                aec = Some(AecRuntime {
-                    backend: stage.backend_name().to_string(),
-                    algorithmic_latency_ms: stage.algorithmic_latency_ms(),
-                    delay_ms: stage.reference_delay_ms(),
-                    telemetry,
-                });
-                stages.push(Box::new(stage));
+                tracing::debug!(
+                    route = %route_name,
+                    "route-level aec ignored: echo cancellation runs per client"
+                );
             }
             ProcessingConfig::Resample { target_rate } => {
                 if let Some(rate) = target_rate {
@@ -1346,7 +1530,7 @@ fn build_stages(
             }
         }
     }
-    Ok((stages, aec))
+    Ok(stages)
 }
 
 fn adapt_source(source: Box<dyn AudioSource>, format: AudioFormat) -> Result<Box<dyn AudioSource>> {
@@ -1593,66 +1777,6 @@ fn input_device_present(wanted: &str) -> bool {
                 .any(|d| d.name.to_lowercase().contains(&needle))
         })
         .unwrap_or(false)
-}
-
-fn open_reference(
-    cfg: &Config,
-    processing: &[ProcessingConfig],
-    source: &EndpointConfig,
-    synthetic: bool,
-) -> Result<Option<Box<dyn AudioSource>>> {
-    let has_aec = processing
-        .iter()
-        .any(|p| matches!(p, ProcessingConfig::Aec));
-    if !has_aec || synthetic || !cfg.aec.use_loopback_reference {
-        return Ok(None);
-    }
-    if !matches!(source, EndpointConfig::Mic { .. }) {
-        return Ok(None);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        match WasapiLoopbackSource::open_default() {
-            Ok(src) => Ok(Some(Box::new(src))),
-            Err(e) => {
-                tracing::warn!(error = %e, "WASAPI loopback reference unavailable; AEC will run without far-end reference");
-                Ok(None)
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        match micweave_platform::linux_loopback::PipewireMonitorSource::open(None) {
-            Ok(src) => Ok(Some(Box::new(src))),
-            Err(e) => {
-                tracing::warn!(error = %e, "PipeWire monitor reference unavailable; AEC will run without far-end reference");
-                Ok(None)
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let name = micweave_platform::macos::device_name(2);
-        if !input_device_present(&name) {
-            tracing::warn!(
-                device = %name,
-                "BlackHole input device not found; AEC will run without far-end reference"
-            );
-            return Ok(None);
-        }
-        match CpalSource::open_by_name(&name) {
-            Ok(src) => Ok(Some(Box::new(src))),
-            Err(e) => {
-                tracing::warn!(error = %e, "BlackHole reference unavailable; AEC will run without far-end reference");
-                Ok(None)
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        tracing::warn!("system loopback reference capture is not wired for this platform; AEC will run without far-end reference");
-        Ok(None)
-    }
 }
 
 /// An opened endpoint together with the hardware device it resolved to.
@@ -1919,6 +2043,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         .control
         .clone()
         .unwrap_or_else(|| Arc::new(SessionControl::new(opts.capture.clone())));
+    // 配置里的总开关决定「新客户端默认是否启用 AEC」；每个客户端还能在界面上单独改。
+    control.set_aec_default_enabled(cfg.aec.enabled);
 
     let needs_network = cfg.routes.iter().any(|r| {
         matches!(r.source, EndpointConfig::Network) || matches!(r.sink, EndpointConfig::Network)
@@ -1945,16 +2071,13 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         sinks: Vec::new(),
         remotes: BTreeMap::new(),
         outs: BTreeMap::new(),
+        aec: BTreeMap::new(),
         routes: Vec::new(),
     };
     let mut sinks_by_name: HashMap<String, usize> = HashMap::new();
-    let mut aec_runtime: Option<AecRuntime> = None;
     for route in &cfg.routes {
         if !matches!(route.sink, EndpointConfig::Network) {
-            let (stages, route_aec) = build_stages(cfg, &route.name, &route.processing)?;
-            if aec_runtime.is_none() {
-                aec_runtime = route_aec;
-            }
+            let stages = build_stages(cfg, &route.name, &route.processing)?;
             let opened = build_sink(&route.sink, format, opts.synthetic, &route.name)?;
             sinks_by_name.insert(route.name.clone(), graph.sinks.len());
             graph.sinks.push(SinkNode {
@@ -1995,18 +2118,13 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         if src_network {
             sink_idx = sinks_by_name.get(&route.name).copied();
         } else {
-            let (stages, route_aec) = build_stages(cfg, &route.name, &route.processing)?;
-            if aec_runtime.is_none() {
-                aec_runtime = route_aec;
-            }
+            let stages = build_stages(cfg, &route.name, &route.processing)?;
             // 采集关闭时**根本不打开设备**：服务端默认不采集任何东西，等用户手动开启。
             let capture_on = opts.capture.load(Ordering::Relaxed);
             let mut source = None;
-            let mut reference = None;
             let mut device = None;
             let mut is_default = false;
             if capture_on {
-                reference = open_reference(cfg, &route.processing, &route.source, opts.synthetic)?;
                 let opened = build_source(&route.source, format, opts.synthetic, &route.name)?;
                 source = Some(opened.source);
                 device = opened.device;
@@ -2017,12 +2135,11 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 name: route.name.clone(),
                 ep: route.source.clone(),
                 source,
-                reference,
                 stages,
                 pending: Vec::with_capacity(frame_samples * 4),
                 read_buf: vec![0.0; 2048.max(frame_samples)],
-                ref_buf: vec![0.0; 2048.max(frame_samples)],
                 frame_buf: vec![0.0; frame_samples],
+                aec_buf: vec![0.0; frame_samples],
                 frames: 0,
                 samples: 0,
                 underruns: 0,
@@ -2050,59 +2167,6 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             aggregates_remotes: src_network,
         });
     }
-
-    let build_aec_status = || {
-        let stats = aec_runtime
-            .as_ref()
-            .and_then(|rt| rt.telemetry.erle_stats());
-        AecStatus {
-            enabled: cfg.aec.enabled,
-            bypassed: cfg.aec.bypass,
-            backend: match (&aec_runtime, cfg.aec.enabled) {
-                (Some(rt), _) => rt.backend.clone(),
-                (None, true) => "configured (no route uses aec)".into(),
-                (None, false) => "disabled".into(),
-            },
-            algorithmic_latency_ms: aec_runtime
-                .as_ref()
-                .map(|rt| rt.algorithmic_latency_ms)
-                .unwrap_or(0.0),
-            delay_ms: aec_runtime
-                .as_ref()
-                .map(|rt| rt.delay_ms)
-                .unwrap_or(cfg.aec.delay_ms),
-            engine: aec_runtime
-                .as_ref()
-                .and_then(|rt| rt.telemetry.diagnostics()),
-            erle_db: stats.map(|s| s.last_db),
-            erle_min_db: stats.map(|s| s.min_db),
-            erle_max_db: stats.map(|s| s.max_db),
-            erle_mean_db: stats.map(|s| s.mean_db),
-            erle_samples: stats.map(|s| s.samples).unwrap_or(0),
-            reference_level_db: aec_runtime
-                .as_ref()
-                .and_then(|rt| rt.telemetry.reference_level_db()),
-            reference_silent_ratio: aec_runtime
-                .as_ref()
-                .map(|rt| rt.telemetry.reference_silent_ratio())
-                .unwrap_or(0.0),
-            mic_level_db: aec_runtime
-                .as_ref()
-                .and_then(|rt| rt.telemetry.mic_level_db()),
-            reference_seen: aec_runtime
-                .as_ref()
-                .map(|rt| rt.telemetry.reference_seen())
-                .unwrap_or(false),
-            processing: aec_runtime
-                .as_ref()
-                .map(|rt| rt.telemetry.processing())
-                .unwrap_or(false),
-            hops: aec_runtime
-                .as_ref()
-                .map(|rt| rt.telemetry.hops())
-                .unwrap_or(0),
-        }
-    };
 
     let tick_period = Duration::from_millis(2);
     let mut tracker = LatencyTracker::new(16_384);
@@ -2169,14 +2233,6 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             .map(|b| b.clients().into_iter().map(|c| c.id).collect())
             .unwrap_or_default();
         probe.registry_lock(registry_started.elapsed());
-        // 界面改了某个客户端的远端参考延迟：立刻应用到采集侧的 AEC 阶段。
-        if let Some(ms) = control.take_aec_delay_ms() {
-            for node in &mut graph.sources {
-                for stage in &mut node.stages {
-                    let _ = stage.set_reference_delay_ms(ms);
-                }
-            }
-        }
         let version = control.version();
         if version != routing_version || clients != routing_clients {
             let overrides: BTreeMap<(String, String), bool> = control
@@ -2196,7 +2252,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 };
                 match build_sink(&ep, format, opts.synthetic, to) {
                     Ok(opened) => {
-                        let (stages, _) = build_stages(cfg, to, &[])?;
+                        let stages = build_stages(cfg, to, &[])?;
                         sinks_by_name.insert(to.clone(), graph.sinks.len());
                         graph.sinks.push(SinkNode {
                             name: to.clone(),
@@ -2224,13 +2280,29 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             routing = build_routing(&sinks_by_name, effective);
             routing_version = version;
             routing_clients = clients.clone();
+            // 按客户端 AEC：每个客户端一套实例（参考 = 它的上行音频）。
+            let aec_settings: BTreeMap<ClientId, ClientAecSettings> = clients
+                .iter()
+                .map(|id| (*id, control.client_aec(*id)))
+                .collect();
+            graph.sync_client_aec(cfg, &aec_settings)?;
+            // 需要按客户端 AEC 处理的客户端从共享编码流里拆出来：它们各自跑一遍处理链。
+            for dests in routing.local.values_mut() {
+                let aec: BTreeSet<ClientId> = dests
+                    .clients
+                    .iter()
+                    .copied()
+                    .filter(|id| aec_settings.get(id).map(|s| s.enabled).unwrap_or(false))
+                    .collect();
+                for id in &aec {
+                    dests.clients.remove(id);
+                }
+                dests.aec_clients = aec;
+            }
             // 每条需要发往客户端的源都要有自己的编码器（独立流）。
             for (idx, src) in graph.sources.iter().enumerate() {
-                let needed = routing
-                    .local
-                    .get(&src.name)
-                    .map(|d| !d.clients.is_empty())
-                    .unwrap_or(false);
+                let dests = routing.local.get(&src.name);
+                let needed = dests.map(|d| !d.clients.is_empty()).unwrap_or(false);
                 if needed && !graph.outs.contains_key(&src.name) {
                     let out = RemoteOut::new(
                         (idx as u16).saturating_add(1),
@@ -2240,6 +2312,23 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                         cfg.transport.fec,
                     )?;
                     graph.outs.insert(src.name.clone(), out);
+                }
+                // 按客户端 AEC 的流：每个 (源, 客户端) 一条独立编码器（流号也不同）。
+                let aec_clients: Vec<ClientId> = dests
+                    .map(|d| d.aec_clients.iter().copied().collect())
+                    .unwrap_or_default();
+                for client in aec_clients {
+                    let key = aec_out_key(&src.name, client);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = graph.outs.entry(key)
+                    {
+                        slot.insert(RemoteOut::new(
+                            aec_stream_id(client),
+                            format,
+                            cfg.session.frame_ms,
+                            cfg.transport.bitrate_bps,
+                            cfg.transport.fec,
+                        )?);
+                    }
                 }
             }
             for peer in &clients {
@@ -2323,7 +2412,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 started_at_unix,
                 true,
                 rates,
-                &build_aec_status(),
+                &build_aec_status(cfg, &graph),
                 link_state.status(link_sender.as_ref()),
                 pipeline,
             );
@@ -2359,7 +2448,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         started_at_unix,
         false,
         final_rates,
-        &build_aec_status(),
+        &build_aec_status(cfg, &graph),
         link_state.status(link_sender.as_ref()),
         final_pipeline,
     );
@@ -2436,7 +2525,9 @@ fn erle_curve_summary(curve: &[f32]) -> Option<String> {
 /// 一句话结论：回声没消掉时，先看 AEC 有没有在工作，再看参考，最后看 ERLE。
 fn echo_verdict(aec: &AecStatus) -> String {
     if !aec.enabled {
-        return "AEC 未启用：本机外放的声音会原样回到对端，请先勾选「启用 AEC」".into();
+        return "AEC 未启用（没有任何客户端启用）：在「客户端」面板里按客户端勾选「AEC（本客户端）」——\
+                参考信号就是该客户端上传的音频，近端是本机麦克风"
+            .into();
     }
     if aec.bypassed {
         return "AEC 被显式旁路（bypass）：处理链整段跳过，回声不会被抑制".into();
@@ -2483,7 +2574,11 @@ fn echo_verdict(aec: &AecStatus) -> String {
 fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
     let mut actions = Vec::new();
     if !aec.enabled {
-        actions.push("启用 AEC（界面勾选「启用 AEC」），并确认采集路由挂了 `aec` 处理阶段".into());
+        actions.push(
+            "在「客户端」面板里给对应客户端勾选「AEC（本客户端）」：AEC 现在按客户端运行，\
+             参考 = 该客户端上行音频，近端 = 本机麦克风"
+                .into(),
+        );
         return actions;
     }
     if aec.bypassed {
@@ -2620,7 +2715,8 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         None => out.push_str("- 引擎未提供延迟估计（该引擎不做自动对齐）\n"),
     }
     out.push_str(&format!(
-        "- 手填覆盖值（`aec.delay_ms`）：{:.1} ms —— 正常应为 0：延迟由引擎自动估计，手填只在估计失效时兜底\n",
+        "- 初始化延迟（`aec.delay_ms` / 该客户端实测值）：{:.1} ms —— 正常应为 0：延迟由引擎自动估计，\
+         实测值只作为第一个估计之前的起点\n",
         aec.delay_ms
     ));
     out.push_str(&format!(
@@ -2631,12 +2727,46 @@ pub fn diagnostics_markdown(status: &StatusFile) -> String {
         "- 处理进度：{} 个 hop{}；参考是否到达过：{}\n",
         aec.hops,
         if aec.hops == 0 {
-            "（AEC 还没跑起来：对端没放音或本端没在播放）"
+            "（AEC 还没跑起来：对端没送音频，或本机没在采集）"
         } else {
             ""
         },
         if aec.reference_seen { "是" } else { "否" }
     ));
+    if !aec.clients.is_empty() {
+        out.push_str("\n### 每个客户端（各自一套引擎与延迟）\n\n");
+        out.push_str(
+            "每个客户端的参考信号是**它自己上传的音频**，近端是本机麦克风；延迟、滤波器各自独立。\n\n",
+        );
+        for client in &aec.clients {
+            out.push_str(&format!(
+                "- 客户端 #{}：AEC {} · 实测初始延迟 {}（引擎生效 {:.1} ms）· 自动估计 {:.1} ms（置信度 {:.2}，采信 {}/{} 次）· \
+                 ERLE {} · hop {} · 参考{} · 近端采集{}\n",
+                client.id,
+                if client.enabled {
+                    "已启用"
+                } else {
+                    "未启用"
+                },
+                client
+                    .measured_delay_ms
+                    .map(|v| format!("{v:.1} ms"))
+                    .unwrap_or_else(|| "未测".into()),
+                client.applied_delay_ms,
+                client.estimated_delay_ms,
+                client.delay_confidence,
+                client.delay_updates,
+                client.delay_searches,
+                client
+                    .erle_db
+                    .map(|v| format!("{v:.1} dB"))
+                    .unwrap_or_else(|| "无样本".into()),
+                client.hops,
+                if client.reference_seen { "到达" } else { "未到达" },
+                if client.processing { "中" } else { "未在采集" }
+            ));
+        }
+    }
 
     out.push_str("\n## 消回效果（ERLE）\n\n");
     match (aec.erle_db, aec.erle_mean_db) {
@@ -2966,6 +3096,57 @@ fn probe_devices(
         }
     }
     diag.device_probe(started.elapsed());
+}
+
+/// 汇总按客户端 AEC 的运行状态。
+///
+/// 语义变化（0.2.6）：AEC 不再是「会话一条」而是「每个客户端一条」，参考信号是该客户端
+/// 上传的音频。状态里 `aec.clients` 给出每个客户端自己的估计延迟/置信度/ERLE；
+/// 会话级字段保留给「AEC 自检」面板与诊断报告，取第一个启用 AEC 的客户端做主视图，
+/// `hops` 则是所有客户端实例之和。
+fn build_aec_status(cfg: &Config, graph: &Graph) -> AecStatus {
+    let mut clients: Vec<ClientAecStatus> = graph
+        .aec
+        .iter()
+        .map(|(id, node)| node.status(*id))
+        .collect();
+    clients.sort_by_key(|c| c.id);
+    let primary = graph.aec.values().find(|node| node.settings.enabled);
+    let stats = primary.and_then(|node| node.telemetry.erle_stats());
+    AecStatus {
+        enabled: primary.is_some(),
+        bypassed: cfg.aec.bypass,
+        backend: match (primary, cfg.aec.enabled) {
+            (Some(node), _) => node.backend.clone(),
+            (None, true) => "per-client (waiting for a client)".into(),
+            (None, false) => "disabled".into(),
+        },
+        algorithmic_latency_ms: primary.map(|n| n.algorithmic_latency_ms).unwrap_or(0.0),
+        delay_ms: primary
+            .and_then(|n| n.settings.delay_ms)
+            .unwrap_or(cfg.aec.delay_ms),
+        engine: primary.and_then(|n| n.telemetry.diagnostics()),
+        erle_db: stats.map(|s| s.last_db),
+        erle_min_db: stats.map(|s| s.min_db),
+        erle_max_db: stats.map(|s| s.max_db),
+        erle_mean_db: stats.map(|s| s.mean_db),
+        erle_samples: stats.map(|s| s.samples).unwrap_or(0),
+        reference_level_db: primary.and_then(|n| n.telemetry.reference_level_db()),
+        reference_silent_ratio: primary
+            .map(|n| n.telemetry.reference_silent_ratio())
+            .unwrap_or(0.0),
+        mic_level_db: primary.and_then(|n| n.telemetry.mic_level_db()),
+        reference_seen: graph
+            .aec
+            .values()
+            .any(|n| n.settings.enabled && n.telemetry.reference_seen()),
+        processing: graph
+            .aec
+            .values()
+            .any(|n| n.settings.enabled && n.telemetry.processing()),
+        hops: graph.aec.values().map(|n| n.telemetry.hops()).sum(),
+        clients,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3441,9 +3622,19 @@ impl SessionHandle {
         self.status.lock().ok().map(|s| s.clone())
     }
 
-    /// 运行时改远端参考延迟（界面上按客户端一行一个值，切换时调用）。
-    pub fn set_aec_delay(&self, ms: f64) {
-        self.control.set_aec_delay_ms(ms);
+    /// 开关某个客户端的 AEC（参考 = 该客户端上行音频，近端 = 本机麦克风）。
+    pub fn set_client_aec(&self, client: ClientId, enabled: bool) {
+        self.control.set_client_aec(client, enabled);
+    }
+
+    /// 把「测试回声」的实测值作为该客户端 AEC 的初始参考延迟（下一次路由同步时生效）。
+    pub fn set_client_aec_delay(&self, client: ClientId, ms: f64) {
+        self.control.set_client_aec_delay(client, ms);
+    }
+
+    /// 某个客户端当前的 AEC 设置（界面据此渲染每行的开关）。
+    pub fn client_aec(&self, client: ClientId) -> ClientAecSettings {
+        self.control.client_aec(client)
     }
 
     pub fn status_json(&self) -> String {
@@ -3553,12 +3744,11 @@ mod tests {
             name: "dump".into(),
             ep: EndpointConfig::Mic { device: None },
             source: Some(Box::new(source)),
-            reference: None,
             stages: Vec::new(),
             pending: Vec::new(),
             read_buf: vec![0.0; 2048.max(frame_samples)],
-            ref_buf: vec![0.0; 2048.max(frame_samples)],
             frame_buf: vec![0.0; frame_samples],
+            aec_buf: vec![0.0; frame_samples],
             frames: 0,
             samples: 0,
             underruns: 0,
@@ -3594,12 +3784,11 @@ mod tests {
             name: "deep".into(),
             ep: EndpointConfig::Mic { device: None },
             source: Some(Box::new(source)),
-            reference: None,
             stages: Vec::new(),
             pending: Vec::new(),
             read_buf: vec![0.0; 2048.max(frame_samples)],
-            ref_buf: vec![0.0; 2048.max(frame_samples)],
             frame_buf: vec![0.0; frame_samples],
+            aec_buf: vec![0.0; frame_samples],
             frames: 0,
             samples: 0,
             underruns: 0,
@@ -3676,6 +3865,23 @@ mod tests {
                 reference_seen: true,
                 processing: true,
                 hops: 640,
+                clients: vec![ClientAecStatus {
+                    id: 1,
+                    enabled: true,
+                    measured_delay_ms: Some(120.0),
+                    applied_delay_ms: 120.0,
+                    estimated_delay_ms: 121.5,
+                    delay_confidence: 0.82,
+                    delay_updates: 6,
+                    delay_searches: 9,
+                    processing: true,
+                    reference_seen: true,
+                    hops: 640,
+                    erle_db: Some(18.0),
+                    reference_level_db: Some(-21.0),
+                    reference_silent_ratio: 0.12,
+                    mic_level_db: Some(-34.0),
+                }],
             },
             forwards: Vec::new(),
             link_test: None,

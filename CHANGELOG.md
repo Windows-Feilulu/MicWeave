@@ -1,6 +1,71 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.5**。
+本项目遵循语义化版本；当前为 **0.2.6**。
+
+## [0.2.6] — 2027-01-01
+
+三个真问题：先启动的服务端看不到「后来才连上」的客户端；AEC 永远显示「尚未估计」且
+完全不消回声；AEC 的作用域从「会话一条」改成「每个客户端一条」。
+
+### 服务端先启动、客户端后连接：客户端在界面上不可见
+
+根因（`crates/micweave-engine/src/network.rs`）：`listen` 角色在 `spawn_network_bridge`
+里先卡在 `UdpEndpoint::accept_as` 上等**第一个** `Hello`，调用方用
+`init_rx.recv_timeout(10s)` 等它。于是：
+
+* 服务端启动后 10 s 内没人来连 → `Error::Timeout` → 会话线程直接返回 `Err`，状态文件
+  再也不会刷新，界面永远停在初始状态（`network = null`，横幅显示「正在监听」）；
+* 手机在这之后再连也没人在收包（会话线程已经没了），所以只有「重启服务端 + 立刻重连」才好。
+
+现在 `listen` 一 bind 成功就返回（先让界面拿到监听地址），握手统一交给主循环里本来就有的
+`FrameType::Hello` 分支处理，任何时刻到达的客户端都会被登记。回归测试
+`listener_reports_its_address_before_any_client_connects` 覆盖：无客户端时状态里就有监听
+地址；1.3 s 后才连上的客户端仍进入 `network.clients` 并收到音频。
+
+### AEC 永远「尚未估计」、完全没效果
+
+根因（旧实现）：AEC 只作为**采集路由上的一个会话级 stage**存在，远端参考来自
+`open_reference()` = 系统回环（WASAPI loopback / PipeWire monitor / BlackHole）。
+真正会形成回声的那路信号——**对端上传、本机外放**的音频——根本没有进 AEC；对端音频只走
+`remote:N → 本机设备` 这条路。加上参考取的是「系统默认输出设备的回环」，与实际外放设备
+不一致时参考还可能是静音，于是 `hops = 0`、`reference_seen = false`，界面永远停在
+「尚未估计」。
+
+### AEC 改为按客户端（架构变更）
+
+* 引擎为**每个客户端**维护一套 `ClientAecNode`（独立引擎、滤波器、延迟与遥测）：
+  参考 = 该客户端上传的音频（解码后直接 `feed_reference`），近端 = 本机麦克风，
+  输出 = 消回声后按客户端单独编码发回（独立流号 `0x2000 + client`，互不干扰）。
+* `SessionControl` 新增按客户端的设置（`ClientAecSettings{enabled, delay_ms}`）：
+  `aec.enabled` 只是新客户端的默认开关，界面可按客户端单独开关。
+* 状态/诊断：`AecStatus` 新增 `clients: Vec<ClientAecStatus>`（每客户端的实测初始延迟、
+  引擎实际生效延迟、自动估计延迟与置信度、ERLE、hop 数、参考电平/静音占比、近端电平），
+  诊断报告新增「每个客户端」小节，会话级字段改为「第一个启用 AEC 的客户端」的汇总视图。
+* 界面：客户端面板每行变成「启用 AEC + 本机设备（该客户端声音外放的位置）+ 自动估计延迟/
+  置信度/ERLE + 处理 hop 数」，未估计时直接给出原因（对端没送音频 / 本机没在采集），
+  不再只有一句「尚未估计」。
+* 「测试回声」的实测值现在**作为该客户端 AEC 的初始延迟下发**（`SessionHandle::
+  set_client_aec_delay` → 重建该客户端的 AEC 并套用延迟），界面上标注「已作为该客户端 AEC
+  的初始延迟」；`applied_delay_ms` 可核对引擎里实际生效的值。
+* 移除路由级 `aec` 处理阶段与 `aec.use_loopback_reference`：前者不再是 AEC 的落点，
+  后者已无意义（系统回环不再作为参考）。**这是一处破坏性配置变更**：旧配置里带
+  `use_loopback_reference` 会因 `deny_unknown_fields` 报错，删掉该行即可。
+* 多客户端 CPU 预算：PFDAF 单实例 16 ms hop 约 0.057 ms（p95），48 kHz 会话每 20 ms 帧需要
+  1–2 个 hop，即单客户端约 0.1 ms/帧；N 个客户端 ≈ N ×，10 个客户端仍不到 1 ms/帧（约
+  1% 单核），上限由内存决定（约 150 KB/客户端，含环形缓冲）。参考全静音时 stage 整段透传，
+  不产生 NLSP 算力。
+
+### 验证
+
+* 新增集成测试：`listener_reports_its_address_before_any_client_connects`、
+  `aec_runs_per_client_with_the_client_uplink_as_reference`（同时覆盖「实测值 → 引擎初始
+  延迟」与「按客户端开关」）。
+* `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace --all-targets -- --test-threads=2`、`cargo doc` 全绿。
+* **真机与界面操作未验证**：Windows GUI 与 Android APK 只做了构建与元数据校验，没有真机
+  通话与点选验证。产物：`dist/windows/micweave-gui.exe`（7.56 MB，PE subsystem=2）、
+  `dist/android/micweave-0.2.6-release.apk`（8.86 MB，`versionCode 8` / `versionName 0.2.6`，
+  v2 方案 true）。
 
 ## [0.2.5] — 2027-01-01
 

@@ -152,11 +152,43 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("diag_export_ok", "诊断报告已写入", "Diagnostics report written to"),
     ("diag_export_failed", "导出诊断报告失败：", "Failed to export diagnostics:"),
     ("echo_cancellation", "回声消除", "Echo cancellation"),
-    ("enable_aec", "启用 AEC（远端参考信号）", "Enable AEC (far-end reference)"),
+    (
+        "enable_aec",
+        "默认对客户端启用 AEC",
+        "Enable AEC for clients by default",
+    ),
+    ("aec_on", "已启用", "on"),
+    ("aec_off", "未启用", "off"),
+    (
+        "client_aec_toggle",
+        "AEC（本客户端）",
+        "AEC (this client)",
+    ),
+    (
+        "client_aec_off",
+        "该客户端未启用 AEC：对端会听到自己的回声",
+        "AEC is off for this client: the peer hears its own echo",
+    ),
+    (
+        "client_aec_waiting_reference",
+        "尚未估计：对端还没往本机送声音（AEC 的参考就是该客户端上传的音频）",
+        "not estimated yet: the client has not sent audio (its uplink is the AEC reference)",
+    ),
+    (
+        "client_aec_waiting_mic",
+        "尚未估计：本机没在采集（点「开始采集」，AEC 的近端是本机麦克风）",
+        "not estimated yet: local capture is off (press \"Start capture\"; the near end is the local microphone)",
+    ),
+    (
+        "aec_initial_delay_applied",
+        "已作为该客户端 AEC 的初始延迟",
+        "applied as this client's initial AEC delay",
+    ),
+    ("aec_processed_hops", "已处理 hop", "processed hops"),
     (
         "aec_engine_hint",
-        "引擎：内置 PFDAF（分区块频域自适应滤波，纯 CPU）。参考延迟与滤波器系数由引擎自动学习，无需手填。",
-        "Engine: built-in PFDAF (partitioned-block frequency-domain filter, pure CPU). The reference delay and filter coefficients are learned automatically; nothing to fill in.",
+        "AEC 按客户端运行：每个客户端用**它自己上传的音频**作远端参考，消掉本机麦克风里的回声，延迟与滤波器各自独立。这里只是新客户端的默认开关，单个客户端可在「客户端」面板里单独开关。引擎固定为内置 PFDAF（纯 CPU），延迟自动估计。",
+        "AEC runs per client: each client's own uplink audio is its far-end reference, cancelled out of the local microphone, with independent delay and filter. This switch is only the default for new clients; each client can be toggled in the Clients panel. The engine is the built-in PFDAF (pure CPU) with automatic delay estimation.",
     ),
     (
         "far_end_delay",

@@ -23,8 +23,7 @@ use eframe::egui;
 use i18n::{t, Lang};
 use micweave_audio::DeviceInfo;
 use micweave_core::{
-    AecConfig, Config, EndpointConfig, ProcessingConfig, RouteConfig, SessionConfig,
-    TransportConfig, TransportRole,
+    AecConfig, Config, EndpointConfig, RouteConfig, SessionConfig, TransportConfig, TransportRole,
 };
 use micweave_engine::{
     AecStatus, CalibrationOptions, CalibrationReport, ClientId, ClientStatus, ForwardEdge,
@@ -457,15 +456,14 @@ impl App {
             ..AecConfig::default()
         };
         let source = self.selected_capture();
-        let mut capture = RouteConfig {
+        let capture = RouteConfig {
             name: CAPTURE_ROUTE.into(),
             source,
+            // AEC 不在路由上：它按客户端运行（参考 = 该客户端上行音频，近端 = 本机麦克风），
+            // 每个客户端在「客户端」面板里单独开关，`aec.enabled` 只是新客户端的默认值。
             processing: Vec::new(),
             sink: EndpointConfig::Network,
         };
-        if self.aec_enabled {
-            capture.processing.push(ProcessingConfig::Aec);
-        }
         let playback = RouteConfig {
             name: PLAYBACK_ROUTE.into(),
             source: EndpointConfig::Network,
@@ -725,13 +723,17 @@ impl App {
         match rx.try_recv() {
             Ok(Ok(report)) => {
                 self.echo_results.insert(client, report.delay_ms);
-                // 回声测试只做「测量」：参考延迟由 AEC 引擎自动估计，结果与自动估计值
-                // 对不上时才需要人工排查（见诊断报告的建议动作）。
+                // 「测试回声」的实测值现在**直接作为该客户端 AEC 的初始延迟**下发：
+                // 每个客户端的回声路径不同，这个值只对它自己有效。
+                if let Some(handle) = self.session.as_ref() {
+                    handle.set_client_aec_delay(client, report.delay_ms);
+                }
                 self.calibration_note = Some(format!(
-                    "{} #{} {:.1} ms · {} {} · {} {:.2} ms · {} {:.2} · {} {:.0}% · {} {:.2}\n{}",
+                    "{} #{} {:.1} ms → {} · {} {} · {} {:.2} ms · {} {:.2} · {} {:.0}% · {} {:.2}\n{}",
                     self.s("echo_result"),
                     client,
                     report.delay_ms,
+                    self.s("aec_initial_delay_applied"),
                     report.rounds_taken,
                     self.s("rounds_avg"),
                     self.s("spread"),
@@ -749,7 +751,7 @@ impl App {
                     self.s("echo_result"),
                     client,
                     report.delay_ms,
-                    self.s("aec_delay_auto_no_input")
+                    self.s("aec_initial_delay_applied")
                 ));
                 self.calibration = None;
             }
@@ -1027,35 +1029,93 @@ impl App {
                     });
             });
             if chosen != current {
-                pending.push((from, chosen));
+                pending.push((from.clone(), chosen));
             }
-            // 回声测试：每个客户端一个按钮 + 该次测试用的输出设备（每个客户端的回声
-            // 路径不同，延迟也各不相同，所以结果按客户端分别显示）。
-            let mut echo_start: Option<ClientId> = None;
-            let mut echo_device_change: Option<(ClientId, usize)> = None;
+            // ---- 按客户端 AEC：开关 + 本机设备 + 自动估计延迟 + ERLE ----
+            let aec_status = aec.clients.iter().find(|c| c.id == client.id);
+            let mut aec_on = aec_status.map(|c| c.enabled).unwrap_or(false);
             ui.horizontal_wrapped(|ui| {
-                ui.label(self.s("echo_device"));
+                let toggled = ui
+                    .checkbox(&mut aec_on, self.s("client_aec_toggle"))
+                    .changed();
+                if toggled {
+                    if let Some(handle) = self.session.as_ref() {
+                        handle.set_client_aec(client.id, aec_on);
+                    }
+                }
+                // 本机设备：该客户端的音频在这里外放（也是 AEC 形成回声路径的地方）。
                 let current_idx = self
                     .echo_device
                     .get(&client.id)
                     .copied()
                     .unwrap_or(self.output_sel);
-                let device_label = self
+                let device_text = self
                     .outputs
                     .get(current_idx)
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| self.s("no_output_device"));
                 let mut idx = current_idx;
                 egui::ComboBox::from_id_salt(format!("echo-dev-{}", client.id))
-                    .selected_text(device_label)
+                    .selected_text(device_text)
                     .show_ui(ui, |ui| {
                         for (i, device) in self.outputs.iter().enumerate() {
                             ui.selectable_value(&mut idx, i, &device.name);
                         }
                     });
                 if idx != current_idx {
-                    echo_device_change = Some((client.id, idx));
+                    self.echo_device.insert(client.id, idx);
+                    // 选完设备就把这路声音定向到它：AEC 的参考信号必须真的外放才成立。
+                    if let Some(device) = self.outputs.get(idx).map(|d| d.name.clone()) {
+                        pending.push((from.clone(), DestChoice::Speaker(device)));
+                    }
                 }
+            });
+            // 状态行：为什么还没估计 / 估计值 + ERLE。
+            ui.horizontal_wrapped(|ui| match aec_status {
+                Some(st) if st.enabled => {
+                    if st.hops == 0 {
+                        // 分两种真实情况给出可操作的提示，而不是一句「尚未估计」。
+                        let reason = if !st.reference_seen {
+                            self.s("client_aec_waiting_reference")
+                        } else {
+                            self.s("client_aec_waiting_mic")
+                        };
+                        ui.colored_label(COLOR_HINT, reason);
+                    } else {
+                        ui.colored_label(
+                            COLOR_OK,
+                            format!(
+                                "{} {:.1} ms · {} {:.2} · ERLE {}",
+                                self.s("far_end_delay"),
+                                st.estimated_delay_ms,
+                                self.s("confidence"),
+                                st.delay_confidence,
+                                st.erle_db
+                                    .map(|v| format!("{v:.1} dB"))
+                                    .unwrap_or_else(|| "n/a".into())
+                            ),
+                        );
+                    }
+                    if let Some(measured) = st.measured_delay_ms {
+                        ui.colored_label(
+                            COLOR_HINT,
+                            format!(
+                                "{} {:.1} ms（{}）",
+                                self.s("echo_result"),
+                                measured,
+                                self.s("aec_initial_delay_applied")
+                            ),
+                        );
+                    }
+                    ui.label(format!("{} {}", self.s("aec_processed_hops"), st.hops));
+                }
+                _ => {
+                    ui.colored_label(COLOR_HINT, self.s("client_aec_off"));
+                }
+            });
+            // 回声测试：每个客户端一个按钮（每个客户端的回声路径不同，延迟也各不相同）。
+            let mut echo_start: Option<ClientId> = None;
+            ui.horizontal_wrapped(|ui| {
                 let busy = self.calibration.is_some();
                 let can_test = !busy && self.peer_capturing();
                 if ui
@@ -1075,32 +1135,9 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            if let Some((id, idx)) = echo_device_change {
-                self.echo_device.insert(id, idx);
-            }
             if let Some(id) = echo_start {
                 self.start_calibration(id);
             }
-            // 参考延迟由 AEC 引擎自动估计，这里只显示结果（不需要也不允许手工填写）。
-            ui.horizontal(|ui| {
-                ui.label(self.s("far_end_delay"));
-                match aec.engine.as_ref() {
-                    Some(engine) => {
-                        ui.colored_label(
-                            COLOR_OK,
-                            format!(
-                                "{:.1} ms · {} {:.2}",
-                                engine.estimated_delay_ms,
-                                self.s("confidence"),
-                                engine.delay_confidence
-                            ),
-                        );
-                    }
-                    None => {
-                        ui.colored_label(COLOR_HINT, self.s("aec_delay_auto_pending").to_string());
-                    }
-                }
-            });
         }
         for (from, choice) in pending {
             self.apply_destination(edges, &from, &choice);
@@ -1272,6 +1309,35 @@ impl App {
                 .map(|v| format!("{v:.1} dB"))
                 .unwrap_or_else(|| "n/a".into())
         ));
+        // 每个客户端一套 AEC（参考 = 它的上行音频）：这里逐条列出，谁没跑、为什么没跑一目了然。
+        for client in &aec.clients {
+            let state = if client.enabled {
+                self.s("aec_on")
+            } else {
+                self.s("aec_off")
+            };
+            let measured = client
+                .measured_delay_ms
+                .map(|v| format!("{v:.1} ms"))
+                .unwrap_or_else(|| "-".into());
+            ui.label(format!(
+                "#{} · {} {} · {} {} · {} {:.1} ms ({:.2}) · ERLE {} · {} {}",
+                client.id,
+                self.s("echo_cancellation"),
+                state,
+                self.s("echo_result"),
+                measured,
+                self.s("aec_est_delay"),
+                client.estimated_delay_ms,
+                client.delay_confidence,
+                client
+                    .erle_db
+                    .map(|v| format!("{v:.1} dB"))
+                    .unwrap_or_else(|| "n/a".into()),
+                self.s("aec_processed_hops"),
+                client.hops
+            ));
+        }
         match aec.engine.as_ref() {
             Some(engine) => {
                 ui.label(format!(

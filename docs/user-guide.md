@@ -358,17 +358,16 @@ keepalive_ms = 1000
 shared_key = "至少八个字符"   # 可选；为空则不做握手鉴权
 
 [aec]
-enabled = true
+enabled = true           # 新客户端默认是否启用 AEC（每个客户端可在界面上单独开关）
 # backend / model_path 只对 LocalVQE 有效；缺省（省略 model_path）用内置 PFDAF（纯 CPU）
 model_path = "/opt/localvqe/v1.4-aec"
 bypass = false
-use_loopback_reference = true
-delay_ms = 0.0           # 手填覆盖值，正常保持 0：参考延迟由引擎自动估计
+delay_ms = 0.0           # 初始延迟，正常保持 0：参考延迟由引擎自动估计（界面的「测试回声」会按客户端写回实测值）
 
 [[routes]]
 name = "mic-to-virtual"
 source = { kind = "mic" }
-processing = [ { kind = "aec" }, { kind = "resample", target_rate = 16000 } ]
+processing = [ { kind = "resample", target_rate = 16000 } ]
 sink = { kind = "virtual_mic" }
 
 [[routes]]
@@ -413,16 +412,22 @@ sink = { kind = "speaker" }
 
 ## 5. AEC 使用建议
 
-- 只有采集类路由（`mic` / `loopback`）会插入 AEC。
-- far-end reference 默认从系统 loopback 自动获取（`use_loopback_reference = true`，
-  桌面端有效）。
+- AEC **按客户端**运行：参考信号就是**该客户端上传的音频**，近端是本机麦克风，输出按客户端
+  单独编码发回。因此每个客户端都有自己的延迟估计、滤波器与 ERLE，互不影响。
+- 界面在「客户端」面板里每客户端一行：勾选「AEC（本客户端）」、选本机设备（该客户端声音
+  外放的位置）、看自动估计延迟/置信度/ERLE。`aec.enabled` 只是新客户端的默认值。
+- 想消掉「对端听到自己的回声」必须满足两点：**本机在采集**（点「开始采集」）且**该客户端的
+  声音真的在本机外放**（去向选具体设备，而不是「不转发」或虚拟声卡）。
+- 路由上的 `processing = [ { kind = "aec" } ]` 不再是 AEC 的落点（保留只为兼容旧配置，
+  不会插处理阶段），`aec.use_loopback_reference` 已移除。
 - 关闭 AEC 最快的方式是 `--config` 中设 `bypass = true`，无需改动路由。
 - 默认引擎 PFDAF 覆盖 **192 ms** 回声尾巴（12 × 16 ms），并**自动估计参考-麦克风延迟**，
-  正常不需要手填 `aec.delay_ms`；只有自动估计在你那台设备上持续失效时才把它当后备覆盖值。
+  正常不需要手填 `aec.delay_ms`；「测试回声」的实测值会作为该客户端的初始延迟下发。
 - 低端 CPU 上先跑 `micweave aec bench`，确认 p95 在 16 ms 以内（Windows release 实测
-  p50 0.047 ms / p95 0.057 ms / p99 2.32 ms，实时倍数约 191×）。
-- 想量化效果就导出「AEC 自检报告」：ERLE 曲线是否随时间抬高、双讲占比、参考削波占比、
-  自动估计延迟的置信度都在里面，报告末尾给出结论与建议动作。
+  p50 0.047 ms / p95 0.057 ms / p99 2.32 ms，实时倍数约 191×）。多客户端时按 N 倍估算
+  （10 个客户端仍在 1 ms/帧以内），每客户端约 150 KB 常驻内存。
+- 想量化效果就导出「AEC 自检报告」：报告按客户端列出自动估计延迟与置信度、ERLE、参考
+  削波占比，并给出结论与建议动作。
 
 ## 6. 状态文件字段
 

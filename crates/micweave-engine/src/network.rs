@@ -356,28 +356,13 @@ pub fn spawn_network_bridge(
                             );
                         }
                     }
-                    _ => loop {
-                        tokio::select! {
-                            res = endpoint.accept_as(key.as_deref(), next_id) => match res {
-                                Ok((peer, name)) => {
-                                    if let Ok(mut guard) = thread_registry.lock() {
-                                        guard.insert(next_id, ClientRecord::new(next_id, peer, name));
-                                    }
-                                    next_id = next_id.wrapping_add(1).max(1);
-                                    break;
-                                }
-                                Err(e) => {
-                                    let _ = init_tx.send(Err(e));
-                                    return;
-                                }
-                            },
-                            _ = watchdog.tick() => {
-                                if net_stop.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                            }
-                        }
-                    },
+                    _ => {
+                        // 服务端必须**先 bind 成功就返回**，不能等第一个客户端握手：
+                        // 以前的实现卡在 `accept_as` 上，调用方 10 s 超时后整个会话线程直接结束，
+                        // 界面却还停在「正在监听」——客户端之后再连上也没人收包，只能重启服务端。
+                        // 现在握手统一由下面的主循环处理（它本来就能接每一个 `Hello`），
+                        // 服务端从启动那一刻起就能在任意时刻接受客户端。
+                    }
                 }
                 if init_tx.send(Ok((local, role.as_str(), self_id))).is_err() {
                     return;

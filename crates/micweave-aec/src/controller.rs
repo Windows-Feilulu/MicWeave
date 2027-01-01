@@ -349,7 +349,6 @@ mod tests {
             backend: AecBackend::Cuda,
             model_path: Some("C:/nonexistent/localvqe".into()),
             bypass: false,
-            use_loopback_reference: true,
             delay_ms: 0.0,
         };
         let engine = create_engine(&cfg).unwrap();

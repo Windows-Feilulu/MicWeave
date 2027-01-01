@@ -601,14 +601,148 @@ fn aec_bypass_keeps_audio_flowing() {
         control: None,
     })
     .unwrap();
-    assert!(report.aec.enabled);
+    // AEC 现在按客户端运行：本用例没有网络、没有客户端，所以不存在任何 AEC 实例
+    // （`enabled = false`），采集到扬声器这条本地链路必须照常出音频。
+    // AEC 本身的行为由 `aec_runs_per_client_with_the_client_uplink_as_reference` 覆盖。
+    assert!(
+        !report.aec.enabled,
+        "no client ⇒ no per-client AEC instance"
+    );
+    assert!(report.aec.clients.is_empty());
     assert!(report.aec.bypassed);
     assert!(
         report.routes[0].frames >= 10,
-        "bypassed AEC route produced {} frames",
+        "route with aec/bypass produced {} frames",
         report.routes[0].frames
     );
     assert_eq!(report.routes[0].underruns, 0);
+}
+
+/// **问题 1 的回归测试（首次连接可见性）**：服务端先启动、客户端晚到。
+///
+/// 旧实现里会话线程卡在 `UdpEndpoint::accept_as` 上等第一个 `Hello`，调用方 10 s 超时后
+/// 整条会话直接结束，状态永远停在初始值（`network = None`）：界面看着像「正在监听」，
+/// 客户端之后再连上也没有任何人在收包，只能重启服务端再让它「刚好」接住握手。
+///
+/// 这里断言两件事：
+/// 1. **没有任何客户端时**，服务端状态里就必须有监听地址（bind 成功即返回）；
+/// 2. 客户端晚到（1.3 s 后）仍能被登记进 `network.clients` 并收到音频。
+#[test]
+fn listener_reports_its_address_before_any_client_connects() {
+    let port = free_udp_port();
+    let server =
+        SessionHandle::spawn(synthetic_options(listener_config(port, None, "early-bind"))).unwrap();
+    // 状态每秒写一次，等一次刷新。
+    std::thread::sleep(Duration::from_millis(1_300));
+
+    let live = server.status().expect("server status");
+    let net = live
+        .network
+        .expect("listener must publish its address before the first client");
+    assert_eq!(net.clients.len(), 0, "no client has connected yet");
+    assert!(
+        net.local_addr.ends_with(&port.to_string()),
+        "listener address {} does not carry port {port}",
+        net.local_addr
+    );
+    assert!(
+        server.last_error().is_none(),
+        "listener failed before the client arrived: {:?}",
+        server.last_error()
+    );
+
+    // 客户端晚到：仍然必须被接住。
+    let client =
+        SessionHandle::spawn(synthetic_options(sender_config(port, None, "early-late"))).unwrap();
+    std::thread::sleep(Duration::from_millis(1_600));
+    let net = server
+        .status()
+        .expect("server status")
+        .network
+        .expect("server bridge");
+    assert_eq!(
+        net.clients.len(),
+        1,
+        "late client missing from the server client list: {:?}",
+        net.clients
+    );
+    assert!(
+        net.clients[0].rx_frames > 5,
+        "late client sent {} frames",
+        net.clients[0].rx_frames
+    );
+
+    client.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
+
+/// **问题 2/3 的回归测试（AEC 按客户端）**：服务端启用 AEC 并采集，客户端持续发音频，
+/// 断言服务端为「这个客户端」建了 AEC 实例、参考来自它自己的上行音频、并且真的跑起来了。
+///
+/// 旧实现把 AEC 挂在采集路由上、参考取系统回环：状态里只有一个会话级实例，
+/// 对端音频这条真正会形成回声的信号根本没进 AEC，于是永远是「尚未估计」。
+#[test]
+fn aec_runs_per_client_with_the_client_uplink_as_reference() {
+    let port = free_udp_port();
+    let mut cfg = duplex_server_config(port, "aec-per-client");
+    cfg.aec.enabled = true;
+    let server = SessionHandle::spawn(synthetic_options(cfg)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let client =
+        SessionHandle::spawn(synthetic_options(sender_config(port, None, "aec-client"))).unwrap();
+    // 采集 + 参考都要跑满 1 s 以上，引擎才有机会搜索延迟。
+    std::thread::sleep(Duration::from_millis(2_400));
+
+    let live = server.status().expect("server status");
+    let aec = &live.aec;
+    assert!(aec.enabled, "per-client AEC not enabled: {aec:?}");
+    assert_eq!(aec.clients.len(), 1, "expected one client AEC: {aec:?}");
+    let per_client = &aec.clients[0];
+    assert!(per_client.enabled);
+    assert!(
+        per_client.reference_seen,
+        "client uplink never reached the AEC reference: {per_client:?}"
+    );
+    assert!(
+        per_client.hops > 0,
+        "AEC never processed a hop: {per_client:?}"
+    );
+    assert!(
+        per_client.erle_db.is_some(),
+        "no ERLE produced: {per_client:?}"
+    );
+
+    // 「测试回声」的实测值必须作为该客户端 AEC 的**初始延迟**真的下发给引擎
+    // （不是只显示一下）：`applied_delay_ms` 读的是引擎里实际生效的延迟。
+    let id = per_client.id;
+    server.set_client_aec_delay(id, 120.0);
+    std::thread::sleep(Duration::from_millis(1_300));
+    let with_delay = server.status().expect("server status").aec;
+    let entry = with_delay
+        .clients
+        .iter()
+        .find(|c| c.id == id)
+        .expect("client entry");
+    assert_eq!(entry.measured_delay_ms, Some(120.0));
+    assert!(
+        (entry.applied_delay_ms - 120.0).abs() < 0.5,
+        "measured delay never reached the engine: {entry:?}"
+    );
+
+    // 关掉这个客户端的 AEC：状态必须立刻反映，且不再报 ERLE。
+    server.set_client_aec(id, false);
+    std::thread::sleep(Duration::from_millis(1_300));
+    let off = server.status().expect("server status").aec;
+    let entry = off
+        .clients
+        .iter()
+        .find(|c| c.id == id)
+        .expect("client entry kept while disabled");
+    assert!(!entry.enabled, "AEC still enabled after toggle: {entry:?}");
+    assert!(!off.enabled, "no client has AEC on: {off:?}");
+
+    client.shutdown().unwrap();
+    server.shutdown().unwrap();
 }
 
 #[test]

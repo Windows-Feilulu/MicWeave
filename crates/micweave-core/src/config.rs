@@ -105,9 +105,7 @@ pub struct AecConfig {
     pub model_path: Option<String>,
     /// When true, the stage passes audio through unmodified.
     pub bypass: bool,
-    /// Acquire far-end reference from system loopback automatically (desktop only).
-    pub use_loopback_reference: bool,
-    /// 手填的参考延迟覆盖值（毫秒），只作为自动估计前的起点/后备。
+    /// 「测试回声」实测的参考延迟（毫秒），只作为自动估计前的起点/后备。
     ///
     /// 正常应为 0：外放 → 麦克风的时间差由引擎（PFDAF）用 GCC-PHAT 自动估计并跟踪。
     /// 只有当自动估计在特定环境里持续失效时才需要手工指定。
@@ -210,7 +208,6 @@ impl Default for AecConfig {
             backend: AecBackend::Cpu,
             model_path: None,
             bypass: false,
-            use_loopback_reference: true,
             delay_ms: 0.0,
         }
     }
