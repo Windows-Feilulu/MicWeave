@@ -177,7 +177,7 @@ pub struct AecStatus {
     pub algorithmic_latency_ms: f64,
     /// 手填的参考延迟覆盖值（`aec.delay_ms`）。
     ///
-    /// 正常应为 0：参考-麦克风时间差由引擎自动估计（见 [`Self::engine`]）。这个值只在
+    /// 正常应为 0：参考-近端时间差由引擎自动估计（见 [`Self::engine`]）。这个值只在
     /// 自动估计失效时作为后备，等于「先手动把参考推后多少毫秒」。
     pub delay_ms: f64,
     /// 引擎级诊断快照：自动估计的延迟、ERLE 曲线、双讲/削波指标、滤波器尾巴。
@@ -202,17 +202,17 @@ pub struct AecStatus {
     pub reference_level_db: Option<f32>,
     /// 整段平均的远端参考电平（dBFS，按能量累加，不是取最后一帧）。
     ///
-    /// 「参考-麦克风电平差」这种结论必须用整段平均：最后一帧可能正好落在静音间隙里，
+    /// 「参考-近端电平差」这种结论必须用整段平均：最后一帧可能正好落在静音间隙里，
     /// 直接相减得到的是「两个随机时刻的电平差」，不是回声路径的增益差。
     #[serde(default)]
     pub reference_mean_level_db: Option<f32>,
     /// 参考信号里全静音帧的占比（0..=1）。接近 1 说明对端根本在放空。
     #[serde(default)]
     pub reference_silent_ratio: f64,
-    /// 最近一帧麦克风电平（dBFS，进 AEC 之前）。
+    /// 最近一帧近端电平（dBFS，客户端上行，进 AEC 之前）。
     #[serde(default)]
     pub mic_level_db: Option<f32>,
-    /// 整段平均的麦克风电平（dBFS，进 AEC 之前，按能量累加）。
+    /// 整段平均的近端电平（dBFS，客户端上行，进 AEC 之前，按能量累加）。
     #[serde(default)]
     pub mic_mean_level_db: Option<f32>,
     /// 是否真的收到过有声音的远端参考（false = 整条 AEC 在透传）。
@@ -251,7 +251,10 @@ pub struct ForwardEdge {
 /// 每个客户端的回声路径（外放设备、系统混音延迟）都不一样，所以延迟与开关都按客户端存。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientAecSettings {
-    /// 是否为这个客户端启用 AEC：参考 = 该客户端上行音频，近端 = 本机麦克风。
+    /// 是否为这个客户端启用 AEC。
+    ///
+    /// 参考 = 本机**写进输出设备**（这个客户端声音落地的目的地）的设备级样本；
+    /// 近端 = 该客户端上传并解码后的音频。两者都不是「本机麦克风」。
     pub enabled: bool,
     /// 「测试回声」实测的回声延迟（毫秒），作为该客户端 AEC 的初始参考延迟。
     pub delay_ms: Option<f64>,
@@ -278,7 +281,7 @@ pub struct ClientAecStatus {
     /// 引擎自动估计出的参考延迟（毫秒）。
     pub estimated_delay_ms: f64,
     pub delay_confidence: f32,
-    /// 主峰 lag 上麦克风与参考的归一化互相关（第二条采信证据）。
+    /// 主峰 lag 上近端与参考的归一化互相关（第二条采信证据）。
     pub delay_correlation: f32,
     /// 采信 / 真正改写 / 尝试估计的次数。
     pub delay_accepts: u64,
@@ -294,6 +297,21 @@ pub struct ClientAecStatus {
     pub reference_silent_ratio: f64,
     pub mic_level_db: Option<f32>,
     pub mic_mean_level_db: Option<f32>,
+    /// 参考取自哪个本机目的地（`目的地名 → 实际设备`）。
+    ///
+    /// `None` = 这个客户端的声音目前没有落到任何本机输出设备上，因此**没有参考**：
+    /// AEC 整条在透传，状态与报告必须明说「未处理」，不能让人以为已经消了。
+    #[serde(default)]
+    pub reference_device: Option<String>,
+    /// 灌进参考缓冲的样本数（= 本机往那个目的地写过的设备级样本数）。0 = 从未写过。
+    #[serde(default)]
+    pub reference_frames: u64,
+    /// **同源风险**：参考就是该客户端自己的声音（那个目的地上没有别的上游）。
+    ///
+    /// 这时 AEC 要消的「回声」与该客户端的人声是同一路信号，消掉回声就等于把人声也消掉。
+    /// 只做警告，不做任何特殊处理——静音输出/换设备是用户的决定。
+    #[serde(default)]
+    pub self_echo_risk: bool,
     /// AEC 输出路径自检（与「消回效果」并列的证据：样本数、补零、丢弃、重采样比例、对齐度）。
     #[serde(default)]
     pub output: AecOutputStats,
@@ -301,8 +319,14 @@ pub struct ClientAecStatus {
 
 /// 一个客户端 AEC 的运行时：独立的引擎、滤波器与延迟。
 ///
-/// 参考信号是**该客户端上传的音频**（在 [`Graph::tick`] 第 2 步解码后直接喂进来），
-/// 近端是本机麦克风，输出按客户端单独编码发回，因此每个客户端互不影响。
+/// 语义（0.3.3 起）：
+///
+/// * **参考** = 本机**混音之后、写进输出设备**的样本，取自这个客户端声音落地的那个目的地
+///   （它真正被外放出去的那一台设备）；
+/// * **近端** = 这个客户端上传并解码后的音频（人声 + 房间里被它收回去的外放声 + 环境噪声）；
+/// * **输出** = 消完回声的上行，仍然按该客户端那一行的「去向」落地/转发，且不回传原客户端。
+///
+/// 参考与近端在 [`Graph::tick`] 第 2 步（客户端上行）汇合，因此每个客户端互不影响。
 struct ClientAecNode {
     settings: ClientAecSettings,
     stage: AecStage,
@@ -364,6 +388,10 @@ impl ClientAecNode {
             reference_silent_ratio: self.telemetry.reference_silent_ratio(),
             mic_level_db: self.telemetry.mic_level_db(),
             mic_mean_level_db: self.telemetry.mic_mean_level_db(),
+            // 参考接线情况由 [`build_aec_status`] 从会话图里补齐（这里只有引擎自己的账）。
+            reference_device: None,
+            reference_frames: 0,
+            self_echo_risk: false,
             output: self.stage.output_stats(),
         }
     }
@@ -703,9 +731,7 @@ impl DeviceState {
 enum TxKind {
     /// 本机采集的原始推流（用户勾了「开始采集 → 该客户端」）。
     Push,
-    /// 按客户端 AEC 处理后的近端音频，跟着该客户端的「去向」落地或转发。
-    Aec,
-    /// 客户端上行音频转发给别的客户端。
+    /// 客户端上行音频（开了 AEC 时是消完回声的那一版）转发给别的客户端。
     Forward,
     /// 通讯数据测试的探测包。
     LinkTest,
@@ -715,7 +741,6 @@ impl TxKind {
     fn as_str(self) -> &'static str {
         match self {
             TxKind::Push => "push",
-            TxKind::Aec => "aec",
             TxKind::Forward => "forward",
             TxKind::LinkTest => "linktest",
         }
@@ -903,10 +928,6 @@ struct SourceNode {
     pending: Vec<f32>,
     read_buf: Vec<f32>,
     frame_buf: Vec<f32>,
-    /// 按客户端 AEC 的临时缓冲：每个客户端一份处理后的帧，互不覆盖。
-    aec_buf: Vec<f32>,
-    /// 原始推流的目标客户端（剔除掉已走 AEC 上行的那些），每帧复用不分配。
-    push_targets: BTreeSet<ClientId>,
     frames: u64,
     samples: u64,
     underruns: u64,
@@ -934,6 +955,11 @@ struct SinkNode {
     stages: Vec<Box<dyn ProcessingStage>>,
     /// 混音器：每路上游一条队列，写设备前按帧逐样本求和。
     mix: SinkMixer,
+    /// 哪些客户端 AEC 的参考取自这个目的地（每帧写设备前灌一份设备级样本）。
+    ///
+    /// 由 [`Graph::attach_reference_feeds`] 在路由重建时登记；这里只存共享引用，
+    /// 音频线程灌数据时拿的是同一份缓冲（无额外拷贝以外的开销）。
+    ref_feeds: Vec<Arc<Mutex<ReferenceFeed>>>,
     frame_buf: Vec<f32>,
     frames: u64,
     samples: u64,
@@ -1114,11 +1140,10 @@ struct TickEnv<'a> {
     frame_ms: usize,
     jitter_target_ms: u32,
     fec: bool,
-    /// 本机麦克风是否在采集（用户点了「开始采集」**或**有客户端开了 AEC）。
-    capture: bool,
-    /// 用户是否点了「开始采集」：只有它为真才把（未做 AEC 的）麦克风音频推给勾选的客户端。
+    /// 用户是否点了「开始采集」：只有它为真才打开本机采集设备、才把采集音频推给客户端。
     ///
-    /// 开 AEC 会让麦克风被打开（`capture` 为真），但这不等于「开始推送」。
+    /// AEC **不看**这个开关：它消的是「客户端上行里的回声」，参考取自本机输出设备，
+    /// 与本机是否在采集无关（服务端本来就可能没有麦克风）。
     push: bool,
     inbound: Option<&'a Receiver<InboundPacket>>,
     outbound: Option<&'a OutboundSender>,
@@ -1274,24 +1299,17 @@ struct Graph {
     aec: BTreeMap<ClientId, ClientAecNode>,
     /// 启用了 AEC 的客户端（按编号排序），tick 里直接遍历，不在音频路径上分配。
     aec_clients: Vec<ClientId>,
+    /// 每个客户端 AEC 的参考缓冲（与对应目的地上的 [`SinkNode::ref_feeds`] 共享同一份）。
+    ///
+    /// 写侧是播放混音（`SinkNode::flush_at`），读侧是客户端上行（`Graph::tick` 第 2 步），
+    /// 都在会话线程里，锁从不跨线程竞争。
+    sent_refs: BTreeMap<ClientId, Arc<Mutex<ReferenceFeed>>>,
+    /// 喂参考用的临时帧（长度 = 一帧样本数），每帧复用不分配。
+    ref_frame: Vec<f32>,
     routes: Vec<RouteView>,
     /// 通讯数据测试累计发出的负载字节（探测包不走 [`RemoteOut`]，单独记一笔，
     /// 这样「出站构成」的和能对上总速率）。
     link_tx_bytes: u64,
-}
-
-/// 按客户端编码的转发流键名：`<源名>#<客户端>`。
-fn aec_out_key(source: &str, client: ClientId) -> String {
-    format!("{source}#{client}")
-}
-
-/// AEC 转发流的编号。
-///
-/// 号段从 `0x2000` 起，按「客户端 × 源序号」展开：整条源的原始推流用 `1..`（见建流处），
-/// 客户端音频转发用 `0x1000 + 客户端`，三者不撞号。源序号取模 8、客户端取模 4096，
-/// 保证不会溢出 u16（编号只在本端分配，取模撞号需要 4096 个客户端才会发生）。
-fn aec_stream_id(client: ClientId, source_index: usize) -> u16 {
-    0x2000u16 + ((client as u32 % 4096) * 8 + (source_index as u32 % 8)) as u16
 }
 
 fn rms_dbfs(buf: &[f32]) -> f32 {
@@ -1402,23 +1420,47 @@ impl Graph {
                         }
                     }
                 }
-                // 按客户端 AEC 的远端参考：这个客户端上传的音频就是「在本机放出来、
-                // 又被本机麦克风收回去」的那路信号，直接喂给它自己那套 AEC 实例。
-                // 只有真的在采集（麦克风打开）时才喂：没有近端就没有可消的东西。
-                if env.capture {
-                    if let Some(node) = self.aec.get_mut(peer) {
-                        if node.settings.enabled {
-                            node.stage.feed_reference(&rx.frame_buf)?;
+                // ---- 按客户端 AEC：近端 = 这个客户端上传并解码后的音频 ----
+                //
+                // 参考是**本机写进它那个输出设备**的设备级样本（由播放侧在写设备前灌进
+                // `sent_refs`），这里每帧只取恰好一帧的量：不足补 0（等价于设备那时在放
+                // 静音），多了留到下一帧，参考与近端因此始终同速率。
+                //
+                // 「无参考 → 未处理」不是靠猜：没有参考缓冲（这个客户端的声音没落到任何
+                // 本机设备）时缓冲全是 0，`reference_seen` 永远为假，`process` 原样透传，
+                // 状态里 `processing = false`、`reference_frames = 0`，报告直接写「未处理」。
+                if let Some(node) = self.aec.get_mut(peer) {
+                    if node.settings.enabled {
+                        self.ref_frame.fill(0.0);
+                        if let Some(feed) = self.sent_refs.get(peer) {
+                            if let Ok(mut feed) = feed.lock() {
+                                let n = self.ref_frame.len().min(feed.samples.len());
+                                for (slot, sample) in
+                                    self.ref_frame.iter_mut().zip(feed.samples.drain(..n))
+                                {
+                                    *slot = sample;
+                                }
+                            }
+                        }
+                        let process_started = Instant::now();
+                        node.stage.feed_reference(&self.ref_frame)?;
+                        node.stage.process(&mut rx.frame_buf, &env.format)?;
+                        let process_ms = process_started.elapsed().as_secs_f64() * 1000.0;
+                        if process_ms > slowest.1 {
+                            slowest = ("aec-client", process_ms);
                         }
                     }
                 }
+                // 消完回声的上行照旧按这个客户端那一行的「去向」落地/转发：本机目的地逐帧
+                // 混音，别的客户端走独立编码流。**永远不回传原客户端**——AEC 是本地处理，
+                // 不该让对端多收到一份自己的声音。
                 if let Some(dests) = dests {
                     for idx in &dests.sinks {
                         if let Some(sink) = self.sinks.get_mut(*idx) {
                             sink.mix.push(&lane, &rx.frame_buf);
                         }
                     }
-                    if !dests.clients.is_empty() {
+                    if dests.clients.iter().any(|id| id != peer) {
                         if let Some(out) = self.outs.get_mut(&lane) {
                             out.send(&rx.frame_buf, &dests.clients, env.outbound)?;
                         }
@@ -1430,7 +1472,7 @@ impl Graph {
         // ---- 3. 本机采集：读取 → 处理 → 转发 ----
         for src in self.sources.iter_mut() {
             // 采集开关决定设备的开与关：关闭时设备根本没打开，系统里也不会显示被占用。
-            if env.capture && !src.is_open() && Instant::now() >= src.next_open_attempt {
+            if env.push && !src.is_open() && Instant::now() >= src.next_open_attempt {
                 let started = Instant::now();
                 let opened = src.open(env.cfg, env.synthetic);
                 diag.open_attempt(opened.is_ok(), started.elapsed());
@@ -1448,7 +1490,7 @@ impl Graph {
                         }
                     }
                 }
-            } else if !env.capture && src.is_open() {
+            } else if !env.push && src.is_open() {
                 src.close();
                 tracing::info!(route = %src.name, "capture device closed");
             }
@@ -1488,60 +1530,6 @@ impl Graph {
                             let elapsed = started.elapsed();
                             let bytes = timed!("encode", encoded)?;
                             diag.encoded(1, bytes as u64, elapsed, 0);
-                        }
-                    }
-                }
-                // 按客户端 AEC：消掉本机麦克风里「这个客户端声音的回声」，结果按该客户端
-                // 那一行的**去向**落地（本机输出设备）或转发（别的客户端）。
-                //
-                // 这里没有、也不该有「编码后发回该客户端」这条路径：AEC 是本地处理，
-                // 客户端指定的去向也从来不是「把原始/处理后音频推回去」的意思。
-                // 因此勾上 AEC 不会让该客户端多收到一个字节。
-                //
-                // 没有「去向」时仍然照跑（结果不落地）：自检要能看 ERLE/延迟，不能因为
-                // 还没选目的地就显示「没在跑」。
-                if env.capture {
-                    for index in 0..self.aec_clients.len() {
-                        let client = self.aec_clients[index];
-                        let dests = env.routing.remote.get(&client);
-                        // 去向里若真出现「转发给它自己」，剔掉：AEC 结果绝不回传原客户端。
-                        src.push_targets.clear();
-                        if let Some(dests) = dests {
-                            src.push_targets
-                                .extend(dests.clients.iter().copied().filter(|id| *id != client));
-                        }
-                        let forward_key = aec_out_key(&src.name, client);
-                        let forward =
-                            !src.push_targets.is_empty() && self.outs.contains_key(&forward_key);
-                        let Some(node) = self.aec.get_mut(&client) else {
-                            continue;
-                        };
-                        if !node.settings.enabled {
-                            continue;
-                        }
-                        src.aec_buf.copy_from_slice(&src.frame_buf);
-                        let process_started = Instant::now();
-                        node.stage.process(&mut src.aec_buf, &env.format)?;
-                        let process_ms = process_started.elapsed().as_secs_f64() * 1000.0;
-                        if process_ms > slowest.1 {
-                            slowest = ("aec-client", process_ms);
-                        }
-                        if let Some(dests) = dests {
-                            for idx in &dests.sinks {
-                                if let Some(sink) = self.sinks.get_mut(*idx) {
-                                    sink.mix.push(&forward_key, &src.aec_buf);
-                                }
-                            }
-                        }
-                        if forward {
-                            if let Some(out) = self.outs.get_mut(&forward_key) {
-                                let started = Instant::now();
-                                let encoded =
-                                    out.send(&src.aec_buf, &src.push_targets, env.outbound);
-                                let elapsed = started.elapsed();
-                                let bytes = timed!("encode", encoded)?;
-                                diag.encoded(1, bytes as u64, elapsed, 0);
-                            }
                         }
                     }
                 }
@@ -1585,6 +1573,52 @@ impl Graph {
             self.aec.insert(*id, ClientAecNode::new(cfg, want.clone())?);
         }
         Ok(())
+    }
+
+    /// 给每个启用 AEC 的客户端接上参考信号。
+    ///
+    /// 参考 = 本机**写进输出设备**的设备级样本，取自这个客户端声音落地的**第一个本机
+    /// 目的地**：一个客户端可能同时落到多台设备，但回声只可能来自它真正被听到的那一台，
+    /// 取第一个是确定且可解释的选择（报告里会把设备名写出来）。
+    ///
+    /// 三种情况必须区分清楚，否则「显示在跑其实没消」：
+    ///
+    /// * 没有本机目的地（声音只转发给别人）→ **不接参考**，AEC 一直显示「无参考，未处理」；
+    /// * 目的地只有它自己这一路上游 → 接上参考，但标记「同源风险」：参考就是它自己的声音，
+    ///   消回声会连人声一起消；
+    /// * 目的地还有别的上游（本机采集、别的客户端）→ 正常情形。
+    fn attach_reference_feeds(&mut self, routing: &Routing, frame_samples: usize) {
+        // 路由一变参考的来源就可能变，旧缓冲一律作废（宁可重新对齐，也不能拿错设备的样本）。
+        self.sent_refs.clear();
+        for sink in self.sinks.iter_mut() {
+            sink.ref_feeds.clear();
+        }
+        let cap = frame_samples * REF_FEED_FRAMES;
+        let clients = self.aec_clients.clone();
+        for client in clients {
+            let Some(dests) = routing.remote.get(&client) else {
+                continue;
+            };
+            let Some(&sink_idx) = dests.sinks.first() else {
+                continue;
+            };
+            let Some(sink) = self.sinks.get_mut(sink_idx) else {
+                continue;
+            };
+            let others = routing
+                .remote
+                .iter()
+                .any(|(peer, d)| *peer != client && d.sinks.contains(&sink_idx))
+                || routing.local.values().any(|d| d.sinks.contains(&sink_idx));
+            let feed = Arc::new(Mutex::new(ReferenceFeed::new(
+                sink_idx,
+                sink.name.clone(),
+                cap,
+                !others,
+            )));
+            sink.ref_feeds.push(feed.clone());
+            self.sent_refs.insert(client, feed);
+        }
     }
 }
 
@@ -1698,6 +1732,55 @@ impl SourceNode {
     }
 }
 
+/// 一个客户端 AEC 的参考信号：本机**混音之后、写进输出设备**的样本。
+///
+/// 这是「电脑实际放出来的声音」——不是编码器输出、不是某个客户端的上行。对端麦克风里
+/// 真正收回去的回声就来自它，所以只有它才能拿来对齐与抵消。
+#[derive(Debug)]
+struct ReferenceFeed {
+    /// 待喂给 AEC 的样本（超过上限丢最旧的：陈旧参考比没有参考更坏）。
+    samples: VecDeque<f32>,
+    /// 最多保留多少样本（约 2 s）。
+    cap: usize,
+    /// 累计灌进来的样本数（0 = 从没往这个客户端的去向写过声音 → 无参考）。
+    total: u64,
+    /// 参考取自的目的地索引（状态/报告里据此写出设备名）。
+    sink: usize,
+    /// 目的地名（索引失效时仍能说清楚参考来自哪里）。
+    sink_name: String,
+    /// 同源风险：那个目的地上只有这个客户端自己这一路上游。
+    self_echo_risk: bool,
+}
+
+impl ReferenceFeed {
+    fn new(sink: usize, sink_name: String, cap: usize, self_echo_risk: bool) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            cap: cap.max(1),
+            total: 0,
+            sink,
+            sink_name,
+            self_echo_risk,
+        }
+    }
+
+    /// 灌一帧**设备级**样本（写设备前调用）。
+    fn push(&mut self, frame: &[f32]) {
+        self.total += frame.len() as u64;
+        self.samples.extend(frame.iter().copied());
+        let excess = self.samples.len().saturating_sub(self.cap);
+        if excess > 0 {
+            self.samples.drain(..excess);
+        }
+    }
+}
+
+/// 参考缓冲最多保留多少帧（20 ms 帧 → 2 s）。
+///
+/// 这是「没在消费时还能记住多久」的上限：客户端停止上行后参考会攒满，再来的新样本把
+/// 最旧的顶掉，于是缓冲里始终是**最近 2 s 的设备声音**——恢复上行时对齐的仍是「现在」。
+const REF_FEED_FRAMES: usize = 100;
+
 /// 一个本机目的地这一 tick 的播放指标（多个目的地由 [`Graph::tick`] 汇总）。
 #[derive(Debug, Clone, Copy, Default)]
 struct PlaybackTick {
@@ -1769,6 +1852,14 @@ impl SinkNode {
             // 接收端显示的是「AEC 之后」的回放电平。
             let level = rms_dbfs(&self.frame_buf);
             self.level_db = 0.6 * self.level_db + 0.4 * level;
+            // **参考信号就在这里产生**：混音之后、写进设备之前的这一帧，就是本机实际放出来
+            // 的声音。对端麦克风里能收回去的回声只可能来自它——编码器输出、某个客户端的上行
+            // 都不是「电脑放出去了什么」，拿那些当参考等于对错了信号。
+            for feed in &self.ref_feeds {
+                if let Ok(mut feed) = feed.lock() {
+                    feed.push(&self.frame_buf);
+                }
+            }
             self.sink.write(&self.frame_buf)?;
             self.frames += 1;
             self.samples += fs as u64;
@@ -1897,7 +1988,8 @@ fn device_binding_changed(recorded: &str, is_default: bool, devices: &[(String, 
 
 /// 手写的采集路由处理链。
 ///
-/// AEC **不在这里**：回声消除按客户端运行（参考 = 该客户端上行音频、近端 = 本机麦克风），
+/// AEC **不在这里**：回声消除按客户端运行（参考 = 本机写进输出设备的设备级样本、近端 = 该
+/// 客户端上传的音频），与本机采集链无关。
 /// 由 [`Graph::sync_client_aec`] 为每个客户端单独维护一套实例，路由上的 `aec` 只保留意图。
 fn build_stages(
     cfg: &Config,
@@ -2535,6 +2627,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         outs: BTreeMap::new(),
         aec: BTreeMap::new(),
         aec_clients: Vec::new(),
+        sent_refs: BTreeMap::new(),
+        ref_frame: vec![0.0; frame_samples],
         routes: Vec::new(),
         link_tx_bytes: 0,
     };
@@ -2550,6 +2644,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 sink: opened.sink,
                 stages,
                 mix: SinkMixer::new(frame_samples * SINK_LANE_FRAMES),
+                ref_feeds: Vec::new(),
                 frame_buf: vec![0.0; frame_samples],
                 frames: 0,
                 samples: 0,
@@ -2607,8 +2702,6 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 pending: Vec::with_capacity(frame_samples * 4),
                 read_buf: vec![0.0; 2048.max(frame_samples)],
                 frame_buf: vec![0.0; frame_samples],
-                aec_buf: vec![0.0; frame_samples],
-                push_targets: BTreeSet::new(),
                 frames: 0,
                 samples: 0,
                 underruns: 0,
@@ -2735,6 +2828,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                             sink: opened.sink,
                             stages,
                             mix: SinkMixer::new(frame_samples * SINK_LANE_FRAMES),
+                            ref_feeds: Vec::new(),
                             frame_buf: vec![0.0; frame_samples],
                             frames: 0,
                             samples: 0,
@@ -2759,7 +2853,8 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             routing = build_routing(&sinks_by_name, effective);
             routing_version = version;
             routing_clients = clients.clone();
-            // 按客户端 AEC：每个客户端一套实例（参考 = 它的上行音频）。
+            // 按客户端 AEC：每个客户端一套实例（参考 = 本机写进它那个目的地的设备级样本，
+            // 近端 = 它的上行音频）。
             let aec_settings: BTreeMap<ClientId, ClientAecSettings> = clients
                 .iter()
                 .map(|id| (*id, control.client_aec(*id)))
@@ -2769,18 +2864,20 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             for (id, node) in &graph.aec {
                 control.register_aec_tap(*id, node.tap.clone());
             }
-            // 开了 AEC 的客户端：AEC 在本机跑，结果**不会**发回这个客户端，而是跟着它
-            // 那一行的「去向」落地（本机输出设备）或转发（别的客户端）。所以这里只记
-            // 「谁要跑 AEC」，与推送边、与「开始采集」开关都无关。
+            // 开了 AEC 的客户端：结果**不会**发回这个客户端，而是跟着它那一行的「去向」
+            // 落地（本机输出设备）或转发（别的客户端）。与推送边、「开始采集」都无关。
             graph.aec_clients = aec_settings
                 .iter()
                 .filter(|(_, s)| s.enabled)
                 .map(|(id, _)| *id)
                 .collect();
+            // 参考信号接线：每个启用 AEC 的客户端，把「它声音落地的那个目的地」写设备前的
+            // 设备级样本接进它的参考缓冲。没有本机目的地 → 不接 → 报告写「无参考，未处理」。
+            graph.attach_reference_feeds(&routing, frame_samples);
             // 出站流按需建立：没有收件客户端就不需要编码器，也不再常驻。
             //
-            // 每条流一个编码器（独立流号）：源推流、按客户端 AEC 的转发流、客户端音频
-            // 转发流三种，互不共用，避免两套 seq 挤在同一条 wire 流上。
+            // 每条流一个编码器（独立流号）：源推流、客户端音频（含 AEC 之后的那一版）
+            // 转发流两种，互不共用，避免两套 seq 挤在同一条 wire 流上。
             let mut desired: Vec<(String, TxKind, u16)> = Vec::new();
             for (idx, src) in graph.sources.iter().enumerate() {
                 let push_needed = routing
@@ -2795,28 +2892,12 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                         (idx as u16).saturating_add(1),
                     ));
                 }
-                for client in &graph.aec_clients {
-                    // 只有「去向里真的有别的客户端」时才需要这条转发流；去向是本机设备
-                    // 时 AEC 结果直接混进本机输出，一个字节都不上网。
-                    let forward = routing
-                        .remote
-                        .get(client)
-                        .map(|d| d.clients.iter().any(|id| id != client))
-                        .unwrap_or(false);
-                    if forward {
-                        desired.push((
-                            aec_out_key(&src.name, *client),
-                            TxKind::Aec,
-                            aec_stream_id(*client, idx),
-                        ));
-                    }
-                }
             }
             for peer in &clients {
                 let needed = routing
                     .remote
                     .get(peer)
-                    .map(|d| !d.clients.is_empty())
+                    .map(|d| d.clients.iter().any(|id| id != peer))
                     .unwrap_or(false);
                 if needed {
                     desired.push((
@@ -2846,14 +2927,12 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             }
         }
 
-        // 勾上某个客户端的 AEC = 「采集并开始回声消除」：麦克风要打开、AEC 照跑
-        // （ERLE/延迟自检才有数据），不需要用户先点「开始采集」。
+        // 本机采集只看用户开关：勾上 AEC **不再**顺带打开麦克风。
         //
-        // 但「打开麦克风」与「发流」是两件事：AEC 是本地处理，不产生任何发往对端的
-        // 数据（去向里显式含别的客户端时才有那条转发流）。推送仍然只看 `push_on`，
-        // 即「开始采集」= 把本机采集推给勾选的客户端，两者互不依赖。
+        // AEC 的参考来自本机输出设备、近端来自客户端上行，两者都与本机麦克风无关；
+        // 服务端电脑通常根本没有麦克风，强制打开采集设备只会平白多一次打开失败
+        // （报告里那句「采集设备打不开」就是这么来的）。
         let push_on = opts.capture.load(Ordering::Relaxed);
-        let capture_on = push_on || !graph.aec_clients.is_empty();
         let env = TickEnv {
             cfg,
             synthetic: opts.synthetic,
@@ -2862,7 +2941,6 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             frame_ms: cfg.session.frame_ms,
             jitter_target_ms: cfg.transport.jitter_target_ms,
             fec: cfg.transport.fec,
-            capture: capture_on,
             push: push_on,
             inbound: inbound.as_ref(),
             outbound: bridge.as_ref().map(|b| &b.outbound),
@@ -2893,7 +2971,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         let interval = tick_started.saturating_duration_since(last_tick_at);
         last_tick_at = tick_started;
         tracker.push(tick_started.elapsed().as_secs_f64() * 1000.0);
-        probe.tick(interval, capture_on, Some(slowest));
+        probe.tick(interval, push_on, Some(slowest));
 
         let elapsed = session_start.elapsed();
         if opts.stop.load(Ordering::Relaxed) || opts.duration.map(|d| elapsed >= d).unwrap_or(false)
@@ -2903,7 +2981,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         if last_status_write.elapsed() >= Duration::from_secs(1) {
             last_status_write = Instant::now();
             let rates = rate_sampler.sample(bridge.as_ref());
-            let pipeline = probe.snapshot(capture_on);
+            let pipeline = probe.snapshot(push_on);
             let (status, _) = make_status(
                 cfg,
                 &graph,
@@ -3099,14 +3177,36 @@ fn erle_curve_summary(curve: &[f32]) -> Option<String> {
 fn echo_verdict(aec: &AecStatus) -> String {
     if !aec.enabled {
         return "AEC 未启用（没有任何客户端启用）：在「客户端」面板里按客户端勾选「AEC（本客户端）」——\
-                参考信号就是该客户端上传的音频，近端是本机麦克风"
+                参考信号取自本机写进该客户端目的地的设备级样本，近端是该客户端上传的音频"
             .into();
     }
     if aec.bypassed {
         return "AEC 被显式旁路（bypass）：处理链整段跳过，回声不会被抑制".into();
     }
+    if aec
+        .clients
+        .iter()
+        .any(|c| c.enabled && c.reference_frames == 0)
+    {
+        let ids: Vec<String> = aec
+            .clients
+            .iter()
+            .filter(|c| c.enabled && c.reference_frames == 0)
+            .map(|c| format!("#{}", c.id))
+            .collect();
+        return format!(
+            "客户端 {} 没有参考（本机从没往它的目的地写过声音）：这些 AEC 整条在透传，本次**没有**\
+             消掉任何回声——给它选一个本机播放设备并让那台设备真的出声",
+            ids.join(" / ")
+        );
+    }
+    if aec.clients.iter().any(|c| c.enabled && c.self_echo_risk) {
+        return "参考就是该客户端自己的声音（那个目的地上只有它这一路上游）：AEC 会连它的人声一起消，\
+                先把混音来源分开再看效果"
+            .into();
+    }
     if !aec.reference_seen {
-        return "从未收到有声音的远端参考：整条 AEC 在透传（对端没在放音，或本端没在播放对端声音）"
+        return "参考缓冲里一直没有声音：整条 AEC 在透传（本机那台输出设备一直放的是静音，或客户端没在上传）"
             .into();
     }
     if aec.reference_silent_ratio > 0.98 {
@@ -3130,7 +3230,7 @@ fn echo_verdict(aec: &AecStatus) -> String {
             if erle < 6.0 {
                 format!(
                     "回声抑制量只有 {erle:.1} dB（{}）：{delay}；置信度偏低说明参考里没有清晰的\
-                     对齐峰，常见原因是对端外放音量太小、麦克风离扬声器太远",
+                    对齐峰，常见原因是对端外放音量太小、手机离那台设备太远",
                     erle_band(erle)
                 )
             } else if erle < 12.0 {
@@ -3153,8 +3253,8 @@ fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
     let mut actions = Vec::new();
     if !aec.enabled {
         actions.push(
-            "在「客户端」面板里给对应客户端勾选「AEC（本客户端）」：AEC 现在按客户端运行，\
-             参考 = 该客户端上行音频，近端 = 本机麦克风"
+            "在「客户端」面板里给对应客户端勾选「AEC（本客户端）」：参考 = 本机写进它那个目的地的\
+             设备级样本，近端 = 它上传的音频"
                 .into(),
         );
         return actions;
@@ -3162,21 +3262,47 @@ fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
     if aec.bypassed {
         actions.push("关闭 AEC 旁路（配置 `aec.bypass = false`）".into());
     }
+    let no_reference: Vec<String> = aec
+        .clients
+        .iter()
+        .filter(|c| c.enabled && c.reference_frames == 0)
+        .map(|c| format!("#{}", c.id))
+        .collect();
+    if !no_reference.is_empty() {
+        actions.push(format!(
+            "客户端 {} 还没有参考：它的声音没有落到任何本机输出设备（或那台设备一直没被写入）。\
+             给它选一个本机播放设备并确认设备真的在放音——没有参考时 AEC 不处理，整条透传",
+            no_reference.join(" / ")
+        ));
+    }
+    let self_echo: Vec<String> = aec
+        .clients
+        .iter()
+        .filter(|c| c.enabled && c.self_echo_risk)
+        .map(|c| format!("#{}", c.id))
+        .collect();
+    if !self_echo.is_empty() {
+        actions.push(format!(
+            "客户端 {} 的参考就是它自己的声音（目的地只有它这一路上游）：这样消回会连人声一起消。\
+             让该目的地混进别的上游，或把它的声音换到不参与回声路径的设备",
+            self_echo.join(" / ")
+        ));
+    }
     if !aec.reference_seen {
         actions.push(
-            "先让对端「开始采集」并播放声音，本端把对端声音放出来：没有参考信号，AEC 无从下手"
+            "先让本机那台输出设备真的出声（客户端在放音、音量不为 0、设备没被切走）：没有参考信号，AEC 无从下手"
                 .into(),
         );
     } else if aec.reference_silent_ratio > 0.9 {
         actions.push(format!(
-            "远端参考有 {:.0}% 的帧是静音：确认对端真的在放音（通话音量、是否静音、输出设备是否正确）",
+            "参考有 {:.0}% 的帧是静音：确认目的地设备真的在放音（音量、是否静音、输出设备是否正确）",
             aec.reference_silent_ratio * 100.0
         ));
     }
     if aec.reference_seen && aec.erle_mean_db.unwrap_or(0.0) < 6.0 {
         match aec.engine.as_ref() {
             Some(engine) if engine.delay_accepts == 0 => actions.push(
-                "引擎还没采信过一次延迟估计：参考信号太弱或太吵（对端外放音量、麦克风增益），\
+                "引擎还没采信过一次延迟估计：参考信号太弱或太吵（那台输出设备的音量、手机的位置），\
                  先把回声能量抬高再评估"
                     .into(),
             ),
@@ -3217,15 +3343,15 @@ fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
     if let (Some(mic), Some(reference)) = (aec.mic_level_db, aec.reference_level_db) {
         if reference - mic < -20.0 {
             actions.push(format!(
-                "参考比麦克风低 {:.0} dB：对端外放音量偏小或麦克风离扬声器太远，回声弱到测不准，也会让 ERLE 失真",
+                "参考比近端低 {:.0} dB：那台输出设备的音量偏小，或手机离它太远，回声弱到测不准，也会让 ERLE 失真",
                 mic - reference
             ));
         }
     }
-    if diag.capture.realtime_ratio < 0.9 {
+    if diag.decode.conceal_ratio > 0.05 {
         actions.push(format!(
-            "采集实时比只有 {:.2}：AEC 的输入本身是断续的，先把采集跑满实时（1.0）再评估消回效果",
-            diag.capture.realtime_ratio
+            "客户端上行有 {:.0}% 的帧靠解码补帧（PLC）：AEC 的输入本身是碎的，先让上行跑稳再评估消回效果",
+            diag.decode.conceal_ratio * 100.0
         ));
     }
     actions
@@ -3272,6 +3398,11 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
     out.push_str(&format!("\n## 结论\n\n> {}\n\n", echo_verdict(&status.aec)));
     let aec = &status.aec;
     out.push_str("## 回声路径\n\n");
+    out.push_str(
+        "- 信号定义（全报告统一）：**参考** = 本机**混音之后、写进输出设备**的设备级样本\
+         （该客户端声音落地的那个目的地，即电脑实际放出来的声音）；**近端** = 该客户端上传\
+         并解码后的音频（人声 + 房间里被它收回去的外放声 + 环境噪声）。两者都不是本机麦克风\n",
+    );
     out.push_str(&format!(
         "- AEC：{}（enabled {}，bypass {}，引擎 `{}`）\n",
         if aec.processing {
@@ -3283,26 +3414,16 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         aec.bypassed,
         aec.backend
     ));
-    // 近端连续性：采集断供会让参考与近端出现空洞，自适应滤波器对不齐。
-    // 欠载现在只统计「超过 1.5 个帧周期还没供上数」的真断供——2 ms 的会话 tick 每次都把
-    // 环形缓冲抽空，旧实现把这种正常空读也记成欠载（0.2.7 报告里的 39938 次即全为误报）。
-    let capture_underruns = status
-        .routes
-        .iter()
-        .filter(|r| r.mode == "network-out")
-        .map(|r| r.underruns)
-        .max()
-        .unwrap_or(0);
-    if capture_underruns > 0 {
-        out.push_str(&format!(
-            "- 采集连续性：采集断供 {capture_underruns} 次（每次 = 超过 1.5 个帧周期没有新数据，\
-             参考与近端因此出现空洞；先解决采集设备的实时比/缓冲，再谈消回量）\n"
-        ));
-    }
+    // 近端连续性：近端现在是客户端上行，断供/补帧会让参考与近端出现空洞，自适应对不齐。
+    out.push_str(&format!(
+        "- 近端连续性：解码补帧（PLC）占比 {:.1}%（> 5% 说明客户端上行本身在断，\
+         AEC 的输入是碎的；先解决上行链路再谈消回量）\n",
+        diag.decode.conceal_ratio * 100.0
+    ));
     match aec.engine.as_ref() {
         Some(engine) => {
             out.push_str(&format!(
-                "- 参考-麦克风延迟（**自动估计**）：{:.1} ms · 置信度 {:.2} · 互相关 {:.2} · 主峰 {:.2} · \
+                "- 参考-近端延迟（**自动估计**，搜索上限 1000 ms）：{:.1} ms · 置信度 {:.2} · 互相关 {:.2} · 主峰 {:.2} · \
                  采信 {} 次 / 改写 {} 次 / 搜索 {} 次\n",
                 engine.estimated_delay_ms,
                 engine.delay_confidence,
@@ -3314,11 +3435,12 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
             ));
             out.push_str(
                 "- 两条采信证据（满足任一即采信）：**置信度** = PHAT 主峰相对次峰的清晰度（连续强回放时\
-                 峰会被抹平）；**互相关** = 主峰 lag 上麦克风与参考的归一化相关（回声强、相干度高时接近 1）。\
+                 峰会被抹平）；**互相关** = 主峰 lag 上近端与参考的归一化相关（回声强、相干度高时接近 1）。\
                  两者都不够才拒绝，所以错位/噪声峰不会被采信\n",
             );
             out.push_str(&format!(
-                "- 自适应滤波器：{} 个分区块 × {:.0} ms = {:.0} ms 回声尾巴（覆盖房间混响与设备缓冲）\n",
+                "- 自适应滤波器：{} 个分区块 × {:.0} ms = {:.0} ms 回声尾巴（覆盖对齐之后的房间混响与设备抖动）；\
+                 最长 1000 ms 的延迟由环形缓冲承担，不靠加抽头\n",
                 engine.partitions, engine.frame_ms, engine.tail_ms
             ));
         }
@@ -3337,7 +3459,7 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         "- 处理进度：{} 个 hop{}；参考是否到达过：{}\n",
         aec.hops,
         if aec.hops == 0 {
-            "（AEC 还没跑起来：对端没送音频，或本机没在采集）"
+            "（AEC 还没跑起来：客户端没在上传音频，或参考里一直没有声音）"
         } else {
             ""
         },
@@ -3346,19 +3468,26 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
     if !aec.clients.is_empty() {
         out.push_str("\n### 每个客户端（各自一套引擎与延迟）\n\n");
         out.push_str(
-            "每个客户端的参考信号是**它自己上传的音频**，近端是本机麦克风；延迟、滤波器各自独立。\n\n",
+            "参考取自**这个客户端声音落地的那个本机目的地**（它真正被外放出去的那台设备），\
+             近端是**它自己上传的音频**；延迟、滤波器各自独立。\n\n",
         );
         for client in &aec.clients {
             out.push_str(&format!(
-                "- 客户端 #{}：AEC {} · 实测初始延迟 {}（引擎生效 {:.1} ms）· 自动估计 {:.1} ms\
-                 （置信度 {:.2} / 互相关 {:.2}，采信 {}/{} 次，改写 {} 次）· \
-                 ERLE {} · hop {} · 参考{} · 近端采集{}\n",
+                "- 客户端 #{}：AEC {} · 参考设备 {} · 已灌参考 {} 样本 · 实测初始延迟 {}（引擎生效 {:.1} ms）· \
+                 自动估计 {:.1} ms（置信度 {:.2} / 互相关 {:.2}，采信 {}/{} 次，改写 {} 次）· \
+                 ERLE {} · hop {} · 参考{} · 处理{}\n",
                 client.id,
                 if client.enabled {
                     "已启用"
                 } else {
                     "未启用"
                 },
+                client
+                    .reference_device
+                    .as_deref()
+                    .map(|d| format!("`{d}`"))
+                    .unwrap_or_else(|| "**无**（没有本机目的地）".into()),
+                client.reference_frames,
                 client
                     .measured_delay_ms
                     .map(|v| format!("{v:.1} ms"))
@@ -3380,16 +3509,36 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
                 } else {
                     "未到达"
                 },
-                if client.processing {
+                if client.reference_frames == 0 {
+                    "**未处理（无参考）**"
+                } else if client.processing {
                     "中"
                 } else {
-                    "未在采集"
+                    "未开始（近端还没来）"
                 }
             ));
+            if client.self_echo_risk {
+                out.push_str(
+                    "  - ⚠ **同源风险**：那个目的地上只有这一个客户端的声音（`remote:#id` 是唯一上游），\
+                     也就是「参考 = 它自己」，消回声会连它的人声一起消。让同一个目的地再混进别的\
+                     上游（别的客户端 / 本机采集），或者把它的声音换到另一台不参与回声的设备，\
+                     才能让 AEC 真正有意义\n",
+                );
+            }
+            if client.enabled && client.reference_frames == 0 {
+                out.push_str(
+                    "  - 它还没有本机目的地（或目的地一直没被写入）：**没有参考就不处理，整条透传**。\
+                     给它选一个本机播放设备并让声音真的放出来，参考才会出现\n",
+                );
+            }
         }
     }
 
     out.push_str("\n## AEC 输出路径（先看这里）\n\n");
+    out.push_str(
+        "> 这里的「近端」= 该客户端上传并解码后的音频。输出按它那一行的**去向**落地/转发，\
+         且从不回传原客户端。\n\n",
+    );
     {
         let o = aec.output;
         let ratio = if o.resample_ratio > 0.0 {
@@ -3425,38 +3574,59 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
             );
         }
     }
-    // 近端为空是「AEC 开了也没用」的最常见前提，必须在报告里直接写清楚，避免下次再从
-    // 听感（断续、颤音、听不清）倒推原因：这一路没有信号时，AEC 既消不了回声，还会给
-    // 目的地多加一条全静音的混音道。
-    if aec.mic_mean_level_db.unwrap_or(-100.0) <= -80.0 {
-        let capture = &diag.capture;
-        out.push_str("\n### 近端（本机麦克风）是空的：意味着什么\n\n");
+    // 「没有参考」是「AEC 开了也没用」的最常见前提，必须在报告里直接写清楚，避免下次再从
+    // 听感（断续、颤音、听不清）倒推原因：参考 = 本机写进输出设备的样本，一个客户端没有任何
+    // 本机目的地时，它的 AEC 根本没有可对齐的信号，整条透传。
+    let no_reference: Vec<ClientId> = aec
+        .clients
+        .iter()
+        .filter(|c| c.enabled && c.reference_frames == 0)
+        .map(|c| c.id)
+        .collect();
+    if !no_reference.is_empty() {
+        out.push_str("\n### 无参考：这些客户端的 AEC 没有在消（整条透传）\n\n");
         out.push_str(&format!(
-            "- 近端电平 {} dBFS（进 AEC 之前的采集输入，整段平均）：整条 AEC **没有可消的东西**——\
-             ERLE 只能恒为 0 dB、参考-麦克风延迟无从收敛，输出即便与输入等长也只是静音。\
-             「输出 vs 近端互相关 0.00」就是这条：两边都没有波形，没有相关性可测，不代表变调。\n",
-            aec.mic_mean_level_db.unwrap_or(-100.0)
-        ));
-        out.push_str(&format!(
-            "- 采集设备本身是打开的：打开 {} 次 / 失败 {} 次，读调用 {} 次（其中 {} 次读到空），\
-             设备丢弃 {} 样本，读到 {} 帧全 0 —— 这是**设备没有信号送进来**，不是 AEC 把近端消没了。\n",
-            capture.open_attempts,
-            capture.open_failures,
-            capture.read_calls,
-            capture.empty_reads,
-            capture.device_dropped_samples,
-            capture.frames
+            "- 客户端 {}：参考 = 本机写进「它们声音落地的目的地」的设备级样本，而这些目的地\
+             一个字节都没被写过（`reference_frames = 0`）。没有参考就没有可对齐/可抵消的信号，\
+             AEC **原样透传**，这里不假装已经消了\n",
+            no_reference
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(" / ")
         ));
         out.push_str(
-            "- 常见原因（按出现频率）：`## 路由` 里那条采集路由的 `设备` 不是真麦克风\
-             （VB-Audio `CABLE Output`、`Stereo Mix`、虚拟声卡在没有程序往里放音时输出恒为 0）；\
-             系统里该录音设备被静音或音量 0；选错声道（拿到的是静音的那一路）。\n",
+            "- 两种真实情况：① 这个客户端还没有本机目的地（声音只转发给别的客户端）——给它选一个\
+             本机播放设备，参考才会出现；② 目的地选好了但设备一直没出声（设备掉线、被静音、\
+             写入了 0 样本）——先让那台设备真的放音，再看参考样本数是否增长\n",
         );
         out.push_str(
-            "- 对听感的影响：AEC 仍会按「每个客户端一套」把结果写进该客户端的去向，这一路全是\
-             静音。目的地因此有两条上游（`remote:N` + `<采集路由>#N`）。混音器按真实时间发放\
-             输出（1 倍实时），叠加不会变成 2 倍实时；若「播放 X 帧/秒」≈ 100（= 2 × 50）或\
-             `ring_depth_ms` 恒等于 2000 ms 容量，就是限速失效，听感是断续/颤音、延迟约 2 s。\n",
+            "- 为什么不能拿「编码器输出」或「它自己的上行」当参考：前者少了本地混音与设备重采样，\
+             后者根本不是电脑放出去的声音，用它对齐只会把相位对错\n",
+        );
+    }
+    let self_echo: Vec<ClientId> = aec
+        .clients
+        .iter()
+        .filter(|c| c.enabled && c.self_echo_risk)
+        .map(|c| c.id)
+        .collect();
+    if !self_echo.is_empty() {
+        out.push_str("\n### 同源风险：参考就是它自己的声音\n\n");
+        out.push_str(&format!(
+            "- 客户端 {}：它声音落地的目的地上**只有它自己**这一路上游，于是「要消的回声」和\
+             「它的人声」是同一路信号——AEC 每消掉一分回声，就同时消掉一分人声。\n",
+            self_echo
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        ));
+        out.push_str(
+            "- 这不是算法缺陷，而是接线决定的结果。可选做法：① 让同一个目的地再混进别的上游\
+             （别的客户端、本机采集），参考才包含「别的声音」；② 把它的声音换到一台不参与回声\
+             路径的设备（例如耳机或另一块声卡）；③ 这台机器如果本来就是单向放音，直接关掉它的\
+             AEC\n",
         );
     }
 
@@ -3502,14 +3672,14 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         }
         if engine.headroom_db > 0.0 {
             out.push_str(&format!(
-                "- 理论 ERLE 上限（麦克风噪声底法）：{:.1} dB · 已达 {:.0}%\n",
+                "- 理论 ERLE 上限（近端噪声底法）：{:.1} dB · 已达 {:.0}%\n",
                 engine.headroom_db,
                 engine.headroom_achieved * 100.0
             ));
             out.push_str(
-                "- 上限怎么来的：远端有活动那些帧的麦克风功率均值 ÷ 最近约 30 s 里最安静的 10%\
-                 帧的功率均值（≈麦克风噪声底）。消到噪声底以下既听不出来、也无法再用「麦克风里\
-                 还有回声」来度量，所以这个数就是当前采集条件能给的最大消回量。「已达」接近或\
+                "- 上限怎么来的：远端有活动那些帧的近端功率均值 ÷ 最近约 30 s 里最安静的 10%\
+                 帧的功率均值（≈近端噪声底）。消到噪声底以下既听不出来、也无法再用「近端里\
+                 还有回声」来度量，所以这个数就是当前链路条件能给的最大消回量。「已达」接近或\
                  超过 100% 时继续调算法不会有收益，要提升只能改采集条件（见「建议重测条件」）\n",
             );
             if engine.headroom_achieved > 1.05 {
@@ -3533,7 +3703,7 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
     let reference_level = aec.reference_mean_level_db.or(aec.reference_level_db);
     let mic_level = aec.mic_mean_level_db.or(aec.mic_level_db);
     out.push_str(&format!(
-        "- 远端参考电平（整段平均）：{} · 麦克风电平（进 AEC 前，整段平均）：{}\n",
+        "- 参考电平（本机设备级，整段平均）：{} · 近端电平（客户端上行，进 AEC 前，整段平均）：{}\n",
         reference_level
             .map(|v| format!("{v:.1} dBFS"))
             .unwrap_or_else(|| "无样本".into()),
@@ -3542,12 +3712,12 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
             .unwrap_or_else(|| "无样本".into()),
     ));
     out.push_str(&format!(
-        "- 参考静音占比：{:.0}%（接近 100% = 对端根本没在放音，AEC 无参考可消）\n",
+        "- 参考静音占比：{:.0}%（接近 100% = 本机那台目的地一直在放静音，AEC 无参考可消）\n",
         aec.reference_silent_ratio * 100.0
     ));
     if let (Some(mic), Some(reference)) = (mic_level, reference_level) {
         out.push_str(&format!(
-            "- 参考-麦克风电平差（整段平均）：{:+.1} dB（回声比本机声音弱太多时，消回后的残留更容易被听出来）\n",
+            "- 参考-近端电平差（整段平均）：{:+.1} dB（回声比人声弱太多时，消回后的残留更容易被听出来）\n",
             reference - mic
         ));
     }
@@ -3558,11 +3728,11 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
             engine.double_talk_ratio * 100.0
         ));
         out.push_str(&format!(
-            "- 远端参考削波样本占比：{:.3}%（>0 就是扬声器/增益造成的非线性失真，线性滤波消不掉，只能靠残余抑制压）\n",
+            "- 远端参考削波样本占比：{:.3}%（>0 就是那台输出设备/增益造成的非线性失真，线性滤波消不掉，只能靠残余抑制压）\n",
             engine.far_clip_ratio * 100.0
         ));
         out.push_str(&format!(
-            "- 麦克风-回声相干度：{:.2}（1 = 麦克风里几乎全是回声，最适合自适应滤波器）\n",
+            "- 参考-近端相干度：{:.2}（1 = 近端里几乎全是参考的回声，最适合自适应滤波器）\n",
             engine.coherence
         ));
     }
@@ -3580,13 +3750,13 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
          算法能力；不满足时先把条件补齐再复测，否则再怎么调算法都不会变好。\n\n",
     );
     out.push_str(
-        "- **外放音量提到接近满幅**：回声电平越接近麦克风满幅，能消的动态范围越大。\
-         实测素材（参考/麦克风都只有 −52 dBFS 量级）理论最大 ERLE 只有 ~18 dB，\
+        "- **把那台输出设备的音量提到接近满幅**：回声电平越接近近端满幅，能消的动态范围越大。\
+         实测素材（参考/近端都只有 −52 dBFS 量级）理论最大 ERLE 只有 ~18 dB，\
          这种情况下 15~16 dB 已经接近天花板\n",
     );
     out.push_str(
-        "- **手机贴近电脑麦克风**：外放增益高、直达声占比大，混响与非线性失真都少；\
-         距离远时会先撞上噪声底\n",
+        "- **手机靠近电脑扬声器（该客户端声音落地的那台设备）**：外放增益高、直达声占比大，\
+         混响与非线性失真都少；距离远时会先撞上噪声底\n",
     );
     out.push_str("- **关掉风扇/空调等背景噪声**：噪声底越低，可消回的空间越大\n");
     out.push_str(
@@ -3600,14 +3770,20 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
     out.push_str("\n## 附：链路快照\n\n");
     out.push_str("> 回声诊断成立的前提是音频链路本身正常；下面几项用来排除「根本没收/没发」。\n\n");
     out.push_str(&format!(
-        "- 采集：{:.1} 帧/秒（期望 {:.1}），实时比 {:.3}（= 采集样本数 ÷ 采集开启时长 {:.0} s，\
-         不是 ÷ 会话时长 {:.0} s），设备丢弃 {} 样本\n",
+        "- 本机采集（**与 AEC 无关**：参考取输出设备、近端取客户端上行，都不走本机麦克风）：\
+         {:.1} 帧/秒（期望 {:.1}），实时比 {:.3}（= 采集样本数 ÷ 采集开启时长 {:.0} s，\
+         不是 ÷ 会话时长 {:.0} s），设备丢弃 {} 样本{}\n",
         diag.capture.frames_per_sec,
         diag.capture.expected_frames_per_sec,
         diag.capture.realtime_ratio,
         diag.capture.enabled_secs,
         status.uptime_secs,
-        diag.capture.device_dropped_samples
+        diag.capture.device_dropped_samples,
+        if diag.capture.frames == 0 {
+            "；本机没在采集（服务端只做转发时就是这样，属正常）"
+        } else {
+            ""
+        }
     ));
     // 「近端是不是真的在采」必须能从文字部分直接判读，不用去翻 JSON：
     // 设备名 + 打开次数 + 空读比例 + 采集路由的输入电平。
@@ -3783,8 +3959,9 @@ fn aec_audio_section(dumps: &[AecAudioDump], failed: usize) -> String {
         "\n## 原始采样（可离线复现）\n\n\
          每个启用 AEC 的客户端各存两份**原始采样率**的 PCM（16 bit · 单声道 · WAV），\n\
          **不重采样、不做增益**（只做 f32 → 16 bit 量化），波形与音量与链路里的真实样本一致：\n\n\
-         - **参考**（`-ref.wav`）= 对端上传并被外放的那一路，即喂给 AEC 的 far-end 参考；\n\
-         - **近端**（`-mic.wav`）= 采集端原始输入（本机麦克风，**进 AEC 之前**）。\n\n",
+         - **参考**（`-ref.wav`）= 本机**混音之后、写进输出设备**的设备级样本（电脑实际放出来的声音）；\n\
+         - **近端**（`-mic.wav`）= 该客户端上传并解码后的音频（**进 AEC 之前**）。\n\n\
+         两份都**不是**本机麦克风：服务端电脑通常没有麦克风，AEC 也完全不需要它。\n\n",
     );
     let mut total_kb = 0.0f64;
     for dump in dumps {
@@ -4086,15 +4263,34 @@ fn probe_devices(
 
 /// 汇总按客户端 AEC 的运行状态。
 ///
-/// 语义变化（0.2.6）：AEC 不再是「会话一条」而是「每个客户端一条」，参考信号是该客户端
-/// 上传的音频。状态里 `aec.clients` 给出每个客户端自己的估计延迟/置信度/ERLE；
-/// 会话级字段保留给「AEC 自检」面板与诊断报告，取第一个启用 AEC 的客户端做主视图，
-/// `hops` 则是所有客户端实例之和。
+/// 语义（0.3.3）：AEC「每个客户端一条」，参考 = 本机写进**它声音落地的那个输出设备**的
+/// 设备级样本，近端 = 该客户端上传并解码后的音频。状态里 `aec.clients` 给出每个客户端
+/// 自己的延迟/置信度/ERLE 以及**参考到底有没有接上**（`reference_frames` / `reference_device` /
+/// `self_echo_risk`）；会话级字段保留给「AEC 自检」面板与诊断报告，取第一个启用 AEC 的
+/// 客户端做主视图，`hops` 则是所有客户端实例之和。
 fn build_aec_status(cfg: &Config, graph: &Graph) -> AecStatus {
     let mut clients: Vec<ClientAecStatus> = graph
         .aec
         .iter()
-        .map(|(id, node)| node.status(*id))
+        .map(|(id, node)| {
+            let mut st = node.status(*id);
+            // 参考接线情况只有会话图知道（哪个目的地、写了多少样本、有没有同源风险）。
+            if let Some(feed) = graph.sent_refs.get(id) {
+                if let Ok(feed) = feed.lock() {
+                    st.reference_frames = feed.total;
+                    st.self_echo_risk = feed.self_echo_risk;
+                    let label = match graph.sinks.get(feed.sink) {
+                        Some(sink) => match sink.device.as_deref() {
+                            Some(device) => format!("{} → {device}", sink.name),
+                            None => sink.name.clone(),
+                        },
+                        None => feed.sink_name.clone(),
+                    };
+                    st.reference_device = Some(label);
+                }
+            }
+            st
+        })
         .collect();
     clients.sort_by_key(|c| c.id);
     let primary = graph.aec.values().find(|node| node.settings.enabled);
@@ -4622,7 +4818,7 @@ impl SessionHandle {
         self.status.lock().ok().map(|s| s.clone())
     }
 
-    /// 开关某个客户端的 AEC（参考 = 该客户端上行音频，近端 = 本机麦克风）。
+    /// 开关某个客户端的 AEC（参考 = 本机写进它那个目的地的设备级样本，近端 = 它的上行音频）。
     pub fn set_client_aec(&self, client: ClientId, enabled: bool) {
         self.control.set_client_aec(client, enabled);
     }
@@ -4748,8 +4944,6 @@ mod tests {
             pending: Vec::new(),
             read_buf: vec![0.0; 2048.max(frame_samples)],
             frame_buf: vec![0.0; frame_samples],
-            aec_buf: vec![0.0; frame_samples],
-            push_targets: BTreeSet::new(),
             frames: 0,
             samples: 0,
             underruns: 0,
@@ -4790,8 +4984,6 @@ mod tests {
             pending: Vec::new(),
             read_buf: vec![0.0; 2048.max(frame_samples)],
             frame_buf: vec![0.0; frame_samples],
-            aec_buf: vec![0.0; frame_samples],
-            push_targets: BTreeSet::new(),
             frames: 0,
             samples: 0,
             underruns: 0,
@@ -4860,6 +5052,7 @@ mod tests {
             }),
             stages: Vec::new(),
             mix: SinkMixer::new(frame_samples * SINK_LANE_FRAMES),
+            ref_feeds: Vec::new(),
             frame_buf: vec![0.0; frame_samples],
             frames: 0,
             samples: 0,
@@ -5034,6 +5227,84 @@ mod tests {
         assert!((out[0] - 0.1).abs() < 1e-6);
     }
 
+    /// 参考必须来自**写进输出设备的那一帧**，而且只挂在「该客户端声音落地的目的地」上。
+    ///
+    /// 同时验证三件必须能同时成立的事：① 没写过设备时参考样本数为 0（= 报告里的
+    /// 「无参考，未处理」，绝不假装已消）；② 写一帧设备样本后参考正好是这一帧；
+    /// ③ 目的地上只有它自己这一路上游时给出同源风险，混进别的上游就取消。
+    #[test]
+    fn reference_feed_comes_from_the_mix_written_to_the_device() {
+        let format = AudioFormat::mono(48_000);
+        let fs = format.samples_for_ms(micweave_core::FRAME_MS);
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut graph = Graph {
+            sources: Vec::new(),
+            sinks: vec![fake_sink_node(format, counter)],
+            remotes: BTreeMap::new(),
+            outs: BTreeMap::new(),
+            aec: BTreeMap::new(),
+            aec_clients: vec![1],
+            sent_refs: BTreeMap::new(),
+            ref_frame: vec![0.0; fs],
+            routes: Vec::new(),
+            link_tx_bytes: 0,
+        };
+        let mut routing = Routing::default();
+        routing.remote.entry(1).or_default().sinks.push(0);
+
+        graph.attach_reference_feeds(&routing, fs);
+        assert!(
+            graph.sent_refs[&1].lock().unwrap().self_echo_risk,
+            "目的地上只有它自己这一路上游，必须报同源风险"
+        );
+        assert_eq!(
+            graph.sent_refs[&1].lock().unwrap().total,
+            0,
+            "还没往设备写过样本时参考数必须是 0"
+        );
+
+        // 混进一帧该客户端的声音，再按真实时间写一次设备：参考应当正好是写进去的那一帧。
+        let frame = vec![0.3f32; fs];
+        graph.sinks[0].mix.push(&remote_key(1), &frame);
+        let mut clock = Instant::now();
+        clock += Duration::from_millis(20);
+        graph.sinks[0].flush_at(&format, clock).unwrap();
+        let (total, samples) = {
+            let feed = graph.sent_refs[&1].lock().unwrap();
+            (feed.total, feed.samples.clone())
+        };
+        assert_eq!(total, fs as u64, "参考样本数应等于写进设备的样本数");
+        assert_eq!(samples.len(), fs);
+        assert_eq!(samples[0], 0.3, "参考必须是混音之后、写进设备的那一帧");
+
+        // 目的地上再混进本机采集：不再是同源。
+        routing.local.entry("mic".into()).or_default().sinks.push(0);
+        graph.attach_reference_feeds(&routing, fs);
+        assert!(
+            !graph.sent_refs[&1].lock().unwrap().self_echo_risk,
+            "有别的上游时不应再报同源风险"
+        );
+    }
+
+    /// 报告必须把「没参考 → 未处理」和「同源风险」写成文字，不能只留在 JSON 里。
+    #[test]
+    fn report_states_untouched_and_self_echo_risk_in_words() {
+        let mut status = sample_status();
+        status.aec.clients[0].reference_frames = 0;
+        status.aec.clients[0].reference_device = None;
+        status.aec.clients[0].reference_seen = false;
+        status.aec.clients[0].processing = false;
+        let md = diagnostics_markdown(&status);
+        assert!(md.contains("无参考"), "无参考小节缺失");
+        assert!(md.contains("未处理"), "必须明说没有处理，不能假装消了");
+
+        status.aec.clients[0].reference_frames = 960 * 100;
+        status.aec.clients[0].self_echo_risk = true;
+        let md = diagnostics_markdown(&status);
+        assert!(md.contains("同源风险"), "同源风险警告缺失");
+        assert!(md.contains("连它的人声一起消"), "同源风险要说清后果");
+    }
+
     /// 模拟真实设备节奏的采集源：每 `period` 才供一帧，其余时刻读到 0。
     ///
     /// 这正是 2 ms 会话 tick + 20 ms 设备回调的常态：环形缓冲大部分时间不足一帧。
@@ -5089,8 +5360,6 @@ mod tests {
             pending: Vec::new(),
             read_buf: vec![0.0; 2048.max(frame_samples)],
             frame_buf: vec![0.0; frame_samples],
-            aec_buf: vec![0.0; frame_samples],
-            push_targets: BTreeSet::new(),
             frames: 0,
             samples: 0,
             underruns: 0,
@@ -5247,6 +5516,9 @@ mod tests {
                     reference_silent_ratio: 0.12,
                     mic_level_db: Some(-34.0),
                     mic_mean_level_db: Some(-33.1),
+                    reference_device: Some("playback → Speakers".into()),
+                    reference_frames: 12_288_000,
+                    self_echo_risk: false,
                     output: micweave_aec::AecOutputStats {
                         in_samples: 12_288_000,
                         out_samples: 12_288_000,
@@ -5315,8 +5587,12 @@ mod tests {
             text.contains("48000 Hz · 16 bit · 单声道"),
             "format missing"
         );
-        // 来源必须写清楚（用户要拿这对文件做离线分析）。
-        assert!(text.contains("对端上传并被外放的那一路"), "ref provenance");
+        // 来源必须写清楚（用户要拿这对文件做离线分析）：ref = 设备级样本、mic = 客户端上行。
+        assert!(
+            text.contains("本机**混音之后、写进输出设备**的设备级样本"),
+            "ref provenance"
+        );
+        assert!(text.contains("该客户端上传并解码后的音频"), "mic provenance");
         assert!(text.contains("进 AEC 之前"), "mic provenance");
         assert!(text.contains("不设总量上限"), "cap notice missing");
         let wavs: Vec<_> = std::fs::read_dir(&dir)
@@ -5368,7 +5644,7 @@ mod tests {
             "reference mean level missing"
         );
         assert!(
-            md.contains("参考-麦克风电平差（整段平均）：+10.7 dB"),
+            md.contains("参考-近端电平差（整段平均）：+10.7 dB"),
             "level difference must use the whole-session average"
         );
         assert!(md.contains("双讲占比：18%"), "double-talk share missing");

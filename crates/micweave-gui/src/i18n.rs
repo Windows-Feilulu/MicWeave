@@ -161,18 +161,23 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "client_aec_off",
-        "该客户端未启用 AEC：对端会听到自己的回声",
-        "AEC is off for this client: the peer hears its own echo",
+        "该客户端未启用 AEC：它的上行里会带着本机外放的回声",
+        "AEC is off for this client: its uplink keeps the echo of this machine's playback",
     ),
     (
         "client_aec_waiting_reference",
-        "尚未估计：对端还没往本机送声音（AEC 的参考就是该客户端上传的音频）",
-        "not estimated yet: the client has not sent audio (its uplink is the AEC reference)",
+        "未处理：没有参考（本机还没往这个客户端的去向写过声音）",
+        "not processed: no reference (nothing has been written to this client's destination yet)",
     ),
     (
         "client_aec_waiting_mic",
-        "尚未估计：本机没在采集（勾选该客户端的 AEC 会自动打开麦克风）",
-        "not estimated yet: local capture is off (ticking this client's AEC opens the microphone)",
+        "等待中：客户端还没上传音频（近端 = 它的上行）",
+        "waiting: the client has not sent audio yet (the near end is its uplink)",
+    ),
+    (
+        "client_aec_self_echo",
+        "同源风险：参考就是它自己的声音，消回会连人声一起消",
+        "self-echo risk: the reference is its own voice, cancelling it removes the talker too",
     ),
     (
         "aec_initial_delay_applied",
@@ -207,8 +212,8 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("aec_export", "导出 AEC 自检报告", "Export AEC self-check report"),
     (
         "aec_selfcheck_hint",
-        "自检报告包含：参考/麦克风电平、自动估计的延迟与置信度、ERLE 曲线、双讲占比、削波与相干度、结论与建议动作。让对端外放十几秒后导出最准确。",
-        "The self-check report covers reference/mic levels, the auto-estimated delay and its confidence, the ERLE curve, double-talk share, clipping and coherence, plus a verdict and suggested actions. Let the peer play audio for ~10 s first for the most accurate numbers.",
+        "自检报告包含：参考（本机写进输出设备的设备级样本）与近端（客户端上行）的电平、自动估计的延迟与置信度、ERLE 曲线、双讲占比、削波与相干度、结论与建议动作。让音频真正外放十几秒后导出最准确。",
+        "The self-check report covers the reference (device-level samples written to the output device) and near-end (client uplink) levels, the auto-estimated delay and its confidence, the ERLE curve, double-talk share, clipping and coherence, plus a verdict and suggested actions. Let audio play out loud for ~10 s first for the most accurate numbers.",
     ),
     (
         "measure_locked",
@@ -317,7 +322,6 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("tx_breakdown", "出站构成", "outbound breakdown"),
     ("kind_push", "原始推流", "raw push"),
-    ("kind_aec", "AEC 落地", "AEC output"),
     ("kind_forward", "客户端转发", "client relay"),
     ("kind_linktest", "通讯测试", "link test"),
     ("col_targets", "去向", "targets"),

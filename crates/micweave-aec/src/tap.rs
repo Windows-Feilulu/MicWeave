@@ -1,5 +1,12 @@
-//! 原始采样环形缓冲：把 AEC 的「远端参考」与「近端麦克风」按到达顺序存下来，
+//! 原始采样环形缓冲：把 AEC 的「参考」与「近端」按到达顺序存下来，
 //! 供诊断报告导出成 WAV 做离线复现。
+//!
+//! 两条信号的定义（0.3.3 起，与界面/报告/文件名保持一致）：
+//!
+//! * **参考**（`-ref.wav`）= 本机**混音之后、写进输出设备**的设备级样本（电脑实际放出来的声音）；
+//! * **近端**（`-mic.wav`）= 该客户端上传并解码后的音频（进 AEC 之前）。
+//!
+//! 两者都不是「本机麦克风」——服务端电脑通常没有麦克风。
 //!
 //! **采样率跟随会话（48 kHz 等原始采样率），不重采样、不调增益**：写出的样本就是链路
 //! 里真实流动的样本（只做 f32 → i16 的量化），因此波形、电平、噪声底都能直接拿去分析。
@@ -22,9 +29,9 @@ pub const PCM_SECONDS: f64 = 10.0;
 #[derive(Debug, Clone)]
 pub struct PcmSnapshot {
     pub sample_rate: u32,
-    /// 远端参考（该客户端上传、被外放的那一路）。
+    /// 远端参考（本机写进输出设备的设备级样本）。
     pub reference: Vec<i16>,
-    /// 近端麦克风（进 AEC 之前的采集原始输入）。
+    /// 近端（该客户端上传并解码后的音频，进 AEC 之前）。
     pub mic: Vec<i16>,
     /// 实际时间跨度（秒，取两条信号里较长的）。
     pub seconds: f64,
@@ -80,7 +87,7 @@ impl AecPcmTap {
         }
     }
 
-    /// 写入一段远端参考（原始采样率，未做任何处理）。
+    /// 写入一段远端参考（本机写进输出设备的设备级样本，原始采样率）。
     pub fn push_reference(&self, reference: &[f32]) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
@@ -95,7 +102,7 @@ impl AecPcmTap {
         inner.pushed_reference += reference.len() as u64;
     }
 
-    /// 写入一段近端麦克风（原始采样率，进 AEC 之前）。
+    /// 写入一段近端（该客户端上传并解码后的音频，原始采样率，进 AEC 之前）。
     pub fn push_mic(&self, mic: &[f32]) {
         let Ok(mut inner) = self.inner.lock() else {
             return;

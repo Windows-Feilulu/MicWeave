@@ -50,10 +50,12 @@ micweave latency --seconds 5 --delay-ms 20 --jitter-ms 5 --loss 0.02 --reorder 0
 
 ### 2.3.1 回声时间校准（`micweave calibrate`）
 
-AEC 只有在 far-end reference 与麦克风信号时间对齐时才会收敛。真实回环（输出缓冲 + 空间距离 +
-输入缓冲）常达几十到几百毫秒。**默认引擎 PFDAF 自己估计这段延迟**
-（GCC-PHAT，每 1 s 在最近 1 s 窗口上重估，置信度门限 + 抖动滞回），因此正常情况下不需要手填；
-`aec.delay_ms` 退化为后备覆盖值，`AecStage` 内的 `DelayAligner` 只在你显式给了这个值时才生效。
+AEC 只有在 far-end reference 与近端信号时间对齐时才会收敛。参考 = 本机写进输出设备的设备级
+样本、近端 = 客户端上行，两者之间隔着设备缓冲 + 系统混音 + 网络抖动缓冲，常达几十到几百毫秒。
+**默认引擎 PFDAF 自己估计这段延迟**
+（GCC-PHAT，每 1 s 在最近 1 s 窗口上重估，**搜索上限 1000 ms**，置信度门限 + 抖动滞回），
+因此正常情况下不需要手填；`aec.delay_ms` 退化为后备覆盖值，`AecStage` 内的 `DelayAligner`
+只在你显式给了这个值时才生效。
 
 `micweave calibrate` 仍然保留，用途变成**独立测量与交叉验证**：它给出的延迟可以和状态文件里
 `aec.engine.estimated_delay_ms` 对照（两者差很多说明回声路径里有额外成分，例如双讲或强反射）。

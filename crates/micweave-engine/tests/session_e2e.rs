@@ -695,25 +695,29 @@ fn listener_reports_its_address_before_any_client_connects() {
 }
 
 /// **问题 2/3 的回归测试（AEC 按客户端）**：服务端启用 AEC，客户端持续发音频，
-/// 断言服务端为「这个客户端」建了 AEC 实例、参考来自它自己的上行音频、并且真的跑起来了。
+/// 断言服务端为「这个客户端」建了 AEC 实例、**参考来自本机写进它那个目的地的设备级样本**、
+/// 近端来自它自己的上行，并且真的跑起来了。
 ///
 /// 旧实现把 AEC 挂在采集路由上、参考取系统回环：状态里只有一个会话级实例，
 /// 对端音频这条真正会形成回声的信号根本没进 AEC，于是永远是「尚未估计」。
-///
-/// 勾上 AEC = 「采集并开始回声消除」：用户**没点**「开始采集」，麦克风也要打开、AEC 要跑
-/// （否则没有近端可消）。「开始采集」只决定要不要把采集推给客户端。
+/// 0.3.3 起参考不再是「客户端自己的上行」，而是**电脑写进输出设备**的样本——所以这个测试
+/// 先把该客户端的声音送到本机目的地（`playback`），参考才会存在。
 #[test]
-fn aec_runs_per_client_with_the_client_uplink_as_reference() {
+fn aec_runs_per_client_with_device_level_reference() {
     let port = free_udp_port();
     let mut cfg = duplex_server_config(port, "aec-per-client");
     cfg.aec.enabled = true;
     let server = SessionHandle::spawn(synthetic_options(cfg)).unwrap();
-    // 模拟「用户没点开始采集」：推送开关是关的，AEC 仍然必须自己打开麦克风并跑起来。
+    // 模拟「用户没点开始采集」：推送开关是关的，AEC 与它无关（服务端也常常没有麦克风）。
     server.set_capture(false);
     std::thread::sleep(Duration::from_millis(300));
     let client =
         SessionHandle::spawn(synthetic_options(sender_config(port, None, "aec-client"))).unwrap();
-    // 采集 + 参考都要跑满 1 s 以上，引擎才有机会搜索延迟。
+    std::thread::sleep(Duration::from_millis(1_300));
+    // 把该客户端的声音落到本机目的地 `playback`：参考从此有信号可对齐。
+    let id = client_id_of(&server, &client);
+    server.set_forward(&format!("remote:{id}"), "playback", true);
+    // 参考要跑满 1 s 以上，引擎才有机会搜索延迟。
     std::thread::sleep(Duration::from_millis(2_400));
 
     let live = server.status().expect("server status");
@@ -727,8 +731,20 @@ fn aec_runs_per_client_with_the_client_uplink_as_reference() {
     let per_client = &aec.clients[0];
     assert!(per_client.enabled);
     assert!(
+        per_client.reference_frames > 0,
+        "no device-level reference was captured: {per_client:?}"
+    );
+    assert!(
+        per_client
+            .reference_device
+            .as_deref()
+            .unwrap_or("")
+            .contains("playback"),
+        "reference device not reported: {per_client:?}"
+    );
+    assert!(
         per_client.reference_seen,
-        "client uplink never reached the AEC reference: {per_client:?}"
+        "device reference never reached the AEC: {per_client:?}"
     );
     assert!(
         per_client.hops > 0,
@@ -737,6 +753,11 @@ fn aec_runs_per_client_with_the_client_uplink_as_reference() {
     assert!(
         per_client.erle_db.is_some(),
         "no ERLE produced: {per_client:?}"
+    );
+    // `playback` 上只有这一个客户端这一路上游：参考就是它自己的声音，必须报同源风险。
+    assert!(
+        per_client.self_echo_risk,
+        "single-upstream destination must be flagged as self-echo risk: {per_client:?}"
     );
 
     // 「测试回声」的实测值必须作为该客户端 AEC 的**初始延迟**真的下发给引擎
@@ -829,8 +850,9 @@ fn aec_enabled_client_still_gets_exactly_one_uplink_stream() {
 /// **AEC 结果的去向**：AEC 是本地处理，结果按该客户端那一行的「去向」落地/转发，
 /// 绝不会编码后回传给该客户端自己。
 ///
-/// 这里把客户端 A 的去向设成「转发给 B」，断言：出站构成里出现一条 kind = `aec`
-/// 的流且收件人只有 B；发给 A 的音频为 0；B 真的收到了这条流。
+/// 0.3.3 起 AEC 的输出去掉单独的出站流：它直接替换该客户端上行在 `remote:<id>` 那一路里的
+/// 内容。这里把 A 的去向设成「本机 playback + 转发给 B」，断言：参考确实接上了（AEC 在跑）、
+/// `remote:A` 这条流转发出去且收件人只有 B、发给 A 的音频为 0、B 真的收到。
 #[test]
 fn aec_output_follows_the_client_destination_and_never_goes_back() {
     let port = free_udp_port();
@@ -844,9 +866,10 @@ fn aec_output_follows_the_client_destination_and_never_goes_back() {
     std::thread::sleep(Duration::from_millis(1_300));
     let (id_a, id_b) = (client_id_of(&server, &a), client_id_of(&server, &b));
 
-    // 勾了 AEC 就等于「采集并消回声」（麦克风自动打开），这里只设去向：转发给 B。
-    // 「开始采集」保持关闭，用来证明出站与推送开关无关。
+    // 去向：本机 playback（参考来自这里）+ 转发给 B。「开始采集」保持关闭，
+    // 用来证明出站与推送开关无关。
     server.set_capture(false);
+    server.set_forward(&format!("remote:{id_a}"), "playback", true);
     server.set_forward(&format!("remote:{id_a}"), &format!("remote:{id_b}"), true);
     std::thread::sleep(Duration::from_millis(2_400));
 
@@ -859,22 +882,22 @@ fn aec_output_follows_the_client_destination_and_never_goes_back() {
         .find(|c| c.id == id_a)
         .expect("client A AEC entry");
     assert!(
-        entry.enabled && entry.hops > 0,
-        "AEC never processed a hop: {entry:?}"
+        entry.enabled && entry.hops > 0 && entry.reference_frames > 0,
+        "AEC never ran with a device-level reference: {entry:?}"
     );
 
-    // 出站构成：一条 AEC 流，收件人只有 B，而且真的在发。
+    // 出站构成：A 的上行转发流（kind = forward），收件人只有 B，而且真的在发。
     let stream = net
         .tx_streams
         .iter()
-        .find(|s| s.kind == "aec")
-        .unwrap_or_else(|| panic!("no AEC outbound stream: {:?}", net.tx_streams));
+        .find(|s| s.label == format!("remote:{id_a}") && s.kind == "forward")
+        .unwrap_or_else(|| panic!("no forward stream for client A: {:?}", net.tx_streams));
     assert_eq!(
         stream.targets,
         vec![id_b],
-        "AEC stream must only go to the destination client: {stream:?}"
+        "AEC output must only go to the destination client: {stream:?}"
     );
-    assert!(stream.kbps > 1.0, "AEC stream is idle: {stream:?}");
+    assert!(stream.kbps > 1.0, "forward stream is idle: {stream:?}");
 
     // 反向证据：服务端发给 A 的音频是 0（不存在「编码后回传原客户端」这条路径）。
     let record_a = net.clients.iter().find(|c| c.id == id_a).expect("client A");
@@ -961,14 +984,18 @@ fn idle_server_probe(tag: &str, aec_enabled: bool) -> (u64, f64, u64) {
     (sent, kbps, hops)
 }
 
-/// **空闲会话出站为 0，但「勾 AEC」照样在本地消回声**。
+/// **空闲会话出站为 0，AEC 也不再「为了跑而打开麦克风」**。
 ///
 /// 实测报告的故障是「电脑作服务端、没开采集，手机仍收到 ~30 KB/s」：旧实现里只要
-/// 某个客户端勾了 AEC，就会把消完回声的麦克风编码后回传给该客户端。修复后
-/// 「打开麦克风跑 AEC」与「往对端发数据」彻底分开，两种情况分别固定住：
+/// 某个客户端勾了 AEC，就会把消完回声的近端编码后回传给该客户端。0.3.3 又把参考改成
+/// 「本机写进输出设备的样本」，于是多了一条必须说清的事实：
 ///
-/// - (a) 只勾了 AEC、没点开始采集：AEC 必须真的在跑（`hops > 0`），出站必须为 0；
-/// - (b) 既没勾 AEC 也没点开始采集：出站 0，AEC 也不跑（麦克风根本没开）。
+/// - (a) 只勾了 AEC、没点开始采集、也没有本机目的地：**没有参考 → 不处理**（`hops = 0`、
+///   `reference_frames = 0`），出站必须为 0——绝不假装已经消了；
+/// - (b) 既没勾 AEC 也没点开始采集：同样出站 0、`hops = 0`。
+///
+/// 「有本机目的地时 AEC 真的跑起来」由
+/// [`aec_runs_per_client_with_device_level_reference`] 覆盖。
 #[test]
 fn idle_session_sends_no_audio_at_all() {
     let (bytes_aec, kbps_aec, hops_aec) = idle_server_probe("idle-aec", true);
@@ -977,9 +1004,9 @@ fn idle_session_sends_no_audio_at_all() {
         "AEC-only idle server sent {bytes_aec} payload bytes"
     );
     assert_eq!(kbps_aec, 0.0, "AEC-only idle server reports a tx rate");
-    assert!(
-        hops_aec > 0,
-        "AEC must keep cancelling locally even with the push switch off (hops = {hops_aec})"
+    assert_eq!(
+        hops_aec, 0,
+        "no destination ⇒ no reference ⇒ nothing to cancel (hops = {hops_aec})"
     );
 
     let (bytes_plain, kbps_plain, hops_plain) = idle_server_probe("idle-plain", false);

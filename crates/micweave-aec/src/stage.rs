@@ -17,8 +17,11 @@ const OUT_FIFO_CAPACITY: usize = 48_000; // 1 s of 48 kHz mono
 ///
 /// `diagnostics()` 会克隆 ERLE 曲线，不能每个 hop 都做；状态文件本来就是每秒写一次。
 const DIAGNOSTICS_EVERY_HOPS: u64 = 32;
-/// Upper bound of the configurable reference delay (1 s at 16 kHz).
-const MAX_REFERENCE_DELAY_SAMPLES: usize = AEC_SAMPLE_RATE as usize;
+/// Upper bound of the configurable reference delay (2 s at 16 kHz).
+///
+/// 和引擎的对齐搜索上限（`PfdaConfig::max_delay_ms` = 1000 ms）配套：手动覆盖值加上
+/// 对齐器自身的环，都要能装下最长的那条回声路径，否则「自动估计是对的、却被这个上限剪掉」。
+const MAX_REFERENCE_DELAY_SAMPLES: usize = 2 * AEC_SAMPLE_RATE as usize;
 /// 判定「远端参考里有声音」的幅度阈值（约 -80 dBFS）。
 ///
 /// 参考信号全是 0 时 NLMS 什么也抵消不了（滤波器输出恒为 0），却仍要付
@@ -639,6 +642,9 @@ impl AecStage {
 
     /// Feed the far-end reference (speaker playback) at the session rate. Call once per
     /// processed block, before or after [`Self::process`] of the same block.
+    ///
+    /// 「远端参考」= 本机**混音之后、写进输出设备**的样本（0.3.3 起）。它必须是设备级的：
+    /// 编码器输出少了本地混音与设备重采样，客户端上行则根本不是「电脑放出去了什么」。
     pub fn feed_reference(&mut self, far_end: &[f32]) -> Result<()> {
         if self.bypassed || far_end.is_empty() {
             return Ok(());
@@ -667,7 +673,10 @@ impl AecStage {
             Self::push_reference(&mut self.aligner, &mut self.ref16, far_end);
         }
         // Keep the reference queue bounded if the mic path stalls.
-        let max_ref = AEC_SAMPLE_RATE as usize; // 1 s
+        //
+        // 参考与近端现在来自两个完全不同的时间源（本机输出设备 / 客户端上行），客户端一旦
+        // 停止上行，参考就没人消费；留 2 s 与对齐搜索上限一致，恢复时对齐的仍是「现在」。
+        let max_ref = 2 * AEC_SAMPLE_RATE as usize;
         if self.ref16.len() > max_ref {
             let excess = self.ref16.len() - max_ref;
             self.ref16.drain(..excess);
@@ -1284,5 +1293,79 @@ mod tests {
             AecStage::with_options(format, engine, false, 0.0, Arc::new(AecTelemetry::new()))
                 .unwrap();
         assert_eq!(stage.reference_delay_ms(), 0.0);
+    }
+
+    /// 设备级参考 + 客户端上行（回声 + 人声）：回声必须显著下降，人声必须还在。
+    ///
+    /// 这就是 0.3.3 的真实语义——参考 = 本机写进输出设备的样本，近端 = 客户端上传的音频
+    /// （里面既有它自己的人在说话，也混着被它收回去的外放声）。回声延迟取 125 ms：这只有
+    /// 「设备缓冲 + 系统混音 + 网络抖动」叠加后才会出现。判据就两条：回声降下来、人声留住。
+    #[test]
+    fn device_reference_cancels_echo_but_keeps_the_near_end_voice() {
+        let format = AudioFormat::mono(48_000);
+        let fs = 960;
+        let frames = 400; // 8 s
+        let n = frames * fs;
+        let echo_delay = 6_000; // 125 ms
+        let mut rng = Rng::new(20_260_102);
+        let reference = rng.white_noise(n, 0.3);
+        // 人声比回声略强：这是「双讲」的常态，也是 AEC 必须保住近端的前提（人声明显弱于
+        // 回声时，残余抑制按设计会把它一起压掉——那是「同源/近端太弱」的另一类问题）。
+        let voice = rng.white_noise(n, 0.3);
+
+        let run = |mic: &[f32]| {
+            let engine = create_engine(&AecConfig::default()).unwrap();
+            let mut stage = AecStage::new(format, engine, false).unwrap();
+            let mut out = Vec::with_capacity(n);
+            for f in 0..frames {
+                stage
+                    .feed_reference(&reference[f * fs..(f + 1) * fs])
+                    .unwrap();
+                let mut buf = mic[f * fs..(f + 1) * fs].to_vec();
+                stage.process(&mut buf, &format).unwrap();
+                out.extend_from_slice(&buf);
+            }
+            out
+        };
+
+        // ① 只有回声：消回量必须显著（≥ 12 dB）。
+        let echo_only: Vec<f32> = (0..n)
+            .map(|i| {
+                if i >= echo_delay {
+                    0.6 * reference[i - echo_delay]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let out_echo = run(&echo_only);
+        let start = n - 2 * 48_000;
+        let erle = erle_db(&echo_only[start..], &out_echo[start..]);
+        assert!(erle > 12.0, "回声只降了 {erle:.1} dB（应 ≥ 12 dB）");
+
+        // ② 回声 + 人声：输出必须站在人声这一边。
+        let mixed: Vec<f32> = (0..n).map(|i| echo_only[i] + voice[i]).collect();
+        let out_mixed = run(&mixed);
+        let window = 24_000;
+        let offset = n - window - 12_000;
+        // 输出里剩下的应当是「人声（一个固定延迟）+ 很弱的残差回声」，所以拿人声去对齐最能说明问题。
+        let lag = best_lag(&voice, &out_mixed, offset, window, 12_000);
+        let out_window = &out_mixed[offset + lag..offset + lag + window];
+        let corr_voice = normalized_correlation(&voice[offset..offset + window], out_window);
+        let corr_echo = normalized_correlation(&echo_only[offset..offset + window], out_window);
+        assert!(
+            corr_voice > 0.5,
+            "输出与近端人声的互相关只有 {corr_voice:.2}：人声被当成回声消掉了或时间轴被搬动"
+        );
+        assert!(
+            corr_voice > corr_echo + 0.2,
+            "输出仍然更像回声（人声 {corr_voice:.2} vs 回声 {corr_echo:.2}）：回声没被消下去"
+        );
+        let voice_in = rms(&voice[offset..offset + window]);
+        let level_out = rms(out_window);
+        assert!(
+            level_out > 0.1 * voice_in,
+            "人声电平从 {voice_in:.3} 塌到 {level_out:.3}（整条近端被压没了）"
+        );
     }
 }

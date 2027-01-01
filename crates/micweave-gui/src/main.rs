@@ -473,8 +473,9 @@ impl App {
         let capture = RouteConfig {
             name: CAPTURE_ROUTE.into(),
             source,
-            // AEC 不在路由上：它按客户端运行（参考 = 该客户端上行音频，近端 = 本机麦克风），
-            // 每个客户端在「客户端」面板里单独开关，`aec.enabled` 只是新客户端的默认值。
+            // AEC 不在路由上：它按客户端运行（参考 = 本机写进该客户端目的地的设备级样本，
+            // 近端 = 该客户端上传的音频），每个客户端在「客户端」面板里单独开关，
+            // `aec.enabled` 只是新客户端的默认值。
             processing: Vec::new(),
             sink: EndpointConfig::Network,
         };
@@ -1070,14 +1071,12 @@ impl App {
             // 状态行：为什么还没估计 / 估计值 + ERLE。
             ui.horizontal_wrapped(|ui| match aec_status {
                 Some(st) if st.enabled => {
-                    if st.hops == 0 {
-                        // 分两种真实情况给出可操作的提示，而不是一句「尚未估计」。
-                        let reason = if !st.reference_seen {
-                            self.s("client_aec_waiting_reference")
-                        } else {
-                            self.s("client_aec_waiting_mic")
-                        };
-                        ui.colored_label(COLOR_HINT, reason);
+                    if st.reference_frames == 0 {
+                        // 参考 = 本机写进它那个目的地的设备级样本；一个字节都没写过就是「没参考」，
+                        // 这时 AEC 整条透传，必须直说「未处理」。
+                        ui.colored_label(COLOR_HINT, self.s("client_aec_waiting_reference"));
+                    } else if st.hops == 0 {
+                        ui.colored_label(COLOR_HINT, self.s("client_aec_waiting_mic"));
                     } else {
                         ui.colored_label(
                             COLOR_OK,
@@ -1092,6 +1091,9 @@ impl App {
                                     .unwrap_or_else(|| "n/a".into())
                             ),
                         );
+                    }
+                    if st.self_echo_risk {
+                        ui.colored_label(COLOR_PENDING, self.s("client_aec_self_echo"));
                     }
                     if let Some(measured) = st.measured_delay_ms {
                         ui.colored_label(
@@ -1306,7 +1308,7 @@ impl App {
                 .map(|v| format!("{v:.1} dB"))
                 .unwrap_or_else(|| "n/a".into())
         ));
-        // 每个客户端一套 AEC（参考 = 它的上行音频）：这里逐条列出，谁没跑、为什么没跑一目了然。
+        // 每个客户端一套 AEC（参考 = 本机写进它那个目的地的设备级样本）：谁没跑、为什么没跑一目了然。
         for client in &aec.clients {
             let state = if client.enabled {
                 self.s("aec_on")
@@ -1334,6 +1336,16 @@ impl App {
                 self.s("aec_processed_hops"),
                 client.hops
             ));
+            // 参考到底有没有接上：`reference_frames == 0` = 没参考 = 没处理。
+            let source = client
+                .reference_device
+                .as_deref()
+                .map(|d| format!("{d}（{} 样本）", client.reference_frames))
+                .unwrap_or_else(|| self.s("client_aec_waiting_reference"));
+            ui.colored_label(COLOR_HINT, source);
+            if client.self_echo_risk {
+                ui.colored_label(COLOR_PENDING, self.s("client_aec_self_echo"));
+            }
         }
         match aec.engine.as_ref() {
             Some(engine) => {
@@ -1508,7 +1520,6 @@ impl App {
                     for stream in &net.tx_streams {
                         let kind = self.s(match stream.kind.as_str() {
                             "push" => "kind_push",
-                            "aec" => "kind_aec",
                             "forward" => "kind_forward",
                             _ => "kind_linktest",
                         });
