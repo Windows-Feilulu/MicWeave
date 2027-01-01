@@ -1,6 +1,67 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.4**。
+本项目遵循语义化版本；当前为 **0.2.5**。
+
+## [0.2.5] — 2027-01-01
+
+修 CI 上暴露的三处问题：Windows 构建刷屏的链接告警、发布作业把 Android 产物找错目录、
+Windows 安装包版本号写死。
+
+### Windows 构建：屏蔽依赖库的 LNK4099 告警
+
+Windows(MSVC) 上 `audiopus_sys` 用的是 crate 内自带的**预编译静态 libopus**，那些 .obj
+带着 `/Zi` 调试目录，链接时链接器去找 `libopus.pdb` 找不到，就为**每个**目标文件刷一条：
+
+```
+warning LNK4099: PDB 'libopus.pdb' was not found with 'libaudiopus_sys-....rlib(...)';
+                 linking object as if no debug info
+```
+
+一次 GUI release 构建能刷出几十条，把真正的告警淹没掉，而它既不是我们的代码问题，也无法从
+源码侧修（libopus 是依赖里的二进制）。新增仓库级 `.cargo/config.toml`，只在
+`cfg(all(windows, target_env = "msvc"))` 下给链接器加 `/IGNORE:4099`，只忽略这一条，
+不用 `-A linker_messages`（那会把真实的链接告警一起吞掉）。本地 release 构建已确认不再出现。
+
+### 发布作业：产物路径统一到 final/
+
+上一次发布作业报
+`missing android release apk artifact (release-assets/*-release.apk)`，而实际文件在
+`release-assets/apk/release/app-release.apk`：`download-artifact` 的 `merge-multiple` 只合并
+各 artifact 的顶层目录，artifact **内部**的相对路径仍会保留（Android 是
+`apk/release/*.apk`、`bundle/release/*.aab`），原来的校验只查顶层 glob，于是校验、重命名、
+上传三处各自猜路径，必然打架。
+
+- 新增「Stage release assets」步骤作为**唯一**决定「哪个文件、叫什么名」的地方：用
+  `find release-assets -type f` 递归找四平台产物（APK 排除 `*debug*`），复制成扁平且带版本号的
+  名字进 `final/`；
+- 缺平台时直接 `::error::` 并打印整棵下载树，便于定位；
+- 校验步骤只查 `final/`，上传步骤只取 `final/*`——校验、命名、上传用的是同一份目录，
+  顺带把 `bundle/` 子目录里的 AAB 也一起带上（命名为 `micweave-<ver>-android.aab`）。
+
+### Windows 安装包版本号：不再写死 0.1.0
+
+`packaging/windows/MicWeave.iss` 里 `#define AppVersion "0.1.0"` 是硬编码，发布到 0.2.x 后
+安装包仍叫 `MicWeave-0.1.0-x64-setup.exe`。现在：
+
+- `.iss` 不再定义版本号，缺 `AppVersion` 时在预处理阶段 `#error` 直接失败（不会悄悄产出旧名字）；
+- 新增 `packaging/windows/build-installer.ps1`：从 `Cargo.toml` 的 `[workspace.package] version`
+  读出唯一版本号，再 `ISCC /DAppVersion=<version>` 注入，产物名即
+  `dist/MicWeave-<version>-x64-setup.exe`；ISCC 不存在、退出码非 0、或退出码 0 但产物缺失
+  都会明确报错；
+- `release.yml` 的 Windows 作业改为调用该脚本；macOS pkg（`MicWeave-<ver>.pkg`）、
+  deb（`micweave_<ver>_<arch>.deb`）、AppImage（`MicWeave-<ver>-x86_64.AppImage`）已核对，
+  三者本来就默认从 `Cargo.toml` 取版本，无需改动。
+
+### 本地验证
+
+- `cargo build --release -p micweave-gui`：不再出现 LNK4099 告警；
+- `build-installer.ps1 -SkipBuild -Iscc <桩>`：实际收到 `/DAppVersion=0.2.5` 与
+  `packaging\windows\MicWeave.iss` 两个参数；桩未产出文件时脚本按预期抛
+  「ISCC 成功退出但没有产物」；
+- `cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（236 项）全绿。
+
+**未验证**：本机没有 Inno Setup，真实安装包未编译；发布作业的 staging 逻辑没有在 Actions
+上跑过（等外置脚本推送后观察）。Windows GUI 与 Android APK 仅随版本号重建。
 
 ## [0.2.4] — 2027-01-01
 

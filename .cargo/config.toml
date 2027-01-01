@@ -1,0 +1,14 @@
+# 仓库级 cargo 配置（目前只用于 Windows/MSVC 的链接告警）。
+#
+# 为什么需要它：Windows(MSVC) 上 `audiopus_sys` 用的是 crate 内自带的**预编译静态 libopus**，
+# 那些 .obj 里带着 /Zi 调试目录，链接时链接器会去找 `libopus.pdb`，找不到就为每个目标文件
+# 刷一条：
+#   warning LNK4099: PDB 'libopus.pdb' was not found with 'libaudiopus_sys-....rlib(...)';
+#                    linking object as if no debug info
+# 一条 GUI release 构建能刷出几十条，把真正的告警淹没掉。
+#
+# 这不是我们的代码问题，也无法从源码侧修（libopus 是依赖里的二进制，我们不重编它）；
+# LNK4099 只影响**依赖库的调试信息**，不影响发布物本身。因此在链接阶段只忽略 4099 这一条。
+# 不要改成 `-A linker_messages`：那会把我们自己代码的真实链接告警一起吞掉。
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/IGNORE:4099"]

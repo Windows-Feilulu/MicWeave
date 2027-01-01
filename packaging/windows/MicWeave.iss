@@ -1,7 +1,8 @@
 ; MicWeave Windows installer (Inno Setup 6+).
 ;
-; 构建：先 `cargo build --release -p micweave-gui`，再用 Inno Setup 编译本脚本：
-;   iscc packaging\windows\MicWeave.iss
+; 构建：先 `cargo build --release -p micweave-gui`，再用
+;   powershell -File packaging\windows\build-installer.ps1
+; 编译本脚本（该脚本从 Cargo.toml 读版本号再调用 ISCC；不要直接 iscc 裸跑）。
 ; 产物：dist\MicWeave-<version>-x64-setup.exe
 ;
 ; 安装包**只包含 GUI**（micweave-gui.exe，无控制台窗口）。CLI（micweave.exe）不是发布物，
@@ -10,7 +11,14 @@
 ; （推荐 VB-Audio Virtual Cable），本安装器不包含任何内核驱动，也不需要驱动签名。
 
 #define AppName "MicWeave"
-#define AppVersion "0.1.0"
+; 版本号**不写死**在脚本里：由 ISCC /DAppVersion=<version> 注入，唯一来源是
+; Cargo.toml 的 [workspace.package] version。
+; 构建入口：packaging\windows\build-installer.ps1（它读 Cargo.toml 再调用 ISCC）。
+; 直接 `iscc MicWeave.iss` 而不传参会在预处理阶段报错，避免再次出现
+; 「安装包文件名停在旧版本」这类不一致。
+#ifndef AppVersion
+  #error AppVersion is not defined: use packaging\windows\build-installer.ps1, or pass /DAppVersion=<version> to ISCC
+#endif
 #define AppPublisher "MicWeave Contributors"
 #define AppGuiExe "micweave-gui.exe"
 #define ProjectRoot "..\.."

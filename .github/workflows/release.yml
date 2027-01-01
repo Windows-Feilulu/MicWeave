@@ -91,7 +91,10 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
       - name: Build installer
-        run: "& 'C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe' packaging\\windows\\MicWeave.iss"
+        # 版本号由 packaging/windows/build-installer.ps1 从 Cargo.toml 的
+        # [workspace.package] version 读出后 `ISCC /DAppVersion=` 注入，.iss 里不再写死，
+        # 产物名因此跟随实际版本（dist/MicWeave-<version>-x64-setup.exe）。
+        run: pwsh -NoProfile -File packaging/windows/build-installer.ps1 -SkipBuild
       - uses: actions/upload-artifact@v6
         with:
           name: micweave-windows
@@ -179,17 +182,75 @@ jobs:
       - uses: actions/download-artifact@v6
         with:
           path: release-assets
+          # 注意：merge-multiple 只合并「各 artifact 的顶层目录」，artifact 内部仍然保留
+          # 上传时的相对目录（Android 的是 apk/release/app-release.apk、bundle/release/*.aab，
+          # Linux 的 .deb/.AppImage 在顶层）。所以下面的解析一律用 `find -type f` 递归找，
+          # 不要假设文件在 release-assets 的第一层。
           merge-multiple: true
 
-      - name: Check that all four platforms produced artifacts
-        # 缺任何一个平台就直接失败：发布页不允许「少一个平台」还安静成功。
-        # （AppImage 等步骤已经用 if-no-files-found: error 兜过一层，这里是汇总校验。）
+      - name: Stage release assets (single source of paths)
+        # 本步骤是**唯一**决定「哪个文件、叫什么名」的地方：先把四平台产物递归找出来、
+        # 复制成扁平且带版本号的名字放进 final/，后面校验与上传都只看 final/*。
+        # 这样就不会出现「校验查顶层、上传却取子目录」这类二次不一致。
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          ls -l release-assets
+          ver="${TAG#v}"
+          mkdir -p final
+
+          # find_asset <描述> <find 参数...>：递归找，找不到就失败并打印整棵下载树；
+          # 找到多个就提示并用第一个。刻意不用 `| head -n1`（pipefail 下 SIGPIPE 会把步骤带挂）。
+          find_asset() {
+            local what="$1"
+            shift
+            local hits count first
+            hits="$(find release-assets -type f "$@" | sort)"
+            if [ -z "$hits" ]; then
+              echo "::error::missing $what (searched release-assets recursively with: $*)"
+              echo "downloaded tree:"
+              find release-assets -type f | sort
+              exit 1
+            fi
+            count="$(printf '%s\n' "$hits" | grep -c '')"
+            if [ "$count" -gt 1 ]; then
+              echo "::warning::multiple candidates for $what, using the first:"
+              printf '%s\n' "$hits"
+            fi
+            first="${hits%%$'\n'*}"
+            printf '%s\n' "$first"
+          }
+
+          exe="$(find_asset 'windows installer' -name '*.exe')"
+          deb="$(find_asset 'linux deb' -name '*.deb')"
+          appimage="$(find_asset 'linux AppImage' -name '*.AppImage')"
+          pkg="$(find_asset 'macos pkg' -name '*.pkg')"
+          # Android artifact 里同时有 apk/debug/*.apk，只取 release 变体。
+          apk="$(find_asset 'android release apk' -name '*.apk' ! -name '*debug*')"
+          # AAB 是可选资产（debug/release 之外多给一份），没有不报错。
+          aab="$(find release-assets -type f -name '*.aab' | sort)"
+          aab="${aab%%$'\n'*}"
+
+          cp "$exe"      "final/micweave-${ver}-windows-x64-setup.exe"
+          cp "$deb"      "final/"
+          cp "$appimage" "final/"
+          cp "$pkg"      "final/"
+          cp "$apk"      "final/micweave-${ver}-android.apk"
+          if [ -n "$aab" ]; then
+            cp "$aab" "final/micweave-${ver}-android.aab"
+          fi
+
+          echo "staged assets:"
+          ls -l final
+
+      - name: Check the four platforms are present
+        # 只校验 final/（与上传同一份目录）。缺平台就不发版。
+        run: |
+          set -euo pipefail
           need() {
-            if ! compgen -G "release-assets/$1" > /dev/null; then
-              echo "::error::missing $2 artifact (release-assets/$1)"
+            if ! compgen -G "final/$1" > /dev/null; then
+              echo "::error::missing $2 artifact (final/$1)"
+              ls -l final
               exit 1
             fi
           }
@@ -197,17 +258,7 @@ jobs:
           need '*.deb' 'linux deb'
           need '*.AppImage' 'linux AppImage'
           need '*.pkg' 'macos pkg'
-          need '*-release.apk' 'android release apk'
-
-      - name: Rename the Android APK
-        # 上游 artifact 里叫 app-release.apk，挂到 Release 上要能一眼看出是哪个版本/平台。
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          ver="${TAG#v}"
-          mv release-assets/app-release.apk "release-assets/micweave-${ver}-android.apk"
-          ls -l release-assets
+          need '*-android.apk' 'android release apk'
 
       - name: Create or update the GitHub Release
         # 用 gh CLI（runner 自带）而不是第三方 action：少一个供应链依赖，行为也更容易核对。
@@ -219,7 +270,7 @@ jobs:
           NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
-          assets=(release-assets/*)
+          assets=(final/*)
           if gh release view "$TAG" > /dev/null 2>&1; then
             echo "release $TAG exists; uploading assets with --clobber"
             gh release upload "$TAG" "${assets[@]}" --clobber

@@ -98,10 +98,13 @@ micweave virtual list
 | Linux | `micweave_<版本>_amd64.deb`、`MicWeave-<版本>-x86_64.AppImage` | 含 GUI 与 CLI；deb 声明 `pipewire` 依赖 |
 | Android | `app-debug.apk`、`app-release.apk`、`app-release.aab` | 均可安装；未提供自备 keystore 时 release 用 AGP 调试证书签名（上架前需换正式证书） |
 
-打包脚本位于 `packaging/`：`windows/MicWeave.iss`（Inno Setup）、
-`linux/build-deb.sh`、`linux/build-appimage.sh`、`macos/build-pkg.sh`，
+打包脚本位于 `packaging/`：`windows/build-installer.ps1`（读 `Cargo.toml` 的
+`[workspace.package] version` 后调用 `windows/MicWeave.iss`）、`linux/build-deb.sh`、
+`linux/build-appimage.sh`、`macos/build-pkg.sh`，
 可在本地或 CI 执行；四个脚本都只打包 GUI，先执行
-`cargo build --release -p micweave-gui`。CLI（`micweave`）不是发布物，需要校准时用
+`cargo build --release -p micweave-gui`。版本号只有一个来源（`Cargo.toml` 的
+workspace version），四个平台的产物名都由它派生，不要在打包脚本里写死版本。
+CLI（`micweave`）不是发布物，需要校准时用
 `cargo build --release -p micweave-cli` 临时构建。
 
 ## 5. 可选的 AEC 组件（LocalVQE）
