@@ -53,6 +53,14 @@ pub struct AecDiagnostics {
     pub far_clip_ratio: f64,
     /// 麦克风与回声估计的相干度（0..=1）。
     pub coherence: f32,
+    /// 麦克风噪声底法在线估计的「理论 ERLE 上限」（dB）：回声在场帧的平均功率与最近
+    /// 最安静一帧的功率之比。消到噪声底以下既听不出来也没有意义，所以它就是**这份采集
+    /// 条件下能给的最大消回量**。0 = 样本还不够，尚未估计出来。
+    pub headroom_db: f32,
+    /// 已达占比：`ERLE 均值 / headroom_db`。1.0 = 已经吃满物理上限，继续调算法没有收益；
+    /// 大于 1 说明噪声底被残余抑制/安静帧低估（残余抑制能压到噪声底以下，但那是「压掉」
+    /// 而不是「消掉」）。
+    pub headroom_achieved: f32,
     /// 分区块数 / 覆盖的回声尾巴 / 块长（毫秒）。
     pub partitions: usize,
     pub tail_ms: f32,

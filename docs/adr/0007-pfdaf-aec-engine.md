@@ -69,7 +69,8 @@ ADR-0004 把「LocalVQE 神经网络 AEC + NLMS 回退」定为方案。真机�
 - 界面删除 CPU/GPU 单选与「远端参考延迟」输入；状态文件 `aec.backend` 现在是
   `pfda-cpu`（兜底时为 `nlms-cpu`），并新增 `aec.engine` 诊断块
   （`estimated_delay_ms` / `delay_confidence` / `erle_curve_db` / `erle_filter_db` /
-  `double_talk_ratio` / `far_clip_ratio` / `coherence` / `partitions` / `tail_ms`）。
+  `double_talk_ratio` / `far_clip_ratio` / `coherence` / `headroom_db` / `headroom_achieved` /
+  `partitions` / `tail_ms`）。
 - 诊断报告增补「自动估计延迟与置信度」「ERLE 曲线」「非线性与双讲」三块。
 - 单元测试固化效果：`pfda::tests::pfda_beats_nlms_with_the_same_echo_path`、
   `erle_target_on_reverberant_nonlinear_path`、`auto_delay_is_estimated_for_unknown_offsets`、

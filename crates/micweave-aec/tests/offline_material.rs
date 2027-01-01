@@ -95,20 +95,26 @@ fn nlms_echo_cancel(
     let mut x = vec![0.0f64; taps];
     let mut out = vec![0.0f32; mic.len()];
     let mut power = 1e-6f64;
+    let mut win_energy = 1e-9f64;
     for n in 0..mic.len() {
         // 回声到达麦克风时刻 n，对应参考的第 n - lag 个样本
         let sample = if n >= lag { far[n - lag] as f64 } else { 0.0 };
+        // 移位寄存器：进一个、出一个，窗口能量增量维护。
+        let dropped = x[taps - 1];
         x.copy_within(0..taps - 1, 1);
         x[0] = sample;
+        win_energy = (win_energy + sample * sample - dropped * dropped).max(0.0);
         power = 0.9995 * power + 0.0005 * sample * sample;
         let mut y = 0.0f64;
         for (wi, xi) in w.iter().zip(x.iter()) {
             y += wi * xi;
         }
         let e = mic[n] as f64 - y;
-        // 两种归一化：经典（除以窗口能量和，μ∈(0,2) 内稳定）vs 过驱（除以平均功率，快 L 倍）。
+        // 两种归一化：
+        //  * `stable`：除以**瞬时窗口能量** Σx²（标准 NLMS，μ∈(0,2) 稳定）——这是合法的线性上界参照；
+        //  * 否则：除以平滑平均功率（等效步长 ×L ≈ 1075），属过驱，在「混响 + 非线性」用例上直接发散。
         let scale = if stable {
-            mu / (power * taps as f64 + 1e-9)
+            mu / (win_energy + 1e-9)
         } else {
             mu / (power + 1e-9)
         };
@@ -335,6 +341,43 @@ fn offline_material_rerun() {
         best.1
     );
 
+    // 0) 噪声底与「理论最大 ERLE」。
+    //
+    //    完美线性抵消之后，输出里只剩麦克风噪声底（以及近端/环境声），所以
+    //    **理论上限 = 回声电平 − 噪声底**。用 50 ms 块功率的最低 5% 估噪声底，
+    //    最响 20% 估回声段电平；两者之差就是任何线性滤波器都不可能越过的天花板。
+    let blk = (rate as usize / 20).max(1);
+    let blocks: Vec<f64> = mic[..n]
+        .chunks_exact(blk)
+        .map(|c| c.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / c.len() as f64)
+        .collect();
+    let total_power = micweave_core::signal::power_db(&mic[..n]) as f64;
+    let mut sorted = blocks.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let quiet_n = (sorted.len() / 20).max(1);
+    let noise_power = sorted[..quiet_n].iter().sum::<f64>() / quiet_n as f64;
+    let loud_n = (sorted.len() / 5).max(1);
+    let loud_power = sorted[sorted.len() - loud_n..].iter().sum::<f64>() / loud_n as f64;
+    let echo_power = (10f64.powf(total_power / 10.0) - noise_power).max(1e-20);
+    let bound_total = 10.0 * (echo_power / noise_power).log10();
+    let bound_loud = 10.0 * (loud_power / noise_power).log10();
+    let quiet_blocks = blocks.iter().filter(|p| **p < noise_power * 4.0).count() as f64;
+    println!(
+        "\n噪声底（最安静 5% 的 50 ms 块）{:.1} dBFS · 最响 20% {:.1} dBFS · 整段 {:.1} dBFS · 回声传输增益 {:.1} dB",
+        db(noise_power.sqrt()),
+        db(loud_power.sqrt()),
+        total_power,
+        total_power - micweave_core::signal::power_db(&reference[..n]) as f64
+    );
+    println!(
+        "回声 − 噪声底：整段口径 {bound_total:.1} dB · 最响段口径 {bound_loud:.1} dB → \
+         **理论最大 ERLE ≈ {bound_total:.1}～{bound_loud:.1} dB**"
+    );
+    println!(
+        "低于「噪声底 +6 dB」的块占比 {:.0}%（越高说明回声空隙越多、噪声底越可信）",
+        quiet_blocks / blocks.len() as f64 * 100.0
+    );
+
     // 2) 实际引擎（与线上同一套参数：12 × 16 ms，mu 0.1 + 分区块比例步长）
     let mut engine = PfdaAec::new(PfdaConfig::default()).expect("engine");
     let mut out_engine = vec![0.0f32; n];
@@ -356,29 +399,45 @@ fn offline_material_rerun() {
         diag.coherence
     );
 
-    // 3) 理想 NLMS 上界（同一延迟，3072 抽头 = 192 ms）；stable=true 是「合法上界」，
-    //    stable=false 是过驱版本（只在完美可预测的素材上好看，真实路径会发散，仅作对照）。
-    let nlms = nlms_echo_cancel(&mic[..n], &reference[..n], best.0, 3072, 0.35, false);
-    let nlms_stable = nlms_echo_cancel(&mic[..n], &reference[..n], best.0, 3072, 1.0, true);
+    // 3) 理想 NLMS 上界（**已知延迟 2909 样本**，3072 抽头 = 192 ms）。
+    //    这是「证伪延迟估计误差」的对照：延迟给定为真值，不再依赖自动估计。
+    //    stable=true 是合法上界（瞬时窗口能量归一化）；stable=false 是过驱版本（会发散，仅作对照）。
+    let known_lag = 2909usize;
+    let nlms = nlms_echo_cancel(&mic[..n], &reference[..n], known_lag, 3072, 0.35, false);
+    let nlms_stable = nlms_echo_cancel(&mic[..n], &reference[..n], known_lag, 3072, 1.0, true);
+    let nlms_stable_half = nlms_echo_cancel(&mic[..n], &reference[..n], known_lag, 3072, 0.5, true);
 
     let sec = rate as usize;
     let e_engine = erle_by_second(&mic[..n], &out_engine[..n], sec);
     let e_nlms = erle_by_second(&mic[..n], &nlms[..n], sec);
-    println!("\nsec\t引擎ERLE\t理想NLMS ERLE");
-    for (i, (a, b)) in e_engine.iter().zip(e_nlms.iter()).enumerate() {
-        println!("{i}\t{a:.1} dB\t\t{b:.1} dB");
+    let e_stable = erle_by_second(&mic[..n], &nlms_stable[..n], sec);
+    let e_stable_half = erle_by_second(&mic[..n], &nlms_stable_half[..n], sec);
+    println!("\nsec\t引擎ERLE\t稳定NLMS(μ1.0)\t稳定NLMS(μ0.5)\t过驱NLMS");
+    for (i, a) in e_engine.iter().enumerate() {
+        println!(
+            "{i}\t{a:.1} dB\t\t{:.1} dB\t\t{:.1} dB\t\t{:.1} dB",
+            e_stable[i], e_stable_half[i], e_nlms[i]
+        );
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let last = |v: &[f64]| v.last().copied().unwrap_or(0.0);
     println!(
-        "均值：引擎 {:.1} dB · 过驱 NLMS {:.1} dB · 稳定 NLMS {:.1} dB",
+        "均值：引擎 {:.1} · 稳定NLMS(μ1.0) {:.1} · 稳定NLMS(μ0.5) {:.1} · 过驱NLMS {:.1} dB",
         mean(&e_engine),
-        mean(&e_nlms),
-        mean(&erle_by_second(&mic[..n], &nlms_stable[..n], sec))
+        mean(&e_stable),
+        mean(&e_stable_half),
+        mean(&e_nlms)
     );
-    let e_stable = erle_by_second(&mic[..n], &nlms_stable[..n], sec);
     println!(
-        "稳定 NLMS（μ=1.0、3072 抽头、真实 lag）末秒 {:.1} dB —— 这才是「合法上界」",
-        e_stable.last().copied().unwrap_or(0.0)
+        "末秒：引擎 {:.1} · 稳定NLMS(μ1.0) {:.1} · 稳定NLMS(μ0.5) {:.1} dB",
+        last(&e_engine),
+        last(&e_stable),
+        last(&e_stable_half)
+    );
+    println!(
+        "已达占比（末秒 ÷ 理论上限 {bound_total:.1} dB）：引擎 {:.0}% · 稳定NLMS {:.0}%",
+        last(&e_engine) / bound_total * 100.0,
+        last(&e_stable) / bound_total * 100.0
     );
 
     // 4) 参数扫描：定位到底是步长/归一化还是残余抑制限制了消回量。
@@ -420,9 +479,11 @@ fn offline_material_rerun() {
         let curve: Vec<String> = per.iter().map(|v| format!("{v:.1}")).collect();
         let d = engine.diagnostics().expect("diag");
         println!(
-            "{tag} 末秒 {:.1} dB · 线性 {:.1} dB · {per_hop_ms:.3} ms/hop · 曲线 {}",
+            "{tag} 末秒 {:.1} dB · 线性 {:.1} dB · 上限 {:.1} dB（已达 {:.0}%）· {per_hop_ms:.3} ms/hop · 曲线 {}",
             per.last().copied().unwrap_or(0.0),
             d.erle_filter_db,
+            d.headroom_db,
+            d.headroom_achieved * 100.0,
             curve.join("/")
         );
     }

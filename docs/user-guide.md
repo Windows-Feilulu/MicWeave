@@ -451,7 +451,7 @@ sink = { kind = "speaker" }
 | `tick_latency` | 单次调度耗时 p50/p95/p99 |
 | `network` | 本地/对端地址与出站丢弃数 |
 | `aec` | 是否启用/旁路、实际引擎（`pfda-cpu` / `nlms-cpu` / `localvqe-*`）、手填 `delay_ms`、算法延迟、实时 `erle_db` |
-| `aec.engine` | 引擎级诊断：`estimated_delay_ms` / `delay_confidence` / `delay_peak` / `delay_updates` / `delay_searches` / `erle_curve_db` / `erle_filter_db` / `double_talk_ratio` / `far_clip_ratio` / `coherence` / `partitions` / `tail_ms` / `frame_ms`（引擎不提供时为 `null`） |
+| `aec.engine` | 引擎级诊断：`estimated_delay_ms` / `delay_confidence` / `delay_peak` / `delay_updates` / `delay_searches` / `erle_curve_db` / `erle_filter_db` / `double_talk_ratio` / `far_clip_ratio` / `coherence` / `headroom_db` / `headroom_achieved` / `partitions` / `tail_ms` / `frame_ms`（引擎不提供时为 `null`）；`headroom_db` 是麦克风噪声底法在线估计的**理论 ERLE 上限**，`headroom_achieved` 是已吃到的比例（≥1 = 到上限，再调算法无收益，见 [troubleshooting.md](troubleshooting.md)） |
 | `pipeline` | 管线诊断：`capture` / `send` / `receive` / `decode` / `playback` / `loop_stats` 六级指标 + `verdict` 中文结论（详见 [troubleshooting.md §3.1](troubleshooting.md)）；`decode.jitter_*` 是抖动缓冲明细（入队/重复/过期/溢出/裁剪/重对齐/队列深度），`jitter_depth_ms` 是真实的排队时长（`pending_packets × frame_ms`） |
 
 ## 7. 退出码

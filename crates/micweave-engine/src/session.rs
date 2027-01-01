@@ -2902,6 +2902,25 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
                 engine.erle_filter_db
             ));
         }
+        if engine.headroom_db > 0.0 {
+            out.push_str(&format!(
+                "- 理论 ERLE 上限（麦克风噪声底法）：{:.1} dB · 已达 {:.0}%\n",
+                engine.headroom_db,
+                engine.headroom_achieved * 100.0
+            ));
+            out.push_str(
+                "- 上限怎么来的：远端有活动那几帧的麦克风功率均值 ÷ 最近约 6 s 里最安静一帧\
+                 （≈麦克风噪声底）。消到噪声底以下既听不出来、也无法再用「麦克风里还有回声」\
+                 来度量，所以这个数就是当前采集条件能给的最大消回量。「已达」接近 100% 时\
+                 继续调算法不会有收益，要提升只能改采集条件（见「建议重测条件」）\n",
+            );
+            if engine.headroom_achieved > 1.05 {
+                out.push_str(
+                    "- 已达占比大于 100%：残余抑制能压到噪声底以下，但那是「压掉」不是「消掉」；\
+                     也可能噪声底被安静帧的低谷低估，按「已到上限」理解即可\n",
+                );
+            }
+        }
         if let Some(curve) = erle_curve_summary(&engine.erle_curve_db) {
             out.push_str(&format!(
                 "- ERLE 曲线（每点 {:.0} ms，等距采样）：{curve} dB\n",
@@ -2952,6 +2971,29 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
             out.push_str(&format!("- {action}\n"));
         }
     }
+
+    out.push_str("\n## 建议重测条件\n\n");
+    out.push_str(
+        "> ERLE 的天花板由采集条件决定。上面「消回效果」里的数只有在下面这些条件下才代表\
+         算法能力；不满足时先把条件补齐再复测，否则再怎么调算法都不会变好。\n\n",
+    );
+    out.push_str(
+        "- **外放音量提到接近满幅**：回声电平越接近麦克风满幅，能消的动态范围越大。\
+         实测素材（参考/麦克风都只有 −52 dBFS 量级）理论最大 ERLE 只有 ~18 dB，\
+         这种情况下 15~16 dB 已经接近天花板\n",
+    );
+    out.push_str(
+        "- **手机贴近电脑麦克风**：外放增益高、直达声占比大，混响与非线性失真都少；\
+         距离远时会先撞上噪声底\n",
+    );
+    out.push_str("- **关掉风扇/空调等背景噪声**：噪声底越低，可消回的空间越大\n");
+    out.push_str(
+        "- **手机不要静音、关闭「通话降噪/免提优化」**：这类处理会给回声加上时变非线性，\
+         线性滤波器消不掉\n",
+    );
+    out.push_str(
+        "- **每次复测 10 s 以上**，中途不要切换前台应用或改音量（设备链路一变，滤波器就得重新收敛）\n",
+    );
 
     out.push_str("\n## 附：链路快照\n\n");
     out.push_str("> 回声诊断成立的前提是音频链路本身正常；下面几项用来排除「根本没收/没发」。\n\n");
@@ -4220,6 +4262,8 @@ mod tests {
                     double_talk_ratio: 0.18,
                     far_clip_ratio: 0.004,
                     coherence: 0.73,
+                    headroom_db: 17.5,
+                    headroom_achieved: 0.94,
                     partitions: 12,
                     tail_ms: 192.0,
                     frame_ms: 16.0,

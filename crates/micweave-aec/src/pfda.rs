@@ -60,6 +60,10 @@ const FFT_N: usize = 2 * BLOCK;
 const BINS: usize = FFT_N / 2 + 1;
 /// ERLE 曲线保留的点数（每点 16 ms → 约 4 s）。
 const ERLE_CURVE_LEN: usize = 240;
+/// 噪声底估计的滑动窗块数（16 ms × 375 ≈ 6 s）：取窗内最小块功率当噪声底。
+const HEADROOM_WINDOW_BLOCKS: usize = 375;
+/// 至少要有这么多「远端在场」块（≈1 s）才给出上限估计，否则样本不足不出数。
+const HEADROOM_MIN_BLOCKS: u64 = 62;
 
 #[derive(Debug, Clone)]
 pub struct PfdaConfig {
@@ -292,6 +296,13 @@ pub struct PfdaAec {
     far_active_blocks: u64,
     coherence: f32,
     last_erle: f32,
+    /// 最近 [`HEADROOM_WINDOW_BLOCKS`] 块的麦克风功率（窗内最小值 = 噪声底）。
+    mic_block_power: VecDeque<f32>,
+    /// 「远端在场」块的麦克风功率累计（均值 = 回声电平）。
+    echo_power_sum: f64,
+    echo_power_blocks: u64,
+    /// 噪声底法估计出的理论 ERLE 上限（dB，0 = 尚未估计出来）。
+    headroom_db: f32,
     bypassed: bool,
 }
 
@@ -370,6 +381,10 @@ impl PfdaAec {
             far_active_blocks: 0,
             coherence: 0.0,
             last_erle: 0.0,
+            mic_block_power: VecDeque::with_capacity(HEADROOM_WINDOW_BLOCKS),
+            echo_power_sum: 0.0,
+            echo_power_blocks: 0,
+            headroom_db: 0.0,
             cfg,
             bypassed: false,
         })
@@ -574,6 +589,41 @@ impl PfdaAec {
         self.finish_metrics(stats, mic, out);
     }
 
+    /// 用「回声电平 − 麦克风噪声底」在线估计理论 ERLE 上限。
+    ///
+    /// 为什么需要这个数：ERLE 本身没有绝对好坏，它的天花板由采集条件决定——消到麦克风
+    /// 噪声底以下既听不出来、也无法再用「麦克风里有回声」来衡量。所以
+    /// * 噪声底 = 最近 [`HEADROOM_WINDOW_BLOCKS`] 块（≈6 s）里**最安静一块**的功率；
+    /// * 回声电平 = **远端有活动**那些块的平均功率；
+    ///
+    /// 两者之比（dB）就是这份素材/链路能给的消回上限，`headroom_achieved` 是已吃到的比例。
+    /// 离线素材上这套口径与「整段 RMS − 最安静 5% 块」量级一致（11 dB 量级），
+    /// 只在远端持续放音时偏乐观（回声电平用的是回声在场帧）。
+    fn update_headroom(&mut self, mic_power: f64, far_active: bool) {
+        self.mic_block_power.push_back(mic_power as f32);
+        while self.mic_block_power.len() > HEADROOM_WINDOW_BLOCKS {
+            self.mic_block_power.pop_front();
+        }
+        if far_active {
+            self.echo_power_sum += mic_power;
+            self.echo_power_blocks += 1;
+        }
+        if self.echo_power_blocks < HEADROOM_MIN_BLOCKS {
+            return;
+        }
+        let noise = self
+            .mic_block_power
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min) as f64;
+        let echo = self.echo_power_sum / self.echo_power_blocks as f64;
+        self.headroom_db = if noise > 1e-12 && echo > noise {
+            (10.0 * (echo / noise).log10()) as f32
+        } else {
+            0.0
+        };
+    }
+
     /// 频域/时域两条核共用的指标收尾：ERLE、线性抑制量、相干度、自适应延迟。
     fn finish_metrics(&mut self, stats: BlockStats, mic: &[f32], out: &[f32]) {
         let BlockStats {
@@ -613,6 +663,7 @@ impl PfdaAec {
             let c = (corr / (mic_power.sqrt() * y_power.sqrt())) as f32;
             self.coherence += (c.clamp(0.0, 1.0) - self.coherence) * 0.05;
         }
+        self.update_headroom(mic_power, far_active);
         self.update_delay(far_active, double_talk);
         self.prev_far.copy_from_slice(&self.delayed);
         self.prev_mic.copy_from_slice(mic);
@@ -863,6 +914,7 @@ impl PfdaAec {
         }
 
         // 11) 自适应延迟（用原始参考/麦克风，不受滤波与增益影响）。
+        self.update_headroom(mic_power, far_active);
         self.update_delay(far_active, double_talk);
 
         self.prev_far.copy_from_slice(&self.delayed);
@@ -935,6 +987,10 @@ impl AecEngine for PfdaAec {
         self.coherence = 0.0;
         self.last_erle = 0.0;
         self.erle_filter_db = 0.0;
+        self.mic_block_power.clear();
+        self.echo_power_sum = 0.0;
+        self.echo_power_blocks = 0;
+        self.headroom_db = 0.0;
         self.far_clip_count = 0;
         self.far_samples = 0;
         self.blocks_since_search = 0;
@@ -953,6 +1009,12 @@ impl AecEngine for PfdaAec {
     }
 
     fn diagnostics(&self) -> Option<AecDiagnostics> {
+        // 「已达占比」用曲线均值而不是最后一帧：单帧 ERLE 在安静块上抖动很大。
+        let erle_mean = if self.erle_curve.is_empty() {
+            0.0
+        } else {
+            self.erle_curve.iter().map(|v| *v as f64).sum::<f64>() / self.erle_curve.len() as f64
+        };
         Some(AecDiagnostics {
             estimated_delay_ms: self.delay_ms,
             delay_confidence: self.delay_confidence,
@@ -972,6 +1034,12 @@ impl AecEngine for PfdaAec {
                 0.0
             },
             coherence: self.coherence,
+            headroom_db: self.headroom_db,
+            headroom_achieved: if self.headroom_db > 1.0 {
+                (erle_mean / self.headroom_db as f64) as f32
+            } else {
+                0.0
+            },
             partitions: self.cfg.partitions,
             tail_ms: (self.cfg.partitions * BLOCK * 1000 / AEC_SAMPLE_RATE as usize) as f32,
             frame_ms: (BLOCK * 1000 / AEC_SAMPLE_RATE as usize) as f32,
