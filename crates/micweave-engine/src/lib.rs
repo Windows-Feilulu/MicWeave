@@ -31,5 +31,5 @@ pub use network::{
 pub use session::{
     diagnostics_markdown, export_diagnostics, export_diagnostics_to, run_session, set_data_dir,
     AecStatus, ClientStatus, ForwardEdge, NetworkStatus, RouteReport, SessionControl,
-    SessionHandle, SessionOptions, SessionReport, StatusFile,
+    SessionHandle, SessionOptions, SessionReport, StatusFile, TxStreamStatus,
 };

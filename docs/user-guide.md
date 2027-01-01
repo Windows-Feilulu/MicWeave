@@ -416,13 +416,16 @@ sink = { kind = "speaker" }
 
 ## 5. AEC 使用建议
 
-- AEC **按客户端**运行：参考信号就是**该客户端上传的音频**，近端是本机麦克风，输出按客户端
-  单独编码发回。因此每个客户端都有自己的延迟估计、滤波器与 ERLE，互不影响。
+- AEC **按客户端**运行：参考信号就是**该客户端上传的音频**，近端是本机麦克风。因此每个
+  客户端都有自己的延迟估计、滤波器与 ERLE，互不影响。
 - 界面在「客户端」面板里每客户端一行：勾选「AEC（本客户端）」、选本机设备（该客户端声音
   外放的位置）、看自动估计延迟/置信度/ERLE。桌面端**没有**「默认对客户端启用」总开关，
   `aec.enabled` 只对移动端/配置文件生效。
-- **勾上某个客户端的 AEC 就会立刻打开本机麦克风并开始消回**，不需要先点「开始采集」；
-  「开始采集」只负责「把麦克风音频推给勾选的客户端」，服务端默认一个客户端都不勾。
+- **AEC 是本地处理**：消完回声的近端音频按该客户端那一行的「去向」落地（本机输出设备）或
+  转发（别的客户端），**不会编码后回传给该客户端自己**。勾上 AEC 不会让该客户端多收一个字节。
+- **麦克风只由用户显式的「开始采集」打开**：勾 AEC 不会单独开设备、也不会单独发流
+  （没有近端就没有可消的回声，AEC 实例保持空闲状态）。「开始采集」只负责「把麦克风音频
+  推给勾选的客户端」，服务端默认一个客户端都不勾。
 - 想消掉「对端听到自己的回声」只需两件事：勾上该客户端的 AEC，且**该客户端的声音真的在
   本机外放**（去向选具体设备，而不是「不转发」或虚拟声卡）。
 - 路由上的 `processing = [ { kind = "aec" } ]` 不再是 AEC 的落点（保留只为兼容旧配置，
@@ -453,6 +456,8 @@ sink = { kind = "speaker" }
 | `routes[].device` / `device_state` / `hotplug_events` | 绑定设备、`ok`/`degraded`、热插拔次数 |
 | `tick_latency` | 单次调度耗时 p50/p95/p99 |
 | `network` | 本地/对端地址与出站丢弃数 |
+| `network.tx_kbps` / `rx_kbps` | 实时出站/入站速率（kbit/s，**只算音频负载**，不含 UDP/IP 包头与保活包）；界面按本端视角标注「发送 / 接收」 |
+| `network.tx_streams[]` | **出站构成**：每条出站流一行（`label` 流名、`kind` = `push` 原始推流 / `aec` AEC 落地 / `forward` 客户端转发 / `linktest` 通讯测试、`stream_id`、`targets` 收件客户端、`bytes` 累计负载字节、`kbps`）。空闲会话这里应当没有任何非 0 行 |
 | `aec` | 是否启用/旁路、实际引擎（`pfda-cpu` / `nlms-cpu` / `localvqe-*`）、手填 `delay_ms`、算法延迟、实时 `erle_db` |
 | `aec.engine` | 引擎级诊断：`estimated_delay_ms` / `delay_confidence` / `delay_correlation` / `delay_peak` / `delay_accepts` / `delay_updates` / `delay_searches` / `erle_curve_db` / `erle_filter_db` / `double_talk_ratio` / `far_clip_ratio` / `coherence` / `headroom_db` / `headroom_achieved` / `partitions` / `tail_ms` / `frame_ms`（引擎不提供时为 `null`）；`headroom_db` 是麦克风噪声底法在线估计的**理论 ERLE 上限**，`headroom_achieved` 是已吃到的比例——**验收主指标**（≥0.9 达标，见 [troubleshooting.md](troubleshooting.md)）；延迟有两条采信证据（`delay_confidence` 主峰清晰度 / `delay_correlation` 主峰 lag 上的归一化互相关），`delay_accepts` 是采信次数、`delay_updates` 是真正改写的次数 |
 | `pipeline` | 管线诊断：`capture` / `send` / `receive` / `decode` / `playback` / `loop_stats` 六级指标 + `verdict` 中文结论（详见 [troubleshooting.md §3.1](troubleshooting.md)）；`decode.jitter_*` 是抖动缓冲明细（入队/重复/过期/溢出/裁剪/重对齐/队列深度），`jitter_depth_ms` 是真实的排队时长（`pending_packets × frame_ms`） |

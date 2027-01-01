@@ -76,6 +76,11 @@ pub struct ClientStatus {
     /// Instantaneous inbound / outbound throughput attributed to this client.
     pub rx_kbps: f64,
     pub tx_kbps: f64,
+    /// 这个客户端自会话开始累计的负载字节（不含包头）。
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
     /// 这路音频的去向（本机目的地名和/或 `remote:N`，逗号分隔）。
     pub destination: Option<String>,
     /// 对端音频序号的跳变次数 / 跳过的帧数（不为 0 说明对端序号本身不连续）。
@@ -88,6 +93,27 @@ pub struct ClientStatus {
     pub seq_duplicates: u64,
     #[serde(default)]
     pub seq_backwards: u64,
+}
+
+/// 一条出站流的分项统计（状态里的「出站构成」）。
+///
+/// 只有一个 `tx_kbps` 时看不出这些字节是谁发出去的：曾经出现「没点开始采集、对端仍收到
+/// ~30 KB/s」，却无法判断是原始推流、AEC 回传还是客户端音频转发造成的。这里按流逐条列出，
+/// 总速率 ≈ 各条之和（保活包负载为 0，本来就不计入；丢包会让总速率略小）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TxStreamStatus {
+    /// 流名：源路由名（原始推流 / AEC 落地），或 `remote:<客户端>`（客户端音频转发）。
+    pub label: String,
+    /// `push` = 本机采集原始推流；`aec` = AEC 处理后的近端音频；`forward` = 客户端音频转发；
+    /// `linktest` = 通讯数据测试的探测包。
+    pub kind: String,
+    pub stream_id: u16,
+    /// 收件客户端编号（只落在本机输出设备的流为空）。
+    pub targets: Vec<ClientId>,
+    /// 自会话开始累计的负载字节（不含 UDP/IP 包头）。
+    pub bytes: u64,
+    /// 最近一个采样窗口的速率（kbit/s，按真实间隔换算）。
+    pub kbps: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,10 +135,15 @@ pub struct NetworkStatus {
     pub tx_bytes: u64,
     pub rx_bytes: u64,
     /// Instantaneous throughput in kbit/s, resampled every status write.
+    ///
+    /// 只算音频负载（`payload`），不含 UDP/IP 包头的开销，也不含保活包（其负载为 0）。
     pub tx_kbps: f64,
     pub rx_kbps: f64,
     /// 每个已配对客户端的独立状态（服务端会有多条）。
     pub clients: Vec<ClientStatus>,
+    /// 出站流的构成：每条流一行，`kbps` 之和应当等于 `tx_kbps`。
+    #[serde(default)]
+    pub tx_streams: Vec<TxStreamStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -624,11 +655,36 @@ impl DeviceState {
     }
 }
 
+/// 出站流的种类（状态里「出站构成」的分类依据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxKind {
+    /// 本机采集的原始推流（用户勾了「开始采集 → 该客户端」）。
+    Push,
+    /// 按客户端 AEC 处理后的近端音频，跟着该客户端的「去向」落地或转发。
+    Aec,
+    /// 客户端上行音频转发给别的客户端。
+    Forward,
+    /// 通讯数据测试的探测包。
+    LinkTest,
+}
+
+impl TxKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            TxKind::Push => "push",
+            TxKind::Aec => "aec",
+            TxKind::Forward => "forward",
+            TxKind::LinkTest => "linktest",
+        }
+    }
+}
+
 /// 一个本机上行源 → 某个客户端的 Opus 编码流。
 ///
 /// 每个源只有一个编码器：同一帧编码一次后发给所有目标客户端（每路独立单播，不混音）。
 struct RemoteOut {
     stream_id: u16,
+    kind: TxKind,
     encoder: OpusEncoder,
     seq: u32,
     timestamp: u64,
@@ -636,11 +692,16 @@ struct RemoteOut {
     channels: u16,
     payload: Vec<u8>,
     frames: u64,
+    /// 累计真正发出去的负载字节（按实际收件客户端数计，不含包头）。
+    tx_bytes: u64,
+    /// 最近一次发送的收件客户端，状态里显示这条流去了谁那里。
+    targets: BTreeSet<ClientId>,
 }
 
 impl RemoteOut {
     fn new(
         stream_id: u16,
+        kind: TxKind,
         format: AudioFormat,
         frame_ms: usize,
         bitrate: u32,
@@ -654,6 +715,7 @@ impl RemoteOut {
         }
         Ok(Self {
             stream_id,
+            kind,
             encoder,
             seq: 0,
             timestamp: 0,
@@ -661,6 +723,8 @@ impl RemoteOut {
             channels: format.channels,
             payload: vec![0u8; 1500],
             frames: 0,
+            tx_bytes: 0,
+            targets: BTreeSet::new(),
         })
     }
 
@@ -672,41 +736,23 @@ impl RemoteOut {
     ) -> Result<usize> {
         let n = self.encoder.encode(frame, &mut self.payload)?;
         if let Some(tx) = tx {
+            let mut delivered = 0u64;
             for id in targets {
-                let _ = tx.send(OutboundAudio {
+                if tx.send(OutboundAudio {
                     target: Some(*id),
                     stream_id: self.stream_id,
                     seq: self.seq,
                     timestamp: self.timestamp,
                     frame_type: FrameType::Opus,
                     payload: self.payload[..n].to_vec(),
-                });
+                }) {
+                    delivered += 1;
+                }
             }
+            self.tx_bytes += n as u64 * delivered;
         }
-        self.seq = self.seq.wrapping_add(1);
-        self.timestamp += (self.frame_samples / self.channels as usize) as u64;
-        self.frames += 1;
-        Ok(n)
-    }
-
-    /// 只发给一个客户端（按客户端 AEC 的独立上行流）。
-    fn send_to(
-        &mut self,
-        frame: &[f32],
-        client: ClientId,
-        tx: Option<&OutboundSender>,
-    ) -> Result<usize> {
-        let n = self.encoder.encode(frame, &mut self.payload)?;
-        if let Some(tx) = tx {
-            let _ = tx.send(OutboundAudio {
-                target: Some(client),
-                stream_id: self.stream_id,
-                seq: self.seq,
-                timestamp: self.timestamp,
-                frame_type: FrameType::Opus,
-                payload: self.payload[..n].to_vec(),
-            });
-        }
+        self.targets.clear();
+        self.targets.extend(targets.iter().copied());
         self.seq = self.seq.wrapping_add(1);
         self.timestamp += (self.frame_samples / self.channels as usize) as u64;
         self.frames += 1;
@@ -1063,16 +1109,23 @@ struct Graph {
     /// 启用了 AEC 的客户端（按编号排序），tick 里直接遍历，不在音频路径上分配。
     aec_clients: Vec<ClientId>,
     routes: Vec<RouteView>,
+    /// 通讯数据测试累计发出的负载字节（探测包不走 [`RemoteOut`]，单独记一笔，
+    /// 这样「出站构成」的和能对上总速率）。
+    link_tx_bytes: u64,
 }
 
-/// 按客户端编码的上行流键名：`<源名>#<客户端>`。
+/// 按客户端编码的转发流键名：`<源名>#<客户端>`。
 fn aec_out_key(source: &str, client: ClientId) -> String {
     format!("{source}#{client}")
 }
 
-/// 按客户端编码的上行流编号（服务端 → 客户端方向，避免与整条源的共享流撞号）。
-fn aec_stream_id(client: ClientId) -> u16 {
-    0x2000u16.wrapping_add(client)
+/// AEC 转发流的编号。
+///
+/// 号段从 `0x2000` 起，按「客户端 × 源序号」展开：整条源的原始推流用 `1..`（见建流处），
+/// 客户端音频转发用 `0x1000 + 客户端`，三者不撞号。源序号取模 8、客户端取模 4096，
+/// 保证不会溢出 u16（编号只在本端分配，取模撞号需要 4096 个客户端才会发生）。
+fn aec_stream_id(client: ClientId, source_index: usize) -> u16 {
+    0x2000u16 + ((client as u32 % 4096) * 8 + (source_index as u32 % 8)) as u16
 }
 
 fn rms_dbfs(buf: &[f32]) -> f32 {
@@ -1183,9 +1236,12 @@ impl Graph {
                 }
                 // 按客户端 AEC 的远端参考：这个客户端上传的音频就是「在本机放出来、
                 // 又被本机麦克风收回去」的那路信号，直接喂给它自己那套 AEC 实例。
-                if let Some(node) = self.aec.get_mut(peer) {
-                    if node.settings.enabled {
-                        node.stage.feed_reference(&rx.frame_buf)?;
+                // 只有真的在采集（麦克风打开）时才喂：没有近端就没有可消的东西。
+                if env.capture {
+                    if let Some(node) = self.aec.get_mut(peer) {
+                        if node.settings.enabled {
+                            node.stage.feed_reference(&rx.frame_buf)?;
+                        }
                     }
                 }
                 if let Some(dests) = dests {
@@ -1256,50 +1312,44 @@ impl Graph {
                             sink.mix.extend_from_slice(&src.frame_buf);
                         }
                     }
-                    // 只有用户点了「开始采集」才推送（未做 AEC 的）麦克风音频。
-                    //
-                    // 已经启用「按客户端 AEC 上行」的客户端要排除掉：同一个采集帧否则会被
-                    // 编成两条独立的流同时发给它（原始 mic + 消完回声的 mic）。两条流各有
-                    // 自己的 seq，而网桥在 Connect 角色下会把 stream_id 一律改成本端
-                    // ClientId（见 `network.rs` 的上行分支），于是接收端在同一条 wire 流上
-                    // 看到 0,0,1,1,…：一半收包被判成「重复」，抖动缓冲白做一次判重，
-                    // 解码帧数正好只有收包数的一半。
+                    // 「开始采集」= 把本机采集推送给勾选的客户端。只有用户显式打开这个
+                    // 开关才会发（默认关）；AEC 开关不参与这里的判断。
                     if env.push && !dests.clients.is_empty() {
-                        let targets = if self.aec_clients.is_empty() {
-                            &dests.clients
-                        } else {
-                            src.push_targets.clear();
-                            src.push_targets.extend(
-                                dests
-                                    .clients
-                                    .iter()
-                                    .copied()
-                                    .filter(|id| !self.aec_clients.contains(id)),
-                            );
-                            &src.push_targets
-                        };
-                        if !targets.is_empty() {
-                            if let Some(out) = self.outs.get_mut(&src.name) {
-                                let started = Instant::now();
-                                let encoded = out.send(&src.frame_buf, targets, env.outbound);
-                                let elapsed = started.elapsed();
-                                let bytes = timed!("encode", encoded)?;
-                                diag.encoded(1, bytes as u64, elapsed, 0);
-                            }
+                        if let Some(out) = self.outs.get_mut(&src.name) {
+                            let started = Instant::now();
+                            let encoded = out.send(&src.frame_buf, &dests.clients, env.outbound);
+                            let elapsed = started.elapsed();
+                            let bytes = timed!("encode", encoded)?;
+                            diag.encoded(1, bytes as u64, elapsed, 0);
                         }
                     }
                 }
-                // 按客户端 AEC：每个客户端用**自己的上行音频**作参考、消掉本机麦克风里的
-                // 回声后再单独编码发回。它**不依赖任何转发边**——勾上某个客户端的 AEC
-                // 就是「打开麦克风 + 把消完回声的音频发给它」，不需要先点「开始采集」。
+                // 按客户端 AEC：消掉本机麦克风里「这个客户端声音的回声」，结果按该客户端
+                // 那一行的**去向**落地（本机输出设备）或转发（别的客户端）。
+                //
+                // 这里没有、也不该有「编码后发回该客户端」这条路径：AEC 是本地处理，
+                // 客户端指定的去向也从来不是「把原始/处理后音频推回去」的意思。
+                // 因此勾上 AEC 不会让该客户端多收到一个字节。
+                //
+                // 没有「去向」时仍然照跑（结果不落地）：自检要能看 ERLE/延迟，不能因为
+                // 还没选目的地就显示「没在跑」。
                 if env.capture {
                     for index in 0..self.aec_clients.len() {
                         let client = self.aec_clients[index];
-                        let key = aec_out_key(&src.name, client);
+                        let dests = env.routing.remote.get(&client);
+                        // 去向里若真出现「转发给它自己」，剔掉：AEC 结果绝不回传原客户端。
+                        src.push_targets.clear();
+                        if let Some(dests) = dests {
+                            src.push_targets
+                                .extend(dests.clients.iter().copied().filter(|id| *id != client));
+                        }
+                        let forward_key = aec_out_key(&src.name, client);
+                        let forward =
+                            !src.push_targets.is_empty() && self.outs.contains_key(&forward_key);
                         let Some(node) = self.aec.get_mut(&client) else {
                             continue;
                         };
-                        if !self.outs.contains_key(&key) {
+                        if !node.settings.enabled {
                             continue;
                         }
                         src.aec_buf.copy_from_slice(&src.frame_buf);
@@ -1309,12 +1359,22 @@ impl Graph {
                         if process_ms > slowest.1 {
                             slowest = ("aec-client", process_ms);
                         }
-                        if let Some(out) = self.outs.get_mut(&key) {
-                            let started = Instant::now();
-                            let encoded = out.send_to(&src.aec_buf, client, env.outbound);
-                            let elapsed = started.elapsed();
-                            let bytes = timed!("encode", encoded)?;
-                            diag.encoded(1, bytes as u64, elapsed, 0);
+                        if let Some(dests) = dests {
+                            for idx in &dests.sinks {
+                                if let Some(sink) = self.sinks.get_mut(*idx) {
+                                    sink.mix.extend_from_slice(&src.aec_buf);
+                                }
+                            }
+                        }
+                        if forward {
+                            if let Some(out) = self.outs.get_mut(&forward_key) {
+                                let started = Instant::now();
+                                let encoded =
+                                    out.send(&src.aec_buf, &src.push_targets, env.outbound);
+                                let elapsed = started.elapsed();
+                                let bytes = timed!("encode", encoded)?;
+                                diag.encoded(1, bytes as u64, elapsed, 0);
+                            }
                         }
                     }
                 }
@@ -1979,7 +2039,10 @@ struct RateSampler {
     last_rx: u64,
     tx_kbps: f64,
     rx_kbps: f64,
-    clients: HashMap<ClientId, (u64, u64, f64, f64)>,
+    /// 每个客户端：(上次采样时刻, 上次出站字节, 上次入站字节, 出站 kbps, 入站 kbps)。
+    clients: HashMap<ClientId, (Instant, u64, u64, f64, f64)>,
+    /// 每条出站流：(上次采样时刻, 上次字节, kbps)。
+    streams: HashMap<String, (Instant, u64, f64)>,
 }
 
 impl RateSampler {
@@ -2002,34 +2065,76 @@ impl RateSampler {
     }
 
     /// 每个客户端的实时吞吐（按各自累计字节数算增量）。
+    ///
+    /// 用**真实采样间隔**换算，不假设「状态每秒写一次」：状态的实际写盘频率会随负载
+    /// 变化（界面轮询也更快），固定按 1 s 算会把速率报小。增量为 0 就直接是 0，不能
+    /// 沿用上一次的非零值——否则流已经停了，「网速」还挂着旧数字，看不出空闲。
     fn sample_clients(&mut self, clients: &[ClientSnapshot]) -> HashMap<ClientId, (f64, f64)> {
+        let now = Instant::now();
         let mut out = HashMap::new();
         for c in clients {
-            let entry = self.clients.entry(c.id).or_insert((0, 0, 0.0, 0.0));
-            let (last_tx, last_rx, tx_kbps, rx_kbps) = *entry;
-            let secs = 1.0;
-            let _ = secs;
-            let tx_delta = c.tx_bytes.saturating_sub(last_tx);
-            let rx_delta = c.rx_bytes.saturating_sub(last_rx);
-            // 状态每秒写一次，这里直接用 1 s 窗口换算 kbit/s。
-            let tx = if last_tx == 0 && c.tx_bytes == tx_delta {
-                0.0
-            } else {
-                tx_delta as f64 * 8.0 / 1000.0
-            };
-            let rx = if last_rx == 0 && c.rx_bytes == rx_delta {
-                0.0
-            } else {
-                rx_delta as f64 * 8.0 / 1000.0
-            };
-            let new_tx = if tx_delta == 0 { tx_kbps } else { tx };
-            let new_rx = if rx_delta == 0 { rx_kbps } else { rx };
-            *entry = (c.tx_bytes, c.rx_bytes, new_tx, new_rx);
-            out.insert(c.id, (new_tx, new_rx));
+            let entry = self
+                .clients
+                .entry(c.id)
+                .or_insert((now, c.tx_bytes, c.rx_bytes, 0.0, 0.0));
+            let secs = now.duration_since(entry.0).as_secs_f64();
+            if secs >= 0.2 {
+                entry.3 = c.tx_bytes.saturating_sub(entry.1) as f64 * 8.0 / 1000.0 / secs;
+                entry.4 = c.rx_bytes.saturating_sub(entry.2) as f64 * 8.0 / 1000.0 / secs;
+                entry.0 = now;
+                entry.1 = c.tx_bytes;
+                entry.2 = c.rx_bytes;
+            }
+            out.insert(c.id, (entry.4, entry.3));
         }
         self.clients
             .retain(|id, _| clients.iter().any(|c| c.id == *id));
         out
+    }
+
+    /// 每条出站流的实时速率（状态里的「出站构成」）。
+    ///
+    /// 口径与总量一致：只算负载字节，按真实间隔换算。一条流停了它的 kbps 立刻归零，
+    /// 这样「空闲会话出站为 0」在界面上就是一眼可见，而不是一堆旧数字。
+    fn sample_streams(&mut self, graph: &Graph) -> Vec<TxStreamStatus> {
+        let now = Instant::now();
+        let mut rows: Vec<TxStreamStatus> = Vec::with_capacity(graph.outs.len() + 1);
+        for (key, out) in &graph.outs {
+            rows.push(TxStreamStatus {
+                label: key.clone(),
+                kind: out.kind.as_str().to_string(),
+                stream_id: out.stream_id,
+                targets: out.targets.iter().copied().collect(),
+                bytes: out.tx_bytes,
+                kbps: 0.0,
+            });
+        }
+        if graph.link_tx_bytes > 0 {
+            rows.push(TxStreamStatus {
+                label: "link-test".into(),
+                kind: TxKind::LinkTest.as_str().to_string(),
+                stream_id: 0,
+                targets: Vec::new(),
+                bytes: graph.link_tx_bytes,
+                kbps: 0.0,
+            });
+        }
+        for row in rows.iter_mut() {
+            let entry = self
+                .streams
+                .entry(row.label.clone())
+                .or_insert((now, row.bytes, 0.0));
+            let secs = now.duration_since(entry.0).as_secs_f64();
+            if secs >= 0.2 {
+                entry.2 = row.bytes.saturating_sub(entry.1) as f64 * 8.0 / 1000.0 / secs;
+                entry.0 = now;
+                entry.1 = row.bytes;
+            }
+            row.kbps = entry.2;
+        }
+        self.streams
+            .retain(|label, _| rows.iter().any(|row| &row.label == label));
+        rows
     }
 }
 
@@ -2234,6 +2339,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
         aec: BTreeMap::new(),
         aec_clients: Vec::new(),
         routes: Vec::new(),
+        link_tx_bytes: 0,
     };
     let mut sinks_by_name: HashMap<String, usize> = HashMap::new();
     for route in &cfg.routes {
@@ -2390,6 +2496,9 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                         payload,
                     });
                     probe.link_test_packet(bytes);
+                    // 探测包是广播（target = None）：实际发出的负载 = 负载 × 收件端数。
+                    let copies = bridge.client_count().max(1) as u64;
+                    graph.link_tx_bytes += bytes as u64 * copies;
                 }
             }
         }
@@ -2459,82 +2568,87 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             for (id, node) in &graph.aec {
                 control.register_aec_tap(*id, node.tap.clone());
             }
-            // 开了 AEC 的客户端**与推送边无关**：勾上 AEC 就意味着「把消完回声的麦克风
-            // 发回这个客户端」，不需要用户再去勾「推送」（也不用先点「开始采集」）。
+            // 开了 AEC 的客户端：AEC 在本机跑，结果**不会**发回这个客户端，而是跟着它
+            // 那一行的「去向」落地（本机输出设备）或转发（别的客户端）。所以这里只记
+            // 「谁要跑 AEC」，与推送边、与「开始采集」开关都无关。
             graph.aec_clients = aec_settings
                 .iter()
                 .filter(|(_, s)| s.enabled)
                 .map(|(id, _)| *id)
                 .collect();
-            // 每条需要发往客户端的源都要有自己的编码器（独立流）。
+            // 出站流按需建立：没有收件客户端就不需要编码器，也不再常驻。
+            //
+            // 每条流一个编码器（独立流号）：源推流、按客户端 AEC 的转发流、客户端音频
+            // 转发流三种，互不共用，避免两套 seq 挤在同一条 wire 流上。
+            let mut desired: Vec<(String, TxKind, u16)> = Vec::new();
             for (idx, src) in graph.sources.iter().enumerate() {
-                let dests = routing.local.get(&src.name);
-                let needed = dests.map(|d| !d.clients.is_empty()).unwrap_or(false);
-                if needed && !graph.outs.contains_key(&src.name) {
-                    let out = RemoteOut::new(
+                let push_needed = routing
+                    .local
+                    .get(&src.name)
+                    .map(|d| !d.clients.is_empty())
+                    .unwrap_or(false);
+                if push_needed {
+                    desired.push((
+                        src.name.clone(),
+                        TxKind::Push,
                         (idx as u16).saturating_add(1),
-                        format,
-                        cfg.session.frame_ms,
-                        cfg.transport.bitrate_bps,
-                        cfg.transport.fec,
-                    )?;
-                    graph.outs.insert(src.name.clone(), out);
+                    ));
                 }
-                // 按客户端 AEC 的流：每个 (源, 客户端) 一条独立编码器（流号也不同）。
-                for client in graph.aec_clients.clone() {
-                    let key = aec_out_key(&src.name, client);
-                    if let std::collections::btree_map::Entry::Vacant(slot) = graph.outs.entry(key)
-                    {
-                        slot.insert(RemoteOut::new(
-                            aec_stream_id(client),
-                            format,
-                            cfg.session.frame_ms,
-                            cfg.transport.bitrate_bps,
-                            cfg.transport.fec,
-                        )?);
+                for client in &graph.aec_clients {
+                    // 只有「去向里真的有别的客户端」时才需要这条转发流；去向是本机设备
+                    // 时 AEC 结果直接混进本机输出，一个字节都不上网。
+                    let forward = routing
+                        .remote
+                        .get(client)
+                        .map(|d| d.clients.iter().any(|id| id != client))
+                        .unwrap_or(false);
+                    if forward {
+                        desired.push((
+                            aec_out_key(&src.name, *client),
+                            TxKind::Aec,
+                            aec_stream_id(*client, idx),
+                        ));
                     }
                 }
             }
-            // 关掉 AEC 的客户端不再需要那条独立编码流，顺手回收。
-            let stale: Vec<String> = graph
-                .outs
-                .keys()
-                .filter(|key| match key.split_once('#') {
-                    Some((_, id)) => match id.parse::<ClientId>() {
-                        Ok(id) => !graph.aec_clients.contains(&id),
-                        Err(_) => false,
-                    },
-                    None => false,
-                })
-                .cloned()
-                .collect();
-            for key in stale {
-                graph.outs.remove(&key);
-            }
             for peer in &clients {
-                let name = remote_key(*peer);
                 let needed = routing
                     .remote
                     .get(peer)
                     .map(|d| !d.clients.is_empty())
                     .unwrap_or(false);
-                if needed && !graph.outs.contains_key(&name) {
-                    let out = RemoteOut::new(
+                if needed {
+                    desired.push((
+                        remote_key(*peer),
+                        TxKind::Forward,
                         (0x1000u16).wrapping_add(*peer),
-                        format,
-                        cfg.session.frame_ms,
-                        cfg.transport.bitrate_bps,
-                        cfg.transport.fec,
-                    )?;
-                    graph.outs.insert(name, out);
+                    ));
                 }
+            }
+            // 不再需要的流（开关关了、客户端走了）就地回收，状态里的「出站构成」也就
+            // 不会留着一堆 0 kbit/s 的僵尸行。
+            let keep: BTreeSet<String> = desired.iter().map(|(key, _, _)| key.clone()).collect();
+            graph.outs.retain(|key, _| keep.contains(key));
+            for (key, kind, stream_id) in desired {
+                if graph.outs.contains_key(&key) {
+                    continue;
+                }
+                let out = RemoteOut::new(
+                    stream_id,
+                    kind,
+                    format,
+                    cfg.session.frame_ms,
+                    cfg.transport.bitrate_bps,
+                    cfg.transport.fec,
+                )?;
+                graph.outs.insert(key, out);
             }
         }
 
-        // 「开始采集」只是音频推送开关；有客户端开了 AEC 时麦克风也必须打开
-        // （否则没有近端可消），但推送仍然只认用户的「开始采集」。
+        // 麦克风只由用户显式「开始采集」打开。勾了某个客户端的 AEC 不会单独打开设备、
+        // 也不会单独发流：没有近端就没有可消的回声，AEC 实例保持空闲。
         let push_on = opts.capture.load(Ordering::Relaxed);
-        let capture_on = push_on || !graph.aec_clients.is_empty();
+        let capture_on = push_on;
         let env = TickEnv {
             cfg,
             synthetic: opts.synthetic,
@@ -3710,6 +3824,7 @@ fn make_status(
 ) -> (StatusFile, SessionReport) {
     let snapshots = bridge.map(|b| b.clients()).unwrap_or_default();
     let per_client = rates.sample_clients(&snapshots);
+    let tx_streams = rates.sample_streams(graph);
 
     let mut routes = Vec::with_capacity(graph.routes.len());
     for view in &graph.routes {
@@ -3834,6 +3949,8 @@ fn make_status(
                 rx_frames: frames,
                 rx_kbps,
                 tx_kbps,
+                rx_bytes: snap.rx_bytes,
+                tx_bytes: snap.tx_bytes,
                 destination: routing.labels.get(&snap.id).cloned(),
                 seq_jumps: snap.seq_jumps,
                 seq_jump_frames: snap.seq_jump_frames,
@@ -3855,6 +3972,7 @@ fn make_status(
             tx_kbps: totals.0,
             rx_kbps: totals.1,
             clients,
+            tx_streams,
         }
     });
 
@@ -4456,8 +4574,7 @@ mod tests {
 
         // 重新供数之后再欠载，才继续累计（不会把空闲期那 12 次算进去）。
         counter.store(23, Ordering::Relaxed);
-        node.mix
-            .extend(std::iter::repeat_n(0.1f32, frame_samples));
+        node.mix.extend(std::iter::repeat_n(0.1f32, frame_samples));
         let tick = node.flush(&format).unwrap();
         assert_eq!(tick.frames, 1);
         assert_eq!(tick.underruns, 6);

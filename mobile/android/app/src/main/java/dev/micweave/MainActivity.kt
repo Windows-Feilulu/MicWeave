@@ -664,13 +664,17 @@ class MainActivity : AppCompatActivity() {
             val who = if (name.isBlank()) addr else "$name ($addr)"
             val header = TextView(this).apply {
                 textSize = 12f
+                // 这一行是「这台手机和该客户端之间的收发」：接收 = 对端发来的，
+                // 发送 = 本机发给对端的（都只算音频负载）。
                 text = String.format(
-                    "#%d %s · %s · ↑ %.1f / ↓ %.1f kbit/s",
+                    "#%d %s · %s · %s %.1f / %s %.1f kbit/s",
                     id,
                     who,
                     levelBar(client.optDouble("level_db", -100.0)),
-                    client.optDouble("tx_kbps", 0.0),
+                    Strings.t(lang, "st_rx_rate"),
                     client.optDouble("rx_kbps", 0.0),
+                    Strings.t(lang, "st_tx"),
+                    client.optDouble("tx_kbps", 0.0),
                 )
             }
             clientPanel.addView(header)
@@ -791,13 +795,41 @@ class MainActivity : AppCompatActivity() {
                 "${t("st_peer")} $peer · " +
                 "${t("st_rx")} ${network.optLong("rx_frames")} ${t("st_frames")} · " +
                 "${t("st_clients")} ${network.optJSONArray("clients")?.length() ?: 0}"
-            // 实时网速：状态约每 0.5 s 轮询一次，数值由引擎每秒重采样一次。
+            // 实时网速：发送 = 本机发出的，接收 = 本机收到的（都是音频负载，不含包头）。
             lines += String.format(
-                "%s: ↑ %.1f kbit/s · ↓ %.1f kbit/s",
+                "%s: %s %.1f kbit/s · %s %.1f kbit/s",
                 t("st_speed"),
+                t("st_tx"),
                 network.optDouble("tx_kbps", 0.0),
+                t("st_rx_rate"),
                 network.optDouble("rx_kbps", 0.0),
             )
+            lines += t("st_payload_only")
+            // 出站构成：总速率只有一条数字，看不出这些字节是谁发的。
+            val streams = network.optJSONArray("tx_streams")
+            if (streams != null && streams.length() > 0) {
+                lines += "${t("st_tx_breakdown")}:"
+                for (i in 0 until streams.length()) {
+                    val stream = streams.optJSONObject(i) ?: continue
+                    val kind = when (stream.optString("kind")) {
+                        "push" -> t("kind_push")
+                        "aec" -> t("kind_aec")
+                        "forward" -> t("kind_forward")
+                        else -> t("kind_linktest")
+                    }
+                    val targets = stream.optJSONArray("targets")?.let { arr ->
+                        (0 until arr.length()).joinToString(",") { "#${arr.optInt(it)}" }
+                    }.orEmpty().ifEmpty { "-" }
+                    lines += String.format(
+                        "    %s · %s · stream %d · %.1f kbit/s · %s",
+                        stream.optString("label"),
+                        kind,
+                        stream.optInt("stream_id"),
+                        stream.optDouble("kbps", 0.0),
+                        targets,
+                    )
+                }
+            }
         }
 
         val routes = status.optJSONArray("routes")

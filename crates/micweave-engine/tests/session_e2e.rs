@@ -301,7 +301,10 @@ fn listener_rebinds_the_same_port_immediately() {
             &format!("send-round{round}"),
         )))
         .unwrap_or_else(|e| panic!("round {round}: client spawn failed: {e}"));
-        std::thread::sleep(Duration::from_millis(350));
+        // 这一段等的是「握手完成 + 抖动缓冲攒够一帧」：debug 构建下整个测试文件并发跑
+        // （十几个会话同时编码 Opus）时 350 ms 不够，给足 900 ms。本用例要证明的是
+        // **端口能立刻重绑**，不是链路延迟。
+        std::thread::sleep(Duration::from_millis(900));
         let report = recv
             .shutdown()
             .unwrap_or_else(|e| panic!("round {round}: listener restart failed: {e}"));
@@ -691,19 +694,21 @@ fn listener_reports_its_address_before_any_client_connects() {
     server.shutdown().unwrap();
 }
 
-/// **问题 2/3 的回归测试（AEC 按客户端）**：服务端启用 AEC 并采集，客户端持续发音频，
+/// **问题 2/3 的回归测试（AEC 按客户端）**：服务端启用 AEC 并开始采集，客户端持续发音频，
 /// 断言服务端为「这个客户端」建了 AEC 实例、参考来自它自己的上行音频、并且真的跑起来了。
 ///
 /// 旧实现把 AEC 挂在采集路由上、参考取系统回环：状态里只有一个会话级实例，
 /// 对端音频这条真正会形成回声的信号根本没进 AEC，于是永远是「尚未估计」。
+///
+/// 0.2.14 起「勾 AEC」不再单独打开麦克风：麦克风只由用户的「开始采集」决定
+/// （没有近端就没有可消的回声），所以这里显式打开采集再断言 AEC 在跑。
 #[test]
 fn aec_runs_per_client_with_the_client_uplink_as_reference() {
     let port = free_udp_port();
     let mut cfg = duplex_server_config(port, "aec-per-client");
     cfg.aec.enabled = true;
     let server = SessionHandle::spawn(synthetic_options(cfg)).unwrap();
-    // 模拟「用户没点开始采集」：推送开关是关的，AEC 仍然必须自己打开麦克风并跑起来。
-    server.set_capture(false);
+    server.set_capture(true);
     std::thread::sleep(Duration::from_millis(300));
     let client =
         SessionHandle::spawn(synthetic_options(sender_config(port, None, "aec-client"))).unwrap();
@@ -713,11 +718,9 @@ fn aec_runs_per_client_with_the_client_uplink_as_reference() {
     let live = server.status().expect("server status");
     let aec = &live.aec;
     assert!(aec.enabled, "per-client AEC not enabled: {aec:?}");
-    // 勾上 AEC 就等于「打开麦克风 + 开始消回」，不需要先点「开始采集」：
-    // 用户的推送开关仍然是关的，但 AEC 已经在跑（hops > 0）。
     assert!(
-        !server.capture_enabled(),
-        "this test must not rely on the push switch"
+        server.capture_enabled(),
+        "AEC needs the microphone open, i.e. the push switch"
     );
     assert_eq!(aec.clients.len(), 1, "expected one client AEC: {aec:?}");
     let per_client = &aec.clients[0];
@@ -769,12 +772,15 @@ fn aec_runs_per_client_with_the_client_uplink_as_reference() {
 }
 
 #[test]
-fn aec_uplink_and_push_edge_do_not_double_send_the_microphone() {
+fn aec_enabled_client_still_gets_exactly_one_uplink_stream() {
     // 实测报告的故障形态：客户端勾上「按客户端 AEC」之后，同一个采集帧会同时走
-    // 「原始推流（mic → network）」和「AEC 上行」两条流。Connect 角色下网桥会把两
-    // 条流的 stream_id 都改成本端 ClientId，于是接收端在**同一条** wire 流上看到两套
-    // seq（0,0,1,1,…）：收包数正好是解码帧数的两倍，`seq_duplicates` ≈ 收包数一半，
-    // 而 `seq_jumps` / `seq_backwards` 都是 0（序号本身没跳，只是重复）。
+    // 「原始推流（mic → network）」和「AEC 上行（编码后发回对端）」两条流。Connect
+    // 角色下网桥会把两条流的 stream_id 都改成本端 ClientId，于是接收端在**同一条**
+    // wire 流上看到两套 seq（0,0,1,1,…）：收包数正好是解码帧数的两倍，
+    // `seq_duplicates` ≈ 收包数一半，而 `seq_jumps` / `seq_backwards` 都是 0。
+    //
+    // 0.2.14 删掉了「AEC 结果回传原客户端」这条路径，所以现在只剩一条上行流；
+    // 这条断言继续守住「一条采集帧只发一条流」。
     let port = free_udp_port();
     let server =
         SessionHandle::spawn(synthetic_options(listener_config(port, None, "dup-server"))).unwrap();
@@ -784,8 +790,8 @@ fn aec_uplink_and_push_edge_do_not_double_send_the_microphone() {
     let client = SessionHandle::spawn(synthetic_options(cfg)).unwrap();
     std::thread::sleep(Duration::from_millis(1_200));
 
-    // 前提：客户端真的挂上了 AEC 上行（它那侧的参考是服务端下行音频，这个用例里服务端
-    // 不发声，所以参考为空，但「消完回声再发回服务端」这条上行流照样在发）。
+    // 前提：客户端那边确实挂着 AEC 实例（服务端不发声，所以参考为空；按新语义
+    // 这也意味着它不会为了 AEC 多发任何一条流出去）。
     let client_status = client.status().expect("client status");
     let aec = client_status
         .aec
@@ -813,6 +819,146 @@ fn aec_uplink_and_push_edge_do_not_double_send_the_microphone() {
     assert_eq!(
         record.seq_duplicates, 0,
         "duplicate uplink packets on one wire stream: {record:?}"
+    );
+
+    client.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
+
+/// **AEC 结果的去向**：AEC 是本地处理，结果按该客户端那一行的「去向」落地/转发，
+/// 绝不会编码后回传给该客户端自己。
+///
+/// 这里把客户端 A 的去向设成「转发给 B」，断言：出站构成里出现一条 kind = `aec`
+/// 的流且收件人只有 B；发给 A 的音频为 0；B 真的收到了这条流。
+#[test]
+fn aec_output_follows_the_client_destination_and_never_goes_back() {
+    let port = free_udp_port();
+    let mut cfg = duplex_server_config(port, "aec-destination");
+    cfg.aec.enabled = true;
+    let server = SessionHandle::spawn(synthetic_options(cfg)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let a = SessionHandle::spawn(synthetic_options(sender_config(port, None, "aec-a"))).unwrap();
+    let b = SessionHandle::spawn(synthetic_options(sender_config(port, None, "aec-b"))).unwrap();
+    // 状态每秒写一次：等一次刷新，才拿得到客户端的本地地址。
+    std::thread::sleep(Duration::from_millis(1_300));
+    let (id_a, id_b) = (client_id_of(&server, &a), client_id_of(&server, &b));
+
+    // 用户显式开始采集（AEC 需要近端），并把客户端 A 的去向设为「转发给 B」。
+    server.set_capture(true);
+    server.set_forward(&format!("remote:{id_a}"), &format!("remote:{id_b}"), true);
+    std::thread::sleep(Duration::from_millis(2_400));
+
+    let live = server.status().expect("server status");
+    let net = live.network.clone().expect("server bridge");
+    let entry = live
+        .aec
+        .clients
+        .iter()
+        .find(|c| c.id == id_a)
+        .expect("client A AEC entry");
+    assert!(
+        entry.enabled && entry.hops > 0,
+        "AEC never processed a hop: {entry:?}"
+    );
+
+    // 出站构成：一条 AEC 流，收件人只有 B，而且真的在发。
+    let stream = net
+        .tx_streams
+        .iter()
+        .find(|s| s.kind == "aec")
+        .unwrap_or_else(|| panic!("no AEC outbound stream: {:?}", net.tx_streams));
+    assert_eq!(
+        stream.targets,
+        vec![id_b],
+        "AEC stream must only go to the destination client: {stream:?}"
+    );
+    assert!(stream.kbps > 1.0, "AEC stream is idle: {stream:?}");
+
+    // 反向证据：服务端发给 A 的音频是 0（不存在「编码后回传原客户端」这条路径）。
+    let record_a = net.clients.iter().find(|c| c.id == id_a).expect("client A");
+    assert_eq!(
+        record_a.tx_kbps, 0.0,
+        "server still sends audio back to the AEC client: {record_a:?}"
+    );
+
+    // B 真的收到了这条转发流。
+    let before = b
+        .status()
+        .unwrap()
+        .network
+        .map(|n| n.rx_frames)
+        .unwrap_or(0);
+    std::thread::sleep(Duration::from_millis(1_000));
+    let after = b
+        .status()
+        .unwrap()
+        .network
+        .map(|n| n.rx_frames)
+        .unwrap_or(0);
+    assert!(
+        after > before + 20,
+        "client B never received the AEC stream: {before} → {after}"
+    );
+
+    a.shutdown().unwrap();
+    b.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
+
+/// **空闲会话出站为 0**：没点「开始采集」、也没有任何推送目标时，服务端一个字节的
+/// 音频都不该发。勾了 AEC 也不算「开始采集」，同样不许发。
+///
+/// 实测报告的故障是「电脑作服务端、没开采集，手机仍收到 ~30 KB/s」：旧实现里只要
+/// 某个客户端勾了 AEC，就会把消完回声的麦克风编码后回传给该客户端。
+#[test]
+fn idle_session_sends_no_audio_at_all() {
+    let port = free_udp_port();
+    let mut cfg = duplex_server_config(port, "idle-outbound");
+    cfg.aec.enabled = true;
+    let server = SessionHandle::spawn(synthetic_options(cfg)).unwrap();
+    // 空闲 = 没点「开始采集」：推送开关关闭（`SessionOptions` 默认是开的，这里显式关掉）。
+    server.set_capture(false);
+    std::thread::sleep(Duration::from_millis(300));
+    let client =
+        SessionHandle::spawn(synthetic_options(sender_config(port, None, "idle-client"))).unwrap();
+    // 等握手完成 + 状态刷新一次，再开始量 3 s 的空闲出站。
+    std::thread::sleep(Duration::from_millis(1_500));
+
+    let before = server
+        .status()
+        .expect("server status")
+        .network
+        .expect("server bridge");
+    assert!(!server.capture_enabled(), "idle means capture is off");
+    std::thread::sleep(Duration::from_millis(3_000));
+    let after = server
+        .status()
+        .expect("server status")
+        .network
+        .expect("server bridge");
+
+    assert_eq!(
+        after.tx_bytes,
+        before.tx_bytes,
+        "idle server sent {} payload bytes",
+        after.tx_bytes - before.tx_bytes
+    );
+    assert_eq!(after.tx_kbps, 0.0, "idle server reports a tx rate");
+    for stream in &after.tx_streams {
+        assert_eq!(
+            stream.bytes, 0,
+            "idle server keeps an outbound stream alive: {stream:?}"
+        );
+    }
+    let record = after.clients.first().expect("client record");
+    assert_eq!(record.tx_bytes, 0, "server sent bytes to the client");
+    assert_eq!(record.tx_kbps, 0.0, "server client tx rate is not zero");
+    // 反过来确认「不是整条会话都停了」：客户端上行仍在被计数。
+    let inbound = after.clients[0].rx_frames;
+    let inbound_before = before.clients[0].rx_frames;
+    assert!(
+        inbound > inbound_before + 50,
+        "client uplink stalled: {inbound_before} → {inbound} frames"
     );
 
     client.shutdown().unwrap();

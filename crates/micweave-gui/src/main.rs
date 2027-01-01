@@ -1004,8 +1004,11 @@ impl App {
                     ui.label(client_label(client));
                     level_meter(ui, client.level_db);
                     ui.label(format!(
-                        "↓ {:.1} kbit/s  ↑ {:.1} kbit/s",
-                        client.rx_kbps, client.tx_kbps
+                        "{}↓ {:.1} kbit/s  {}↑ {:.1} kbit/s",
+                        self.s("rate_rx"),
+                        client.rx_kbps,
+                        self.s("rate_tx"),
+                        client.tx_kbps
                     ));
                     ui.end_row();
                 });
@@ -1480,12 +1483,13 @@ impl App {
                     self.s("dropped"),
                     net.dropped_outbound
                 ));
-                // 实时网速：状态每秒刷新一次，这里就是最近一秒的实测吞吐。
+                // 实时网速：状态每秒刷新一次，这里就是最近一秒的实测吞吐（只算音频负载）。
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "{}↑ {:.1} kbit/s   ↓ {:.1} kbit/s",
-                        self.s("throughput"),
+                        "{}↑ {:.1} kbit/s   {}↓ {:.1} kbit/s",
+                        self.s("rate_tx"),
                         net.tx_kbps,
+                        self.s("rate_rx"),
                         net.rx_kbps
                     ));
                     ui.add(
@@ -1497,6 +1501,39 @@ impl App {
                             .desired_width(60.0),
                     );
                 });
+                ui.label(egui::RichText::new(self.s("payload_note")).small());
+                // 出站构成：每条流一行。总速率只有一条数字，看不出这些字节是谁发的；
+                // 排查「没开采集却有流量」时这里直接给出种类与去向。
+                if !net.tx_streams.is_empty() {
+                    ui.label(format!("{}：", self.s("tx_breakdown")));
+                    for stream in &net.tx_streams {
+                        let kind = self.s(match stream.kind.as_str() {
+                            "push" => "kind_push",
+                            "aec" => "kind_aec",
+                            "forward" => "kind_forward",
+                            _ => "kind_linktest",
+                        });
+                        let targets = if stream.targets.is_empty() {
+                            "-".to_string()
+                        } else {
+                            stream
+                                .targets
+                                .iter()
+                                .map(|id| format!("#{id}"))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        };
+                        ui.label(format!(
+                            "    {} · {} · stream {} · {:.1} kbit/s · {} {}",
+                            stream.label,
+                            kind,
+                            stream.stream_id,
+                            stream.kbps,
+                            self.s("col_targets"),
+                            targets
+                        ));
+                    }
+                }
                 ui.label(format!(
                     "{} ↑ {:.1} KB / ↓ {:.1} KB",
                     self.s("total_bytes"),
