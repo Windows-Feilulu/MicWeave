@@ -2645,10 +2645,14 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
             }
         }
 
-        // 麦克风只由用户显式「开始采集」打开。勾了某个客户端的 AEC 不会单独打开设备、
-        // 也不会单独发流：没有近端就没有可消的回声，AEC 实例保持空闲。
+        // 勾上某个客户端的 AEC = 「采集并开始回声消除」：麦克风要打开、AEC 照跑
+        // （ERLE/延迟自检才有数据），不需要用户先点「开始采集」。
+        //
+        // 但「打开麦克风」与「发流」是两件事：AEC 是本地处理，不产生任何发往对端的
+        // 数据（去向里显式含别的客户端时才有那条转发流）。推送仍然只看 `push_on`，
+        // 即「开始采集」= 把本机采集推给勾选的客户端，两者互不依赖。
         let push_on = opts.capture.load(Ordering::Relaxed);
-        let capture_on = push_on;
+        let capture_on = push_on || !graph.aec_clients.is_empty();
         let env = TickEnv {
             cfg,
             synthetic: opts.synthetic,
