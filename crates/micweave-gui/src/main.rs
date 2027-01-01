@@ -59,7 +59,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1_060.0, 760.0])
-            .with_min_inner_size([720.0, 520.0]),
+            .with_min_inner_size([720.0, 520.0])
+            .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -74,6 +75,23 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(App::new()))
         }),
     )
+}
+
+/// 窗口图标（标题栏 / 任务栏 / Alt-Tab）。
+///
+/// 只把 `.ico` 嵌进 exe 资源是不够的：那管的是资源管理器里的**文件**图标，而运行中的
+/// 窗口图标由窗口自己设置——eframe 在没设图标时会自己塞一个「egui 的白 e」，任务栏与
+/// 标题栏于是永远显示那个默认图标。图标源和 exe 资源、macOS `.icns`、Android mipmap
+/// 用的是同一张 `packaging/icons/micweave.png`，不另画一套。
+fn window_icon() -> egui::IconData {
+    const ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/micweave.png");
+    match eframe::icon_data::from_png_bytes(ICON_PNG) {
+        Ok(icon) => icon,
+        Err(e) => {
+            tracing::warn!(error = %e, "窗口图标解码失败，沿用默认图标");
+            egui::IconData::default()
+        }
+    }
 }
 
 /// 会话监听所用的本地 bind（端口与 `transport.bind` 一致），服务端横幅直接显示端口号。
@@ -812,25 +830,6 @@ impl App {
         }
         if let Some(err) = &self.device_error {
             ui.colored_label(COLOR_ERROR, err);
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.heading(self.s("echo_cancellation"));
-        // AEC 完全按客户端开关（见「客户端」面板），这里不再提供「默认启用」总开关。
-        // 引擎固定为内置 PFDAF（纯 CPU）：参考延迟由引擎自动估计。
-        ui.add(egui::Label::new(egui::RichText::new(self.s("aec_engine_hint")).small()).wrap());
-        let calibrating = self.calibration.is_some();
-        if calibrating {
-            ui.colored_label(COLOR_PENDING, self.s("calibrating"));
-        }
-        // 回声测试按钮已经移到「客户端」面板里：每个客户端的回声路径不同，
-        // 各自有独立的输出设备与延迟。
-        ui.add(egui::Label::new(egui::RichText::new(self.s("measure_moved_hint")).small()).wrap());
-        if !self.connected() {
-            ui.colored_label(COLOR_HINT, self.s("measure_locked"));
-        } else if !self.peer_capturing() {
-            ui.colored_label(COLOR_HINT, self.s("measure_locked_peer"));
         }
 
         ui.add_space(8.0);

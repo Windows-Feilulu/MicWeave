@@ -312,14 +312,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestMicPermission() {
+        val wanted = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.INTERNET),
-                1001,
-            )
+            wanted += Manifest.permission.RECORD_AUDIO
+        }
+        // Android 13+ 通知要用户授权：没有它前台服务的常驻通知不会显示（服务本身仍在跑，
+        // 但用户看不到「会话进行中」，也就不知道息屏后还在采集）。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            wanted += Manifest.permission.POST_NOTIFICATIONS
+        }
+        if (wanted.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, wanted.toTypedArray(), 1001)
         }
     }
 
@@ -450,6 +458,8 @@ class MainActivity : AppCompatActivity() {
         // 连接后先不发音频：等用户点「开始采集」。
         val captureApplied = MicWeaveBridge.setCapture(handle, !playbackOnly)
         capturing = captureApplied && !playbackOnly
+        // 会话已经建立：转成前台服务，息屏 / 切后台时系统才不会掐掉麦克风与网络。
+        SessionService.start(this)
         startButton.isEnabled = false
         stopButton.isEnabled = true
         applyLanguage()
@@ -470,13 +480,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun disconnect() {
-        if (handle == 0L) return
+        if (handle == 0L) {
+            SessionService.stop(this)
+            return
+        }
         MicWeaveBridge.stopSession(handle)
         MicWeaveBridge.destroySession(handle)
         handle = 0
         capturing = false
         lastNetwork = null
         abandonAudioFocus()
+        SessionService.stop(this)
         startButton.isEnabled = true
         stopButton.isEnabled = false
         stateView.text = Strings.t(lang, "state_idle")
@@ -492,6 +506,7 @@ class MainActivity : AppCompatActivity() {
         capturing = false
         lastNetwork = null
         abandonAudioFocus()
+        SessionService.stop(this)
         startButton.isEnabled = true
         stopButton.isEnabled = false
         stateView.text = String.format(Strings.t(lang, "state_failed"), message)
@@ -918,14 +933,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 切后台即停会话：本轮没有实现前台服务（`FOREGROUND_SERVICE_MICROPHONE`），
-     * 长时间后台录音会被系统限制甚至杀死，直接停止比留下半死的音频线程更可靠。
+     * 只有真正销毁（用户划掉任务、Activity finish）才断开会话。
+     *
+     * 切后台 / 息屏**不**走这里：会话由前台服务（[SessionService]，`microphone` 类型）
+     * 保活，并持有 CPU 唤醒锁与 Wi-Fi 锁，采集与收发在息屏后继续。停止请用「断开」按钮。
      */
-    override fun onStop() {
-        disconnect()
-        super.onStop()
-    }
-
     override fun onDestroy() {
         poller.removeCallbacks(pollStatus)
         disconnect()

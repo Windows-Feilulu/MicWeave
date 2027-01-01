@@ -120,6 +120,17 @@ object Strings {
         Triple("permission_needed", "需要麦克风权限才能采集", "Microphone permission is required"),
         Triple("running", "运行中", "running"),
         Triple("stopped", "已停止", "stopped"),
+        Triple("service_channel", "会话常驻", "Session ongoing"),
+        Triple(
+            "service_title",
+            "MicWeave 会话进行中",
+            "MicWeave session active",
+        ),
+        Triple(
+            "service_text",
+            "息屏后连接与采集继续；断开连接即停止",
+            "Connection and capture keep running with the screen off; disconnect to stop",
+        ),
     )
 
     fun t(lang: String, key: String): String {

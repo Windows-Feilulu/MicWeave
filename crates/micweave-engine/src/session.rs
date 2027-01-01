@@ -37,7 +37,7 @@ use micweave_core::{
 };
 use micweave_transport::{DecodeKind, FrameType, OpusEncoder, ReceiverPipeline};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -622,6 +622,12 @@ const MAX_BACKLOG_FRAMES: usize = 50;
 /// 积压超限时保留最新的帧数（约 100 ms）。
 const BACKLOG_KEEP_FRAMES: usize = 5;
 
+/// 播放混音里每一路上游最多保留的帧数（20 ms 帧约 100 ms）。
+///
+/// 上游偶发追平（采集积压、AEC 刚打完底）时，多出来的这段延迟不必永久留在播放侧：
+/// 超过上限就丢掉最旧的一段，宁可少听 100 ms 也不要把缓冲深度攒成秒级。
+const SINK_LANE_FRAMES: usize = 5;
+
 /// 采集设备打开失败后的重试间隔。
 ///
 /// 打开设备可能阻塞几百毫秒（Android AAudio 尤其明显）。失败后每个 tick 都重试会让会话
@@ -889,8 +895,8 @@ struct SinkNode {
     ep: EndpointConfig,
     sink: Box<dyn AudioSink>,
     stages: Vec<Box<dyn ProcessingStage>>,
-    /// 混音累加器：所有源写入的样本按时间对齐后求和。
-    mix: Vec<f32>,
+    /// 混音器：每路上游一条队列，写设备前按帧逐样本求和。
+    mix: SinkMixer,
     frame_buf: Vec<f32>,
     frames: u64,
     samples: u64,
@@ -906,6 +912,79 @@ struct SinkNode {
     hotplug_events: u64,
     last_device_probe: Instant,
     level_db: f32,
+}
+
+/// 一个目的地上的混音器：按**上游流**分道缓冲，写设备时按帧逐样本求和。
+///
+/// 这里原先是一个 `Vec<f32>`，所有源都往同一个队列 `extend` —— 那是**拼接**，不是求和。
+/// 只有一路源时看不出问题；一旦两路同时落到同一个目的地（客户端音频 + 该客户端的 AEC
+/// 结果，或者两个客户端都选了同一个本机设备），设备就会收到 2 倍实时的样本：播放环形
+/// 缓冲的容量正好是 2 s，于是立刻被写满，之后每一帧只能写进一部分、剩下的被丢掉。
+/// 听感正是「断断续续、像颤音，延迟约 2 s」，诊断报告里则是 `ring_depth_ms` 恒等于
+/// 2000 ms（= 容量上限）与 `frames_per_sec` ≈ 100（20 ms 帧写了 2 倍）。
+///
+/// 现在每路上游各存一条队列，写设备前把所有**已凑够一帧**的队头逐样本相加：多路实时
+/// 源合起来仍然只写 1 倍实时，各路内容也都还能听见（不会互相把对方顶掉）。
+struct SinkMixer {
+    /// 上游流键 → 待混音样本。键用 `remote:<id>` / 采集路由名 / `<路由名>#<客户端>`，
+    /// 三种命名空间互不重叠，因此「原始音频」与「同一客户端的 AEC 结果」是两条独立的道。
+    lanes: BTreeMap<String, VecDeque<f32>>,
+    /// 每条道最多保留多少样本（超出丢最旧的）。
+    ///
+    /// 某一路突然加速（积压追平、AEC 刚打完底）时不能让它把延迟越攒越大：宁可丢掉最旧的
+    /// 一小段，也不要让「延迟 = 队列长度」变成秒级。
+    lane_cap: usize,
+}
+
+impl SinkMixer {
+    fn new(lane_cap: usize) -> Self {
+        Self {
+            lanes: BTreeMap::new(),
+            lane_cap: lane_cap.max(1),
+        }
+    }
+
+    /// 某一路送来一帧。
+    ///
+    /// 队列按需增长（初始只留一帧），因此「本帧写空 → flush 回收 → 下一帧重建」这条
+    /// 常态路径每次只有一次小分配，代价在每 20 ms 一帧的量级上可以忽略。
+    fn push(&mut self, lane: &str, frame: &[f32]) {
+        if let Some(queue) = self.lanes.get_mut(lane) {
+            queue.extend(frame.iter().copied());
+            let excess = queue.len().saturating_sub(self.lane_cap);
+            queue.drain(..excess);
+            return;
+        }
+        let mut queue = VecDeque::with_capacity(frame.len().max(1));
+        queue.extend(frame.iter().copied());
+        self.lanes.insert(lane.to_string(), queue);
+    }
+
+    /// 取一帧混音结果：所有已凑够一帧的道，队头逐样本相加并出队。
+    ///
+    /// 返回 `false` = 没有任何一路够一帧（这一帧要先攒够，不能拿 0 去补帧尾）。
+    /// 只在部分道有数据时只累加那些道——缺数据的一路按静音处理，不会拖住其他路。
+    fn pop_frame(&mut self, frame: &mut [f32]) -> bool {
+        let len = frame.len();
+        let mut any = false;
+        frame.fill(0.0);
+        for queue in self.lanes.values_mut() {
+            if queue.len() < len {
+                continue;
+            }
+            for (slot, sample) in frame.iter_mut().zip(queue.iter()) {
+                *slot += *sample;
+            }
+            queue.drain(..len);
+            any = true;
+        }
+        any
+    }
+
+    /// 丢掉已经空掉的道（转发边关掉、客户端离开），不让空通道常驻。
+    fn prune(&mut self) {
+        self.lanes.retain(|_, queue| !queue.is_empty());
+    }
 }
 
 /// 源 → 目的地的解析结果（每 tick 复用，不在音频路径上分配）。
@@ -1222,6 +1301,8 @@ impl Graph {
                 rx.pipeline.head_offset_frames(),
             );
             let dests = env.routing.remote.get(peer);
+            // 这一路的上游名：本机目的地按它分道混音，出站转发流也用它做键。
+            let lane = remote_key(*peer);
             while rx.pending.len() >= fs {
                 rx.frame_buf.copy_from_slice(&rx.pending[..fs]);
                 rx.pending.drain(..fs);
@@ -1247,12 +1328,11 @@ impl Graph {
                 if let Some(dests) = dests {
                     for idx in &dests.sinks {
                         if let Some(sink) = self.sinks.get_mut(*idx) {
-                            sink.mix.extend_from_slice(&rx.frame_buf);
+                            sink.mix.push(&lane, &rx.frame_buf);
                         }
                     }
                     if !dests.clients.is_empty() {
-                        let key = remote_key(*peer);
-                        if let Some(out) = self.outs.get_mut(&key) {
+                        if let Some(out) = self.outs.get_mut(&lane) {
                             out.send(&rx.frame_buf, &dests.clients, env.outbound)?;
                         }
                     }
@@ -1309,7 +1389,7 @@ impl Graph {
                 if let Some(dests) = dests {
                     for idx in &dests.sinks {
                         if let Some(sink) = self.sinks.get_mut(*idx) {
-                            sink.mix.extend_from_slice(&src.frame_buf);
+                            sink.mix.push(&src.name, &src.frame_buf);
                         }
                     }
                     // 「开始采集」= 把本机采集推送给勾选的客户端。只有用户显式打开这个
@@ -1362,7 +1442,7 @@ impl Graph {
                         if let Some(dests) = dests {
                             for idx in &dests.sinks {
                                 if let Some(sink) = self.sinks.get_mut(*idx) {
-                                    sink.mix.extend_from_slice(&src.aec_buf);
+                                    sink.mix.push(&forward_key, &src.aec_buf);
                                 }
                             }
                         }
@@ -1558,9 +1638,9 @@ impl SinkNode {
         let fs = self.frame_buf.len();
         let started = Instant::now();
         let mut written = 0u64;
-        while self.mix.len() >= fs {
-            self.frame_buf.copy_from_slice(&self.mix[..fs]);
-            self.mix.drain(..fs);
+        // 每一帧都由所有「已够一帧」的上游逐样本求和得到：写出去的速率因此恒等于
+        // 各路上游中最快的那一路，多路实时源叠加不会变成 2 倍实时（见 [`SinkMixer`]）。
+        while self.mix.pop_frame(&mut self.frame_buf) {
             for stage in &mut self.stages {
                 stage.process(&mut self.frame_buf, format)?;
             }
@@ -1587,13 +1667,8 @@ impl SinkNode {
             self.underruns += counter.saturating_sub(self.underrun_baseline);
             self.underrun_baseline = counter;
         }
-        // 没有任何源供数时不要让混音缓冲无限增长（例如对端掉线）。
-        let cap = fs * 25;
-        if self.mix.len() > cap {
-            let excess = self.mix.len() - fs * 5;
-            self.mix.drain(..excess);
-            tracing::debug!(sink = %self.name, "playback mix buffer overflow, dropping oldest samples");
-        }
+        // 一道空了就回收它：没有源供数时不留空队列（例如对端掉线）。
+        self.mix.prune();
         Ok(PlaybackTick {
             frames: written,
             elapsed: started.elapsed(),
@@ -2352,7 +2427,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                 ep: route.sink.clone(),
                 sink: opened.sink,
                 stages,
-                mix: Vec::with_capacity(frame_samples * 8),
+                mix: SinkMixer::new(frame_samples * SINK_LANE_FRAMES),
                 frame_buf: vec![0.0; frame_samples],
                 frames: 0,
                 samples: 0,
@@ -2535,7 +2610,7 @@ pub fn run_session(opts: SessionOptions) -> Result<SessionReport> {
                             ep,
                             sink: opened.sink,
                             stages,
-                            mix: Vec::with_capacity(frame_samples * 8),
+                            mix: SinkMixer::new(frame_samples * SINK_LANE_FRAMES),
                             frame_buf: vec![0.0; frame_samples],
                             frames: 0,
                             samples: 0,
@@ -4525,7 +4600,7 @@ mod tests {
                 written: 0,
             }),
             stages: Vec::new(),
-            mix: Vec::new(),
+            mix: SinkMixer::new(frame_samples * SINK_LANE_FRAMES),
             frame_buf: vec![0.0; frame_samples],
             frames: 0,
             samples: 0,
@@ -4551,6 +4626,7 @@ mod tests {
         let counter = Arc::new(AtomicU64::new(0));
         let mut node = fake_sink_node(format, counter.clone());
         let frame_samples = format.samples_for_ms(micweave_core::FRAME_MS);
+        let frame = vec![0.1f32; frame_samples];
 
         // 从没写过数据时设备一直是空的：即使回调读空 5 次，也不算欠载。
         counter.store(5, Ordering::Relaxed);
@@ -4558,8 +4634,8 @@ mod tests {
         assert_eq!(tick.underruns, 0, "idle device must not report underruns");
 
         // 正常供数：没有新欠载。
-        node.mix
-            .extend(std::iter::repeat_n(0.1f32, frame_samples * 2));
+        node.mix.push("remote:1", &frame);
+        node.mix.push("remote:1", &frame);
         let tick = node.flush(&format).unwrap();
         assert_eq!(tick.frames, 2);
         assert_eq!(tick.underruns, 0);
@@ -4578,10 +4654,71 @@ mod tests {
 
         // 重新供数之后再欠载，才继续累计（不会把空闲期那 12 次算进去）。
         counter.store(23, Ordering::Relaxed);
-        node.mix.extend(std::iter::repeat_n(0.1f32, frame_samples));
+        node.mix.push("remote:1", &frame);
         let tick = node.flush(&format).unwrap();
         assert_eq!(tick.frames, 1);
         assert_eq!(tick.underruns, 6);
+    }
+
+    /// 一个目的地同时收两路上游（客户端音频 + 该客户端的 AEC 结果，或两个客户端都选
+    /// 同一个本机设备）：混音必须**求和**，写出去的速率仍是 1 倍实时。
+    ///
+    /// 曾经的实现把所有源拼进同一个 `Vec<f32>`，两路 1 倍实时源叠加就写 2 倍实时，
+    /// 播放环形缓冲（容量 2 s）被写满、之后每帧只写进一部分——听感是「断断续续、
+    /// 像颤音，延迟约 2 s」。
+    #[test]
+    fn sink_mixer_sums_lanes_instead_of_concatenating() {
+        let fs = 8;
+        let mut mixer = SinkMixer::new(fs * 2);
+        mixer.push("remote:1", &[0.25f32; 8]);
+        mixer.push("capture-to-network#1", &[0.5f32; 8]);
+        let mut out = vec![0.0f32; fs];
+        assert!(mixer.pop_frame(&mut out));
+        assert!(
+            out.iter().all(|v| (*v - 0.75).abs() < 1e-6),
+            "两路必须逐样本相加：{out:?}"
+        );
+        // 两路各一帧只产出一帧：不会写出 2 倍实时。
+        assert!(!mixer.pop_frame(&mut out));
+    }
+
+    /// 目的地层面的同一条约束：两路各送一帧 → 只写一帧；单路供数照常推进。
+    #[test]
+    fn two_sources_on_one_sink_stay_at_realtime() {
+        let format = AudioFormat::mono(48_000);
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut node = fake_sink_node(format, counter);
+        let fs = format.samples_for_ms(micweave_core::FRAME_MS);
+        let remote = vec![0.25f32; fs];
+        let aec = vec![0.5f32; fs];
+
+        node.mix.push("remote:1", &remote);
+        node.mix.push("capture-to-network#1", &aec);
+        let tick = node.flush(&format).unwrap();
+        assert_eq!(tick.frames, 1, "两路 1 倍实时不能写出 2 倍实时");
+        assert_eq!(node.samples, fs as u64);
+
+        // 只有一路供数时照常推进，不会被另一路拖住。
+        node.mix.push("remote:1", &remote);
+        let tick = node.flush(&format).unwrap();
+        assert_eq!(tick.frames, 1);
+        // 空掉的道必须被回收，否则下一个 tick 还会拿它当「有上游」。
+        assert!(node.mix.lanes.is_empty(), "{:?}", node.mix.lanes.keys());
+    }
+
+    /// 每一路的队列有上限：某一路突然追平（积压、AEC 打底）时不能把延迟攒成秒级。
+    #[test]
+    fn sink_lane_depth_is_bounded() {
+        let fs = 960;
+        let mut mixer = SinkMixer::new(fs * 2);
+        let frame = vec![0.1f32; fs];
+        for _ in 0..10 {
+            mixer.push("remote:1", &frame);
+        }
+        assert_eq!(mixer.lanes["remote:1"].len(), fs * 2);
+        let mut out = vec![0.0f32; fs];
+        assert!(mixer.pop_frame(&mut out));
+        assert!((out[0] - 0.1).abs() < 1e-6);
     }
 
     /// 模拟真实设备节奏的采集源：每 `period` 才供一帧，其余时刻读到 0。

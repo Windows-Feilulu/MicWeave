@@ -10,6 +10,13 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!--
+      息屏不断线：会话以「麦克风」类型的前台服务运行，并持有 CPU 唤醒锁与 Wi-Fi 锁。
+      没有前台服务时，息屏 / 切后台会让系统限制麦克风访问并回收进程，连接直接断掉。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature android:name="android.hardware.microphone" android:required="true" />
 
@@ -31,6 +38,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 会话前台服务：息屏、切后台后连接与采集都要继续（见 SessionService.kt）。 -->
+        <service
+            android:name=".SessionService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- 诊断报告分享：只暴露应用自己的 files 目录（Android/data/dev.micweave/files）。 -->
         <provider

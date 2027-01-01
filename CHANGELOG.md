@@ -1,6 +1,61 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.15**。
+本项目遵循语义化版本；当前为 **0.3.0**。
+
+## [0.3.0] — 2027-01-02
+
+修掉「AEC 处理后音频断断续续、像颤音、延迟约 2 s」的根因（本机播放侧把多路上游**拼接**
+而不是求和），并补上三件小事：电脑端窗口图标、GUI「回声消除」区说明文字、手机息屏保活。
+
+### 播放侧真正做混音：多源落同一设备不再写 2 倍实时
+
+- **现象**：AEC 开着、客户端声音又落在同一个本机设备时，听感断断续续、像颤音、延迟约 2 s。
+- **根因**（`test/micweave-pipeline-1798820838579.md` 佐证）：`SinkNode::mix` 是一个
+  `Vec<f32>`，所有源都往里 `extend` —— 那是**拼接**，不是求和。同一个设备既收客户端音频
+  （`remote:1`）又收该客户端的 AEC 结果（`capture-to-network#1`）时就被喂 **2 倍实时**样本：
+  - `MStar Demo` 目的地 160 s 写了 **15996 帧**（≈100 帧/秒，实时只需 50 帧/秒）；
+  - `playback.ring_depth_ms` 恒等于 **2000 ms** —— 正好是播放环形缓冲的容量（已写满），
+    多出来的每一帧都被 `push_slice` 丢掉：缓冲垫满 = 约 2 s 延迟，丢帧 = 断续/颤音。
+- **修法**：新增 `SinkMixer`，每路上游（`remote:<id>` / 采集路由名 / `<路由名>#<客户端>`）
+  一条队列，写设备前把「已凑够一帧」的队头**逐样本相加**。写出去的速率恒等于最快的那一路，
+  两路实时源叠加仍是 1 倍实时，内容也都在（不会互相顶掉）。每条道 5 帧（100 ms）上限，
+  追平时丢最旧的一段，不让延迟攒成秒级；空掉的道即时回收。
+- **回归测试**：`sink_mixer_sums_lanes_instead_of_concatenating`（两路一帧只出一帧、逐样本求和）、
+  `two_sources_on_one_sink_stay_at_realtime`（两路各送一帧 → `frames == 1`）、
+  `sink_lane_depth_is_bounded`（每道上限生效）。
+
+### 电脑端窗口图标：任务栏 / 标题栏不再是默认图标
+
+- 只把 `.ico` 嵌进 exe 资源（`build.rs` + `winres`）管的是资源管理器里的**文件**图标；
+  运行中的窗口图标由窗口自己设置，eframe 在未设图标时会自动塞一个「egui 白 e」。
+- 改为 `ViewportBuilder::with_icon` 加载 `packaging/icons/micweave.png`（与 exe 资源、
+  macOS `.icns`、Android mipmap 同一张源图，没有另起一套）。
+
+### GUI：删掉「回声消除」区的纯文本说明
+
+- 该区已没有任何控件（AEC 开关在「客户端」面板、自检在下方独立区块），说明文字与标题一并移除，
+  `i18n` 里的 `aec_engine_hint` / `measure_moved_hint` 同时删除。
+
+### 手机端：息屏不再断开连接与采集
+
+- 根因：`MainActivity.onStop()` 直接 `disconnect()`，息屏/切后台即刻停机。
+- 新增 `SessionService`：`microphone` 类型前台服务（常驻通知）持有 `PARTIAL_WAKE_LOCK` 与
+  Wi-Fi 高性能锁；连接成功即 start，断开/失败即 stop；`onStop()` 不再断会话，
+  只有 `onDestroy`（划掉任务、Activity finish）才断。
+- Android 13+ 一并申请 `POST_NOTIFICATIONS`（否则常驻通知不显示，用户看不到「息屏仍在采集」）。
+
+### 版本
+
+- Rust workspace `0.3.0`；Android `versionCode 18` / `versionName 0.3.0`。
+
+### 未验证项
+
+- 混音修复只有单元测试与诊断报告推断，**未在真机/真声卡重测听感**（需要一次 ≥10 min、
+  两个源同时落同一设备且 AEC 开着的会话，看 `playback.ring_depth_ms` 不再贴 2000 ms、
+  `frames_per_sec ≈ 50`）。
+- 窗口图标未在真实桌面环境截图确认；手机息屏保活**未在真机验证**（需实际息屏 1 min 以上，
+  确认连接与采集不断、通知常驻、前台服务未被系统拒绝）。
+- GUI exe 与 APK 已构建但未在真机运行；macOS 未测。
 
 ## [0.2.15] — 2027-01-01
 

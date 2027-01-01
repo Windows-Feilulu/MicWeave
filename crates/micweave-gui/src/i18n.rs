@@ -181,11 +181,6 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ),
     ("aec_processed_hops", "已处理 hop", "processed hops"),
     (
-        "aec_engine_hint",
-        "AEC 按客户端运行：每个客户端用**它自己上传的音频**作远端参考，消掉本机麦克风里的回声，延迟与滤波器各自独立。在「客户端」面板勾选某个客户端的 AEC 就会自动打开本机麦克风并开始消回，不需要先点「开始推送」。引擎固定为内置 PFDAF（纯 CPU），延迟自动估计。",
-        "AEC runs per client: each client's own uplink audio is its far-end reference, cancelled out of the local microphone, with independent delay and filter. Ticking a client's AEC in the Clients panel opens the local microphone and starts cancelling right away — no need to press \"Start pushing\" first. The engine is the built-in PFDAF (pure CPU) with automatic delay estimation.",
-    ),
-    (
         "far_end_delay",
         "参考延迟（自动估计）：",
         "Reference delay (auto-estimated):",
@@ -214,11 +209,6 @@ const STRINGS: &[(&str, &str, &str)] = &[
         "aec_selfcheck_hint",
         "自检报告包含：参考/麦克风电平、自动估计的延迟与置信度、ERLE 曲线、双讲占比、削波与相干度、结论与建议动作。让对端外放十几秒后导出最准确。",
         "The self-check report covers reference/mic levels, the auto-estimated delay and its confidence, the ERLE curve, double-talk share, clipping and coherence, plus a verdict and suggested actions. Let the peer play audio for ~10 s first for the most accurate numbers.",
-    ),
-    (
-        "measure_moved_hint",
-        "回声测试按钮已放到「客户端」面板：每个客户端可单独选择外放设备并测量。",
-        "Echo testing moved into the Clients panel: each client has its own output device and delay.",
     ),
     (
         "measure_locked",
