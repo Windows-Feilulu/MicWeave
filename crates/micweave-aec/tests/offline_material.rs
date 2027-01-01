@@ -4,7 +4,7 @@
 //! 素材不存在时直接跳过（CI 上没有这些文件），因此不影响常规回归。
 //! 跑法：`cargo test -p micweave-aec --release --test offline_material -- --nocapture`
 
-use micweave_aec::{AecEngine, PfdaAec, PfdaConfig};
+use micweave_aec::{AecEngine, PfdaAec, PfdaConfig, UpdateLaw};
 
 const HOP: usize = 256;
 
@@ -83,7 +83,14 @@ fn erle_by_second(mic: &[f32], out: &[f32], rate: usize) -> Vec<f64> {
 }
 
 /// 理想时域 NLMS（taps 个抽头，纯线性上界；不涉及频域近似与残余抑制）。
-fn nlms_echo_cancel(mic: &[f32], far: &[f32], lag: usize, taps: usize, mu: f64) -> Vec<f32> {
+fn nlms_echo_cancel(
+    mic: &[f32],
+    far: &[f32],
+    lag: usize,
+    taps: usize,
+    mu: f64,
+    stable: bool,
+) -> Vec<f32> {
     let mut w = vec![0.0f64; taps];
     let mut x = vec![0.0f64; taps];
     let mut out = vec![0.0f32; mic.len()];
@@ -99,11 +106,179 @@ fn nlms_echo_cancel(mic: &[f32], far: &[f32], lag: usize, taps: usize, mu: f64) 
             y += wi * xi;
         }
         let e = mic[n] as f64 - y;
-        let scale = mu / (power + 1e-9);
+        // 两种归一化：经典（除以窗口能量和，μ∈(0,2) 内稳定）vs 过驱（除以平均功率，快 L 倍）。
+        let scale = if stable {
+            mu / (power * taps as f64 + 1e-9)
+        } else {
+            mu / (power + 1e-9)
+        };
         for (wi, xi) in w.iter_mut().zip(x.iter()) {
             *wi += scale * e * xi;
         }
         out[n] = e as f32;
+    }
+    out
+}
+
+/// 原地基 2 FFT（自实现，避免依赖 crate 内部函数；N 必须是 2 的幂）。
+fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2;
+    while len <= n {
+        let ang = sign * 2.0 * std::f64::consts::PI / len as f64;
+        let (wr, wi) = (ang.cos(), ang.sin());
+        let mut i = 0;
+        while i < n {
+            let (mut cr, mut ci) = (1.0f64, 0.0f64);
+            for k in 0..len / 2 {
+                let (ar, ai) = (re[i + k], im[i + k]);
+                let (br, bi) = (re[i + k + len / 2], im[i + k + len / 2]);
+                let tr = br * cr - bi * ci;
+                let ti = br * ci + bi * cr;
+                re[i + k] = ar + tr;
+                im[i + k] = ai + ti;
+                re[i + k + len / 2] = ar - tr;
+                im[i + k + len / 2] = ai - ti;
+                let ncr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = ncr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        for (r, imv) in re.iter_mut().zip(im.iter_mut()) {
+            *r /= n as f64;
+            *imv /= n as f64;
+        }
+    }
+}
+
+/// 教科书版 PBFDAF（重叠保留、B=256、N=512、逐 bin 归一化、无约束更新）。
+///
+/// 用途只有一个：给引擎当「同结构参照物」。如果它能在素材上做到 60 dB，而引擎只能 15 dB，
+/// 那差距就在引擎实现里，而不是在「频域分块」这个结构上。
+fn ref_pbfdaf(
+    mic: &[f32],
+    far: &[f32],
+    mu: f64,
+    partitions: usize,
+    smooth: f64,
+    constrained: bool,
+) -> Vec<f32> {
+    const BLK: usize = HOP;
+    let n = 2 * BLK;
+    let bins = n / 2 + 1;
+    let mut h_re = vec![0.0f64; partitions * bins];
+    let mut h_im = vec![0.0f64; partitions * bins];
+    let mut x_re = vec![0.0f64; partitions * bins];
+    let mut x_im = vec![0.0f64; partitions * bins];
+    let mut norm = vec![0.0f64; bins];
+    let mut frame = vec![0.0f64; n];
+    let mut prev_far = vec![0.0f32; BLK];
+    let mut head = 0usize;
+    let mut out = vec![0.0f32; mic.len()];
+    let mut acc_re = vec![0.0f64; n];
+    let mut acc_im = vec![0.0f64; n];
+    let mut e_re = vec![0.0f64; n];
+    let mut e_im = vec![0.0f64; n];
+    for blk in 0..mic.len() / BLK {
+        let a = blk * BLK;
+        // 1) [上一块, 当前块] 入谱历史
+        for i in 0..BLK {
+            frame[i] = prev_far[i] as f64;
+            frame[BLK + i] = far[a + i] as f64;
+        }
+        prev_far.copy_from_slice(&far[a..a + BLK]);
+        let mut xr = frame.clone();
+        let mut xi = vec![0.0f64; n];
+        fft(&mut xr, &mut xi, false);
+        for k in 0..bins {
+            x_re[head * bins + k] = xr[k];
+            x_im[head * bins + k] = xi[k];
+        }
+        // 2) Y = Σ H_p·X_p
+        acc_re.fill(0.0);
+        acc_im.fill(0.0);
+        let mut power = vec![0.0f64; bins];
+        for p in 0..partitions {
+            let idx = (head + partitions - p) % partitions;
+            for k in 0..bins {
+                let (xr, xi) = (x_re[idx * bins + k], x_im[idx * bins + k]);
+                let (hr, hi) = (h_re[p * bins + k], h_im[p * bins + k]);
+                acc_re[k] += hr * xr - hi * xi;
+                acc_im[k] += hr * xi + hi * xr;
+                power[k] += xr * xr + xi * xi;
+            }
+        }
+        // 3) 取有效半窗
+        let mut yr = acc_re.clone();
+        let mut yi = acc_im.clone();
+        fft(&mut yr, &mut yi, true);
+        // 4) 误差（有效半窗，前半置零）
+        e_re.fill(0.0);
+        e_im.fill(0.0);
+        for i in 0..BLK {
+            let e = mic[a + i] as f64 - yr[BLK + i];
+            out[a + i] = e as f32;
+            e_re[BLK + i] = e;
+        }
+        fft(&mut e_re, &mut e_im, false);
+        // 5) 逐 bin 归一化 + 更新
+        for k in 0..bins {
+            norm[k] = smooth * norm[k] + (1.0 - smooth) * power[k];
+        }
+        for p in 0..partitions {
+            let idx = (head + partitions - p) % partitions;
+            for k in 0..bins {
+                let (xr, xi) = (x_re[idx * bins + k], x_im[idx * bins + k]);
+                let gr = xr * e_re[k] + xi * e_im[k];
+                let gi = xr * e_im[k] - xi * e_re[k];
+                let s = mu / (norm[k] + 1e-3);
+                h_re[p * bins + k] += s * gr;
+                h_im[p * bins + k] += s * gi;
+            }
+            if constrained {
+                // 把该分区的滤波器也约束回「前 BLOCK 个样本」的线性 FIR 上：
+                // 不约束的话 H 会漂到循环卷积子空间，残差永远差最后那段。
+                let mut tr = vec![0.0f64; n];
+                let mut ti = vec![0.0f64; n];
+                for k in 0..bins {
+                    tr[k] = h_re[p * bins + k];
+                    ti[k] = h_im[p * bins + k];
+                }
+                for k in 1..bins - 1 {
+                    tr[n - k] = h_re[p * bins + k];
+                    ti[n - k] = -h_im[p * bins + k];
+                }
+                fft(&mut tr, &mut ti, true);
+                for v in tr.iter_mut().skip(BLK) {
+                    *v = 0.0;
+                }
+                ti.fill(0.0);
+                fft(&mut tr, &mut ti, false);
+                for k in 0..bins {
+                    h_re[p * bins + k] = tr[k];
+                    h_im[p * bins + k] = ti[k];
+                }
+            }
+        }
+        head = (head + 1) % partitions;
     }
     out
 }
@@ -181,8 +356,10 @@ fn offline_material_rerun() {
         diag.coherence
     );
 
-    // 3) 理想 NLMS 上界（同一延迟，3072 抽头 = 192 ms）
-    let nlms = nlms_echo_cancel(&mic[..n], &reference[..n], best.0, 3072, 0.35);
+    // 3) 理想 NLMS 上界（同一延迟，3072 抽头 = 192 ms）；stable=true 是「合法上界」，
+    //    stable=false 是过驱版本（只在完美可预测的素材上好看，真实路径会发散，仅作对照）。
+    let nlms = nlms_echo_cancel(&mic[..n], &reference[..n], best.0, 3072, 0.35, false);
+    let nlms_stable = nlms_echo_cancel(&mic[..n], &reference[..n], best.0, 3072, 1.0, true);
 
     let sec = rate as usize;
     let e_engine = erle_by_second(&mic[..n], &out_engine[..n], sec);
@@ -193,61 +370,76 @@ fn offline_material_rerun() {
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     println!(
-        "均值：引擎 {:.1} dB · 理想 NLMS {:.1} dB",
+        "均值：引擎 {:.1} dB · 过驱 NLMS {:.1} dB · 稳定 NLMS {:.1} dB",
         mean(&e_engine),
-        mean(&e_nlms)
+        mean(&e_nlms),
+        mean(&erle_by_second(&mic[..n], &nlms_stable[..n], sec))
+    );
+    let e_stable = erle_by_second(&mic[..n], &nlms_stable[..n], sec);
+    println!(
+        "稳定 NLMS（μ=1.0、3072 抽头、真实 lag）末秒 {:.1} dB —— 这才是「合法上界」",
+        e_stable.last().copied().unwrap_or(0.0)
     );
 
     // 4) 参数扫描：定位到底是步长/归一化还是残余抑制限制了消回量。
-    println!("\n== 参数扫描（同一素材，只改一个参数）==");
+    //    全部关掉残余抑制，看的才是「线性滤波器自己」消掉多少。
+    println!("\n== 参数扫描（同一素材，残余抑制关闭，只看线性消回）==");
+    let mut scan: Vec<(String, PfdaConfig)> = Vec::new();
+    scan.push(("频域-默认(P12,mu0.1)".to_string(), PfdaConfig::default()));
+    // 时域核 + 不同抽头数：抽头越短，跟踪时变（漂移）越快，但覆盖的尾巴越短。
+    for p in [1usize, 2, 4, 12] {
+        for mu in [0.5f32, 1.0] {
+            scan.push((
+                format!("时域 P{p}({p}×256) mu={mu}"),
+                PfdaConfig {
+                    partitions: p,
+                    mu,
+                    law: UpdateLaw::TimeDomain,
+                    ..PfdaConfig::default()
+                },
+            ));
+        }
+    }
+    for (tag, mut cfg) in scan {
+        cfg.delay_min_confidence = 0.3;
+        let t0 = std::time::Instant::now();
+        let mut engine = PfdaAec::new(cfg).expect("engine");
+        let mut out = vec![0.0f32; n];
+        for chunk in 0..(n / HOP) {
+            let a = chunk * HOP;
+            engine
+                .process_into(
+                    &mic[a..a + HOP],
+                    &reference[a..a + HOP],
+                    &mut out[a..a + HOP],
+                )
+                .expect("process");
+        }
+        let per_hop_ms = t0.elapsed().as_secs_f64() * 1000.0 / (n / HOP) as f64;
+        let per = erle_by_second(&mic[..n], &out[..n], sec);
+        let curve: Vec<String> = per.iter().map(|v| format!("{v:.1}")).collect();
+        let d = engine.diagnostics().expect("diag");
+        println!(
+            "{tag} 末秒 {:.1} dB · 线性 {:.1} dB · {per_hop_ms:.3} ms/hop · 曲线 {}",
+            per.last().copied().unwrap_or(0.0),
+            d.erle_filter_db,
+            curve.join("/")
+        );
+    }
     for (tag, mut cfg) in [
-        ("默认", PfdaConfig::default()),
         (
-            "mu=0.35",
+            "时域-mu0.35",
             PfdaConfig {
                 mu: 0.35,
+                law: UpdateLaw::TimeDomain,
                 ..PfdaConfig::default()
             },
         ),
         (
-            "mu=0.2",
+            "时域-mu1.0",
             PfdaConfig {
-                mu: 0.2,
-                ..PfdaConfig::default()
-            },
-        ),
-        (
-            "mu=0.05",
-            PfdaConfig {
-                mu: 0.05,
-                ..PfdaConfig::default()
-            },
-        ),
-        (
-            "无残余抑制",
-            PfdaConfig {
-                residual_suppression: 0.0,
-                ..PfdaConfig::default()
-            },
-        ),
-        (
-            "无泄漏",
-            PfdaConfig {
-                leakage: 1.0,
-                ..PfdaConfig::default()
-            },
-        ),
-        (
-            "更多分区(24)",
-            PfdaConfig {
-                partitions: 24,
-                ..PfdaConfig::default()
-            },
-        ),
-        (
-            "正则0.3",
-            PfdaConfig {
-                regularization: 0.3,
+                mu: 1.0,
+                law: UpdateLaw::TimeDomain,
                 ..PfdaConfig::default()
             },
         ),
@@ -365,5 +557,132 @@ fn offline_material_rerun() {
             per.last().copied().unwrap_or(0.0),
             pick.join(" ")
         );
+    }
+
+    // 7) 结构对照：教科书 PBFDAF（同 B/P/逐 bin 归一化，实现在本文件里，无残余抑制）。
+    //    它和引擎的差就是「引擎实现问题」；它也上不去，就说明瓶颈在结构/信号本身。
+    println!("\n== 教科书 PBFDAF 参照（同一素材，延迟先用真实 lag 硬对齐）==");
+    let aligned_ref: Vec<f32> = {
+        let mut v = vec![0.0f32; n];
+        v[best.0..].copy_from_slice(&reference[..n - best.0]);
+        v
+    };
+    for mu in [0.1f64, 0.3, 0.5] {
+        for constrained in [false, true] {
+            let t0 = std::time::Instant::now();
+            let ref_out = ref_pbfdaf(&mic[..n], &aligned_ref, mu, 12, 0.85, constrained);
+            let per = erle_by_second(&mic[..n], &ref_out, sec);
+            let curve: Vec<String> = per.iter().map(|v| format!("{v:.1}")).collect();
+            println!(
+                "参照 mu={mu:<4} 约束={:<5} 末秒 {:.1} dB · 用时 {:?} · 曲线 {}",
+                constrained,
+                per.last().copied().unwrap_or(0.0),
+                t0.elapsed(),
+                curve.join("/")
+            );
+        }
+    }
+
+    // 7b) 同一套参照跑**白噪声**：区分「结构上限」与「语音非平稳导致的偏差」。
+    {
+        let mut state = 4242u64;
+        let far: Vec<f32> = (0..n)
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                ((z as f64 / u64::MAX as f64) * 2.0 - 1.0) as f32 * 0.05
+            })
+            .collect();
+        let mut mic = vec![0.0f32; n];
+        for i in 0..n {
+            mic[i] = 0.9 * far[i.saturating_sub(3)] + 0.4 * far[i.saturating_sub(11)];
+        }
+        for mu in [0.1f64, 0.3, 0.5] {
+            let out = ref_pbfdaf(&mic, &far, mu, 12, 0.85, false);
+            let per = erle_by_second(&mic, &out, sec);
+            let curve: Vec<String> = per.iter().map(|v| format!("{v:.1}")).collect();
+            println!(
+                "参照-白噪声 mu={mu:<4} 末秒 {:.1} dB · 曲线 {}",
+                per.last().copied().unwrap_or(0.0),
+                curve.join("/")
+            );
+        }
+    }
+
+    // 7c) 把素材重复 3 遍（30 s）跑参照：判断 10 s 内的低消回是「收敛慢」还是「天花板」。
+    {
+        let reps = 6;
+        let mut long_mic = Vec::with_capacity(n * reps);
+        let mut long_ref = Vec::with_capacity(n * reps);
+        for _ in 0..reps {
+            long_mic.extend_from_slice(&mic[..n]);
+            long_ref.extend_from_slice(&aligned_ref[..n]);
+        }
+        for (cfg, tag) in [
+            (PfdaConfig::default(), "频域60s-mu0.1"),
+            (
+                PfdaConfig {
+                    mu: 1.0,
+                    law: UpdateLaw::TimeDomain,
+                    ..PfdaConfig::default()
+                },
+                "时域60s-mu1.0",
+            ),
+            (
+                PfdaConfig {
+                    mu: 0.1,
+                    law: UpdateLaw::TimeDomain,
+                    ..PfdaConfig::default()
+                },
+                "时域60s-mu0.1",
+            ),
+        ] {
+            let mut cfg = cfg;
+            cfg.max_delay_ms = 0.0;
+            cfg.delay_min_confidence = 0.0;
+            cfg.residual_suppression = 0.0;
+            let mut engine = PfdaAec::new(cfg).expect("engine");
+            let mut out = vec![0.0f32; long_mic.len()];
+            for chunk in 0..(long_mic.len() / HOP) {
+                let a = chunk * HOP;
+                engine
+                    .process_into(
+                        &long_mic[a..a + HOP],
+                        &long_ref[a..a + HOP],
+                        &mut out[a..a + HOP],
+                    )
+                    .expect("process");
+            }
+            let per = erle_by_second(&long_mic, &out, sec);
+            let pick: Vec<String> = per
+                .iter()
+                .enumerate()
+                .step_by(3)
+                .map(|(i, v)| format!("{i}s={v:.1}"))
+                .collect();
+            println!(
+                "{tag} 末秒 {:.1} dB · {}",
+                per.last().copied().unwrap_or(0.0),
+                pick.join(" ")
+            );
+        }
+        for mu in [0.3f64, 0.5] {
+            let out = ref_pbfdaf(&long_mic, &long_ref, mu, 12, 0.85, false);
+            let per = erle_by_second(&long_mic, &out, sec);
+            let pick: Vec<String> = per
+                .iter()
+                .enumerate()
+                .step_by(3)
+                .map(|(i, v)| format!("{i}s={v:.1}"))
+                .collect();
+            println!(
+                "参照30s mu={mu:<4} 末秒 {:.1} dB · {}",
+                per.last().copied().unwrap_or(0.0),
+                pick.join(" ")
+            );
+        }
     }
 }

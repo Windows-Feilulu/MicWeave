@@ -62,6 +62,7 @@ micweave status --json      # 当前/最近一次会话状态（含 device_state
 |---|---|---|
 | `capture.realtime_ratio ≈ 0.1`，`capture.frames_per_sec` 远小于 `expected_frames_per_sec` | 采集侧欠供：会话线程取数不足，或设备回调供数不足 | 看 `loop_stats.longest_stall_stage`：`capture-read` = 读设备阻塞；`device-probe` = 设备枚举阻塞；`status-write` = 状态写盘阻塞；空值则看 `longest_stall_ms` |
 | `capture.device_dropped_samples` 持续增长 | 设备回调把数据丢了（环形缓冲满 = 没人取） | 同上，属会话线程被卡 |
+| `capture.empty_reads / read_calls` 很高（0.7～0.9）但帧率正常 | **正常现象，不是问题**：会话 tick 只有 2 ms，而设备一次回调通常供 10～20 ms 音频，所以大部分 tick 读到的就是空的 | 无需处理；判定欠供请用 `realtime_ratio`（分母是**采集开启时长**）与 `frames_per_sec`，以及路由上的 `underruns`（只在连续两个帧周期凑不满一帧时才增长） |
 | `capture.empty_reads / read_calls > 0.9` 且帧率不足 | 设备根本没给数据（驱动/权限/被独占） | 换设备、查系统录音权限、关闭抢占麦克风的应用 |
 | `capture.open_failures > 0` | 打不开采集设备 | 失败会按 1 秒退避重试，不会再把会话线程钉死；按错误信息修设备 |
 | `receive.gaps_gt_500ms > 0` / `max_gap_ms` 很大 | 传输断流（对端停了或链路丢包） | 查 Wi-Fi 与防火墙；用「通讯数据测试」量丢包 |

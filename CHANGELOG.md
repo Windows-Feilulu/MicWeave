@@ -1,6 +1,44 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.9**。
+本项目遵循语义化版本；当前为 **0.2.10**。
+
+## [0.2.10] — 2027-01-01
+
+AEC 更新律做了一轮完整实测（含被拒绝的路线）；残余抑制默认加强；「采集欠载/实时比」口径写进文档。
+
+### AEC 更新律：实测结论（详见 [ADR 0008](docs/adr/0008-aec-update-law.md)）
+
+- **推翻 0.2.7～0.2.9 的「287 dB 理想上界」**：那个参照 NLMS 用的是「除以平滑平均功率」的
+  过驱归一化（等效步长 ×3072），在混响+非线性用例上直接 NaN 发散，不能当上界；换成合法归一化
+  （瞬时窗口能量）后，引擎里的时域核才是可比的参照。
+- 实测（同一素材：lag 2909、r=0.980、10 s）末秒 ERLE / 线性（关残余抑制）/ 每帧耗时：
+  频域默认 20.6→**21.6 dB** / 15.6 dB / 0.099 ms；时域 NLMS 3072 抽头 μ1.0 **23.4 dB** /
+  15.6 dB / 1.066 ms；时域 1024 抽头 22.1 dB / 0.354 ms；时域 256 抽头 21.9 dB / 0.160 ms；
+  proper PBFDAF（约束梯度 + 约束滤波器）14.4 dB / 12.9 dB；均匀步长 20.8 dB。
+- **所有稳定更新律的线性消回量都卡在 15.6 dB**（素材循环到 60 s 也不涨）→ 差距不在更新律，
+  而在素材/链路（分数延迟 + 缓慢漂移 + 削波）。**30 dB 线性目标在本素材上不可达**，
+  需要子带结构或漂移/非线性建模，已记入 R9.66。
+- 采纳：残余抑制默认 `0.9 / 18 dB` → **`1.0 / 24 dB`**（素材末秒 +1.0 dB，三个既有用例全绿）；
+  新增 `UpdateLaw::TimeDomain`（时域 NLMS，瞬时窗口归一化）作为对照实现与 CPU 预算参照，
+  默认不启用（多 1.8 dB 但贵 10 倍，8 客户端占 8.5 ms/16 ms）。新增回归测试覆盖该更新律。
+- 被拒绝路线（proper PBFDAF 约束、均匀步长、过驱归一化）的实测数字与理由写进
+  [pfda.rs](crates/micweave-aec/src/pfda.rs) 模块头注释与 ADR 0008，不静默丢弃。
+
+### 采集「欠载 / 实时比」口径同步进文档
+
+- [realtime-audio.md](docs/realtime-audio.md) 新增 1.5 节：实时比分母是**采集开启时长**；
+  `empty_reads` 偏高属正常（2 ms tick 对上 10～20 ms 设备回调）；欠载只看「连续两个帧周期
+  凑不满一帧」以及 `device_dropped_samples`/`backlog_dropped_samples`。
+- [troubleshooting.md](docs/troubleshooting.md)、[user-guide.md](docs/user-guide.md) 同步更新，
+  明确「0.82 = 117.9 s 音频 ÷ 143.2 s 会话」这种算法是错的（前 25 s 没开采集）。
+
+### 验证
+
+* `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿；
+  `micweave-aec` 47 个测试全绿（含新增 `time_domain_law_cancels_and_stays_finite`）。
+* 产物：`dist/windows/micweave-gui.exe`、`dist/android/micweave-0.2.10-release.apk`
+  （`versionCode 12` / `versionName 0.2.10`）。
+* **未验证**：真机/真声卡听感（残余抑制加强后近端听感要重听）；macOS；Android 真机交互。
 
 ## [0.2.9] — 2027-01-01
 

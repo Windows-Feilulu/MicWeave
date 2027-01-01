@@ -20,6 +20,6 @@ pub use engine::{AecDiagnostics, AecEngine, Backend};
 pub use localvqe::{library_candidates, probe_library, LocalVqeEngine};
 pub use metrics::{evaluate, segmental_snr, steady_state_erle, AecEvaluation};
 pub use nlms::{NlmsAec, NlmsConfig};
-pub use pfda::{PfdaAec, PfdaConfig};
+pub use pfda::{PfdaAec, PfdaConfig, UpdateLaw};
 pub use stage::{AecStage, AecTelemetry};
 pub use tap::{write_wav_i16, AecPcmTap, PcmSnapshot, PCM_RATE, PCM_SECONDS};

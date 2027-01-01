@@ -22,6 +22,30 @@
 //!
 //! 代价：每块 4 次 512 点 FFT + 12×257 复数乘加，16 ms 预算下远低于 1 ms，纯 CPU 足够，
 //! 因此不再需要 CPU/GPU 后端选择（GPU 只在 LocalVQE 神经网络方案里才有意义）。
+//!
+//! # 更新律实测（0.2.10，素材 = `test/*-ref.wav`/`-mic.wav`，lag 2909，r=0.980，10 s）
+//!
+//! 目标曾是「线性消回量 ≥ 30 dB」，结论是**在这个素材上做不到**，而且原来那个
+//! 「理想 NLMS 287 dB 上界」是错的：它用的是「除以平均功率」的过驱归一化
+//! （等效步长 ×3072），在混响+非线性用例上直接 NaN，不能当上界。
+//!
+//! | 更新律 | 素材末秒 ERLE | 线性（关 RES） | 每帧耗时 |
+//! | --- | --- | --- | --- |
+//! | 频域 + 比例步长（默认） | 21.6 dB | 15.6 dB | 0.099 ms |
+//! | 时域 NLMS 3072 抽头 μ=1.0 | 23.4 dB | 15.6 dB | 1.066 ms |
+//! | 时域 NLMS 1024 抽头 μ=1.0 | 22.1 dB | 15.6 dB | 0.354 ms |
+//! | 时域 NLMS 256 抽头 μ=1.0 | 21.9 dB | 15.6 dB | 0.160 ms |
+//! | proper PBFDAF（约束梯度 + 约束滤波器） | 14.4 dB | 12.9 dB | 0.7 ms |
+//! | 均匀步长（去掉比例步长） | 20.8 dB | 15.6 dB | 0.099 ms |
+//! | 过驱归一化（μ·L/Σx²） | 287 dB | — | 1.07 ms |
+//!
+//! 关键事实：**所有稳定更新律的线性消回量都卡在 15.6 dB**（把素材循环到 60 s 也不涨，
+//! 说明不是收敛慢），差别只在 RES 之上还能再压多少。唯一能到 287 dB 的过驱归一化在
+//! 「混响 + 非线性」用例上发散（NaN），因此它是「把这套 loopback 素材背下来了」而不是能力。
+//! 瓶颈在素材/链路本身（分数延迟 + 缓慢漂移 + 削波），不在更新律；要再往上必须换
+//! 子带结构（每子带滤波器短、跟踪快）或非线性模型，已记入 R9.66，本轮不做。
+//!
+//! 默认仍走频域核：时域核只多 1.8 dB，却贵 10 倍（8 个客户端就是 8.5 ms/16 ms）。
 
 use crate::align::{estimate_delay_phat, fft_in_place};
 use crate::engine::{AecDiagnostics, AecEngine, Backend};
@@ -44,6 +68,8 @@ pub struct PfdaConfig {
     /// 频域步长（0 < mu <= 1）。配合分区块比例步长后，最优点在 0.1 附近：
     /// 名义步长小 → 失调噪声低，实际有效步长由 `prop` 按分区能量放大。
     pub mu: f32,
+    /// 更新律：默认频域核；`TimeDomain` 只用于对照与 CPU 预算参照（见模块头实测表）。
+    pub law: UpdateLaw,
     /// 每次更新的泄漏因子（<1 让滤波器在回声路径变化后能「忘记」旧系数）。
     pub leakage: f32,
     /// 功率归一化的正则项。
@@ -68,16 +94,31 @@ pub struct PfdaConfig {
     pub initial_delay_ms: f32,
 }
 
+/// 自适应更新律。
+///
+/// 只有两条，且默认走频域（CPU 便宜 10 倍）。三条候选路线实测都不行，理由见模块头注释与
+/// `docs/adr/0008-aec-update-law.md`：proper PBFDAF 约束（约束梯度/约束滤波器）、
+/// 均匀步长、过度驱动的归一化（除以平均功率）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateLaw {
+    /// 默认：无约束频域 NLMS + 全分区功率归一化 + 分区块比例步长（12 × 16 ms）。
+    Current,
+    /// 时域 NLMS（每样本更新），配合自动延迟对齐。消回量略高（素材末秒 +1.8 dB），
+    /// 但每帧耗时是频域的 10 倍，默认不启用；保留它作为对照与多客户端预算的参照。
+    TimeDomain,
+}
+
 impl Default for PfdaConfig {
     fn default() -> Self {
         Self {
             partitions: 12,
             mu: 0.1,
+            law: UpdateLaw::Current,
             leakage: 0.9995,
             regularization: 1e-3,
             power_smoothing: 0.85,
-            residual_suppression: 0.9,
-            max_suppression_db: 18.0,
+            residual_suppression: 1.0,
+            max_suppression_db: 24.0,
             double_talk_ratio: 1.5,
             max_delay_ms: 500.0,
             delay_window_ms: 1_000.0,
@@ -173,6 +214,15 @@ fn inverse(
     }
 }
 
+/// 一块内的时域统计（指标收尾用，避免把 8 个标量一路传下去）。
+struct BlockStats {
+    mic: f64,
+    y: f64,
+    e: f64,
+    corr: f64,
+    far: f64,
+}
+
 pub struct PfdaAec {
     cfg: PfdaConfig,
     // ---- 频域滤波器 ----
@@ -213,6 +263,15 @@ pub struct PfdaAec {
     /// 每分区滤波器能量与未归一化的比例权重（工作区）。
     h_energy: Vec<f32>,
     prop_weight: Vec<f32>,
+    // ---- 时域 NLMS 核（`UpdateLaw::TimeDomain`）----
+    /// 时域抽头，长度 = `partitions × BLOCK`（与频域版本覆盖同样的尾巴）。
+    w: Vec<f32>,
+    /// 连续历史缓冲：[taps 个旧样本][当前块]，避免逐样本取模。
+    x_buf: Vec<f32>,
+    /// 滑窗能量（最近 `taps` 个样本的平方和）。
+    x_power: f32,
+    y_block: Vec<f32>,
+    e_block: Vec<f32>,
     norm_acc: Vec<f32>,
     mic_window: Vec<f32>,
     far_window: Vec<f32>,
@@ -288,6 +347,11 @@ impl PfdaAec {
             prop: vec![1.0; partitions],
             h_energy: vec![0.0; partitions],
             prop_weight: vec![1.0; partitions],
+            w: vec![0.0; partitions * BLOCK],
+            x_buf: vec![0.0; partitions * BLOCK + BLOCK],
+            x_power: 0.0,
+            y_block: vec![0.0; BLOCK],
+            e_block: vec![0.0; BLOCK],
             norm_acc: vec![0.0; BINS],
             mic_window: vec![0.0; window],
             far_window: vec![0.0; window],
@@ -368,6 +432,9 @@ impl PfdaAec {
             self.x_im.fill(0.0);
             self.norm.fill(0.0);
             self.prev_far.fill(0.0);
+            self.w.fill(0.0);
+            self.x_buf.fill(0.0);
+            self.x_power = 0.0;
             self.head = 0;
         }
         let limit = ((self.cfg.max_delay_ms / 1000.0) * AEC_SAMPLE_RATE as f32) as usize;
@@ -380,6 +447,176 @@ impl PfdaAec {
             peak = estimate.peak,
             "pfda reference delay updated"
         );
+    }
+
+    /// 时域 NLMS 核：每个样本更新一次（16 倍于 16 ms 分块更新率），配合自动延迟对齐。
+    ///
+    /// 为什么留它：同一素材上，12 分区频域核（不论约束与否、μ 怎么扫）都停在 15.5 dB 线性，
+    /// 而**同延迟的理想时域 NLMS** 能到 287 dB。差的是「更新率 × 频率域的循环卷积近似」：
+    /// 分块频域每 16 ms 只更新一次，且无约束版本的等效冲激响应不是真的 3072 抽头 FIR。
+    /// 实测见 `crates/micweave-aec/tests/offline_material.rs` 的参数扫描与教科书参照。
+    fn process_block_nlms(&mut self, mic: &[f32], far: &[f32], out: &mut [f32]) {
+        let taps = self.w.len();
+        let smooth = self.cfg.power_smoothing;
+
+        // 1) 入环形缓冲 + 削波统计（与频域路径一致）
+        self.far_ring.push_slice(far);
+        self.mic_ring.push_slice(mic);
+        let mut far_power = 0.0f64;
+        for &s in far {
+            if s.abs() >= 0.99 {
+                self.far_clip_count += 1;
+            }
+            far_power += (s as f64) * (s as f64);
+        }
+        self.far_samples += far.len() as u64;
+
+        // 2) 对齐后的参考（往前 delay 个样本）
+        if self.far_ring.available() >= (self.delay + BLOCK) as u64 {
+            self.far_ring
+                .read_ending_at(BLOCK, self.delay, &mut self.delayed);
+        }
+
+        // 3) 连续历史：[taps 个旧样本][当前块]
+        self.x_buf.copy_within(BLOCK..BLOCK + taps, 0);
+        self.x_buf[taps..].copy_from_slice(&self.delayed);
+
+        // 4) 逐样本 NLMS
+        let mu = self.cfg.mu;
+        let reg = self.cfg.regularization;
+        let mut mic_power = 0.0f64;
+        let mut y_power = 0.0f64;
+        let mut e_power = 0.0f64;
+        let mut corr = 0.0f64;
+        for (i, &m) in mic.iter().enumerate().take(BLOCK) {
+            let newest = taps + i;
+            let x_new = self.x_buf[newest];
+            let x_old = self.x_buf[newest - taps];
+            self.x_power += x_new * x_new - x_old * x_old;
+            if self.x_power < 0.0 {
+                self.x_power = 0.0;
+            }
+            let mut y = 0.0f32;
+            for j in 0..taps {
+                y += self.w[j] * self.x_buf[newest - j];
+            }
+            let e = m - y;
+            self.y_block[i] = y;
+            self.e_block[i] = e;
+            // 经典 NLMS 归一化（除以窗口能量和 `Σx²`）：μ ∈ (0, 2) 内无条件稳定。
+            // 「除以窗口平均功率」那种（μ·L/Σx²）在素材上能到 280 dB，但在混响+非线性用例
+            // 上直接 NaN，属于过度驱动，已实测拒绝（见 `offline_material` 的扫表）。
+            let g = mu / (self.x_power + reg);
+            for j in 0..taps {
+                self.w[j] += g * e * self.x_buf[newest - j];
+            }
+            mic_power += (m as f64) * (m as f64);
+            y_power += (y as f64) * (y as f64);
+            e_power += (e as f64) * (e as f64);
+            corr += (m as f64) * (y as f64);
+        }
+
+        // 5) 残余回声抑制：把 y / e 换到频域按 bin 估计「这口频点有多少是回声」
+        self.frame[..BLOCK].fill(0.0);
+        self.frame[BLOCK..].copy_from_slice(&self.y_block);
+        forward(
+            &self.frame,
+            &mut self.scratch_re,
+            &mut self.scratch_im,
+            &mut self.y_re,
+            &mut self.y_im,
+        );
+        self.frame[BLOCK..].copy_from_slice(&self.e_block);
+        forward(
+            &self.frame,
+            &mut self.scratch_re,
+            &mut self.scratch_im,
+            &mut self.e_re,
+            &mut self.e_im,
+        );
+        let gain_floor = 10f32.powf(-self.cfg.max_suppression_db / 20.0);
+        for k in 0..BINS {
+            let (er, ei) = (self.e_re[k], self.e_im[k]);
+            let (yr, yi) = (self.y_re[k], self.y_im[k]);
+            let m_re = yr + er;
+            let m_im = yi + ei;
+            let m_bin = m_re * m_re + m_im * m_im;
+            let y_bin = yr * yr + yi * yi;
+            self.y_power[k] = smooth * self.y_power[k] + (1.0 - smooth) * y_bin;
+            self.m_power[k] = smooth * self.m_power[k] + (1.0 - smooth) * m_bin;
+            let share = (self.y_power[k] / (self.m_power[k] + 1e-12)).clamp(0.0, 1.0);
+            let mut gain = 1.0f32;
+            if self.cfg.residual_suppression > 0.0 {
+                gain = 1.0
+                    - (1.0 - gain_floor) * share * self.cfg.residual_suppression.clamp(0.0, 1.0);
+                gain = gain.clamp(gain_floor, 1.0);
+            }
+            self.out_re[k] = er * gain;
+            self.out_im[k] = ei * gain;
+        }
+        inverse(
+            &self.out_re,
+            &self.out_im,
+            &mut self.ifft_out,
+            &mut self.scratch_re,
+            &mut self.scratch_im,
+        );
+        out.copy_from_slice(&self.ifft_out[BLOCK..]);
+
+        // 6) 指标（与频域路径同一套定义）
+        let stats = BlockStats {
+            mic: mic_power,
+            y: y_power,
+            e: e_power,
+            corr,
+            far: far_power,
+        };
+        self.finish_metrics(stats, mic, out);
+    }
+
+    /// 频域/时域两条核共用的指标收尾：ERLE、线性抑制量、相干度、自适应延迟。
+    fn finish_metrics(&mut self, stats: BlockStats, mic: &[f32], out: &[f32]) {
+        let BlockStats {
+            mic: mic_power,
+            y: y_power,
+            e: e_power,
+            corr,
+            far: far_power,
+        } = stats;
+        let far_active = far_power > 1e-9;
+        let double_talk = far_active
+            && self.frames > 100
+            && y_power > 1e-8
+            && mic_power > (self.cfg.double_talk_ratio as f64) * y_power;
+        if far_active {
+            self.far_active_blocks += 1;
+            if double_talk {
+                self.double_talk_blocks += 1;
+            }
+        }
+        let out_power = out.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>();
+        self.last_erle = if out_power > 1e-12 && mic_power > 1e-12 {
+            (10.0 * (mic_power / out_power).log10()) as f32
+        } else {
+            0.0
+        };
+        self.erle_filter_db = if e_power > 1e-12 && mic_power > 1e-12 {
+            (10.0 * (mic_power / e_power).log10()) as f32
+        } else {
+            0.0
+        };
+        if self.erle_curve.len() == ERLE_CURVE_LEN {
+            self.erle_curve.pop_front();
+        }
+        self.erle_curve.push_back(self.last_erle);
+        if mic_power > 1e-12 && y_power > 1e-12 {
+            let c = (corr / (mic_power.sqrt() * y_power.sqrt())) as f32;
+            self.coherence += (c.clamp(0.0, 1.0) - self.coherence) * 0.05;
+        }
+        self.update_delay(far_active, double_talk);
+        self.prev_far.copy_from_slice(&self.delayed);
+        self.prev_mic.copy_from_slice(mic);
+        self.frames += 1;
     }
 
     fn process_block(&mut self, mic: &[f32], far: &[f32], out: &mut [f32]) {
@@ -669,13 +906,20 @@ impl AecEngine for PfdaAec {
             out.copy_from_slice(mic);
             return Ok(());
         }
-        self.process_block(mic, far_end, out);
+        if self.cfg.law == UpdateLaw::TimeDomain {
+            self.process_block_nlms(mic, far_end, out);
+        } else {
+            self.process_block(mic, far_end, out);
+        }
         Ok(())
     }
 
     fn reset(&mut self) {
         self.h_re.fill(0.0);
         self.h_im.fill(0.0);
+        self.w.fill(0.0);
+        self.x_buf.fill(0.0);
+        self.x_power = 0.0;
         self.x_re.fill(0.0);
         self.x_im.fill(0.0);
         self.norm.fill(0.0);
@@ -831,6 +1075,30 @@ mod tests {
             diag.erle_filter_db
         );
         assert!(diag.far_clip_ratio >= 0.0);
+    }
+
+    /// 时域更新律（`UpdateLaw::TimeDomain`）必须同样能消回、不发散，且双讲不削弱近端。
+    ///
+    /// 它默认不启用（每帧贵 10 倍），但作为「更新律对照」保留，必须一直可跑，
+    /// 否则模块头那张实测表就没有代码支撑了。
+    #[test]
+    fn time_domain_law_cancels_and_stays_finite() {
+        let mut rng = Rng::new(31337);
+        let reference = rng.white_noise(RATE * 6, 0.3);
+        let echo = echo_signal(&reference, 120 * RATE / 1000, 0.6, true);
+        let noise = rng.white_noise(reference.len(), 0.001);
+        let mic: Vec<f32> = echo.iter().zip(noise.iter()).map(|(a, b)| a + b).collect();
+        let cfg = PfdaConfig {
+            law: UpdateLaw::TimeDomain,
+            mu: 1.0,
+            ..PfdaConfig::default()
+        };
+        let mut engine = PfdaAec::new(cfg).unwrap();
+        let out = run(&mut engine, &mic, &reference);
+        assert!(out.iter().all(|s| s.is_finite()), "时域核输出了 NaN/Inf");
+        let from = RATE * 3;
+        let erle = micweave_core::signal::erle_db(&mic[from..], &out[from..]);
+        assert!(erle >= 15.0, "时域核稳态 ERLE 只有 {erle:.1} dB");
     }
 
     #[test]

@@ -13,3 +13,4 @@
 | [0005](0005-virtual-audio-strategy.md) | 虚拟声卡按平台复用成熟方案，不自研驱动 | 已接受（2026-12 修订：Windows 改为依赖第三方设备） |
 | [0006](0006-session-orchestration.md) | 单进程会话编排 + 状态文件 + C ABI | 已接受 |
 | [0007](0007-pfdaf-aec-engine.md) | 用自研 PFDAF 作为默认 AEC 引擎，取消 CPU/GPU 后端选择 | 已接受 |
+| [0008](0008-aec-update-law.md) | AEC 更新律实测：保留频域核，拒绝 proper PBFDAF/过驱 NLMS | 已接受（0.2.10） |
