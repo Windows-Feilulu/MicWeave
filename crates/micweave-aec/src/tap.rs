@@ -1,29 +1,36 @@
-//! 原始采样环形缓冲：把 AEC 的「远端参考」与「近端麦克风」按 hop 存下来，
+//! 原始采样环形缓冲：把 AEC 的「远端参考」与「近端麦克风」按到达顺序存下来，
 //! 供诊断报告导出成 WAV 做离线复现。
 //!
-//! 只保留最近 [`PCM_SECONDS`] 秒（16 kHz / 16 bit / 单声道 ≈ 320 KB 每条信号），
-//! 导出时由调用方决定写盘位置；不参与任何音频处理路径。
+//! **采样率跟随会话（48 kHz 等原始采样率），不重采样、不调增益**：写出的样本就是链路
+//! 里真实流动的样本（只做 f32 → i16 的量化），因此波形、电平、噪声底都能直接拿去分析。
+//! 早期版本在这里固定降到 16 kHz，离线比对时噪声底与高频残留都会被重采样掩盖，故改掉。
+//!
+//! 只保留最近 [`PCM_SECONDS`] 秒（10 s × 48000 × 2 B ≈ 960 KB 每条信号），
+//! 更早的部分会被覆盖；快照里带上「被覆盖的样本数」，报告据此写明截断位置，不静默丢弃。
 
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// 与 AEC 引擎一致的分析采样率。
+/// AEC 分析采样率（16 kHz）。只在调用方没给出会话采样率时兜底。
 pub const PCM_RATE: u32 = 16_000;
 
-/// 每条信号保留的秒数（体积上限：10 s × 16000 × 2 B = 320 KB）。
+/// 每条信号保留的秒数（10 s × 48000 × 2 B ≈ 960 KB）。
 pub const PCM_SECONDS: f64 = 10.0;
 
-/// 一份原始采样快照（16 kHz 单声道 i16）。
+/// 一份原始采样快照（原始采样率 · 单声道 i16）。
 #[derive(Debug, Clone)]
 pub struct PcmSnapshot {
     pub sample_rate: u32,
-    /// 远端参考（该客户端上传的音频）。
+    /// 远端参考（该客户端上传、被外放的那一路）。
     pub reference: Vec<i16>,
-    /// 近端麦克风（进 AEC 之前）。
+    /// 近端麦克风（进 AEC 之前的采集原始输入）。
     pub mic: Vec<i16>,
-    /// 实际时间跨度（秒）。
+    /// 实际时间跨度（秒，取两条信号里较长的）。
     pub seconds: f64,
+    /// 因环形缓冲被覆盖掉的更早样本数（>0 = 文件缺了开头那一段，报告要写明）。
+    pub dropped_reference_samples: u64,
+    pub dropped_mic_samples: u64,
 }
 
 impl PcmSnapshot {
@@ -34,8 +41,11 @@ impl PcmSnapshot {
 
 struct Inner {
     capacity: usize,
+    sample_rate: u32,
     reference: VecDeque<i16>,
     mic: VecDeque<i16>,
+    pushed_reference: u64,
+    pushed_mic: u64,
 }
 
 /// 线程安全的原始采样缓冲（AEC 线程写，诊断导出线程读）。
@@ -45,36 +55,59 @@ pub struct AecPcmTap {
 
 impl Default for AecPcmTap {
     fn default() -> Self {
-        Self::new(PCM_SECONDS)
+        Self::new(PCM_SECONDS, PCM_RATE)
     }
 }
 
 impl AecPcmTap {
-    pub fn new(seconds: f64) -> Self {
-        let capacity = (seconds.max(0.0) * PCM_RATE as f64).round() as usize;
+    /// `seconds` = 每条信号保留的时长，`sample_rate` = **会话原始采样率**（不重采样）。
+    pub fn new(seconds: f64, sample_rate: u32) -> Self {
+        let rate = if sample_rate == 0 {
+            PCM_RATE
+        } else {
+            sample_rate
+        };
+        let capacity = (seconds.max(0.0) * rate as f64).round() as usize;
         Self {
             inner: Mutex::new(Inner {
                 capacity,
+                sample_rate: rate,
                 reference: VecDeque::with_capacity(capacity),
                 mic: VecDeque::with_capacity(capacity),
+                pushed_reference: 0,
+                pushed_mic: 0,
             }),
         }
     }
 
-    /// 写入一对已对齐的 16 kHz 块（参考与近端长度相同）。
-    pub fn push(&self, mic: &[f32], reference: &[f32]) {
+    /// 写入一段远端参考（原始采样率，未做任何处理）。
+    pub fn push_reference(&self, reference: &[f32]) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if inner.capacity == 0 {
+        let capacity = inner.capacity;
+        if capacity == 0 {
             return;
         }
-        let n = mic.len().min(reference.len());
-        let capacity = inner.capacity;
-        for i in 0..n {
-            push_capped(&mut inner.mic, capacity, to_i16(mic[i]));
-            push_capped(&mut inner.reference, capacity, to_i16(reference[i]));
+        for &s in reference {
+            push_capped(&mut inner.reference, capacity, to_i16(s));
         }
+        inner.pushed_reference += reference.len() as u64;
+    }
+
+    /// 写入一段近端麦克风（原始采样率，进 AEC 之前）。
+    pub fn push_mic(&self, mic: &[f32]) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let capacity = inner.capacity;
+        if capacity == 0 {
+            return;
+        }
+        for &s in mic {
+            push_capped(&mut inner.mic, capacity, to_i16(s));
+        }
+        inner.pushed_mic += mic.len() as u64;
     }
 
     /// 拷贝出当前缓冲（最多 [`PCM_SECONDS`] 秒）。
@@ -85,13 +118,19 @@ impl AecPcmTap {
                 reference: Vec::new(),
                 mic: Vec::new(),
                 seconds: 0.0,
+                dropped_reference_samples: 0,
+                dropped_mic_samples: 0,
             };
         };
         let mic: Vec<i16> = inner.mic.iter().copied().collect();
         let reference: Vec<i16> = inner.reference.iter().copied().collect();
         PcmSnapshot {
-            sample_rate: PCM_RATE,
-            seconds: mic.len().max(reference.len()) as f64 / PCM_RATE as f64,
+            sample_rate: inner.sample_rate,
+            seconds: mic.len().max(reference.len()) as f64 / inner.sample_rate as f64,
+            dropped_reference_samples: inner
+                .pushed_reference
+                .saturating_sub(reference.len() as u64),
+            dropped_mic_samples: inner.pushed_mic.saturating_sub(mic.len() as u64),
             reference,
             mic,
         }
@@ -138,15 +177,32 @@ mod tests {
 
     #[test]
     fn keeps_only_the_last_seconds() {
-        let tap = AecPcmTap::new(0.01); // 160 样本
+        let tap = AecPcmTap::new(0.01, 16_000); // 160 样本
         let mic = vec![0.5f32; 100];
         let far = vec![0.25f32; 100];
-        tap.push(&mic, &far);
-        tap.push(&mic, &far);
+        tap.push_mic(&mic);
+        tap.push_reference(&far);
+        tap.push_mic(&mic);
+        tap.push_reference(&far);
         let snap = tap.snapshot();
         assert_eq!(snap.mic.len(), 160);
         assert_eq!(snap.reference.len(), 160);
         assert!((snap.seconds - 0.01).abs() < 1e-9);
+        // 被覆盖掉的样本数要如实报出来（报告据此写截断说明）。
+        assert_eq!(snap.dropped_mic_samples, 40);
+        assert_eq!(snap.dropped_reference_samples, 40);
+    }
+
+    #[test]
+    fn keeps_the_original_sample_rate() {
+        let tap = AecPcmTap::new(1.0, 48_000);
+        tap.push_mic(&[0.1; 960]);
+        tap.push_reference(&[0.2; 960]);
+        let snap = tap.snapshot();
+        assert_eq!(snap.sample_rate, 48_000);
+        assert_eq!(snap.mic.len(), 960);
+        assert!((snap.seconds - 0.02).abs() < 1e-9);
+        assert_eq!(snap.dropped_mic_samples, 0);
     }
 
     #[test]

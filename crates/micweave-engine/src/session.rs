@@ -246,7 +246,12 @@ impl ClientAecNode {
         let delay_ms = settings.delay_ms.unwrap_or(cfg.aec.delay_ms);
         let mut stage =
             AecStage::with_options(format, engine, cfg.aec.bypass, delay_ms, telemetry.clone())?;
-        let tap = Arc::new(micweave_aec::AecPcmTap::default());
+        // 原始采样按**会话原始采样率**记录（不降到 AEC 的 16 kHz）：离线分析要能直接看
+        // 波形、电平与噪声底，重采样会把这三样都改掉。
+        let tap = Arc::new(micweave_aec::AecPcmTap::new(
+            micweave_aec::PCM_SECONDS,
+            format.sample_rate,
+        ));
         stage.set_pcm_tap(tap.clone());
         Ok(Self {
             backend: stage.backend_name().to_string(),
@@ -2590,6 +2595,74 @@ fn erle_band(erle_db: f32) -> &'static str {
     }
 }
 
+/// AEC 验收判读：0.2.12 起以「已达/理论上限」为主指标，不再以固定 30 dB 为目标。
+///
+/// 为什么换口径：后续会加一道降噪处理低电平底噪，AEC 只需要把回声压到「能被降噪处理」的
+/// 程度——也就是**残差接近麦克风噪声底**。绝对 dB 数没有统一标准（同样 20 dB，噪声底低的
+/// 链路听着干净、高的仍然听得到），所以用「已消掉的量 ÷ 这条链路能给的最大量」判定。
+fn aec_acceptance(aec: &AecStatus, engine: &AecDiagnostics) -> (&'static str, String) {
+    if engine.headroom_db <= 0.0 {
+        return (
+            "还无法判读",
+            "理论上限还没估计出来（远端放音不足约 1 s，或 AEC 没在跑）".to_string(),
+        );
+    }
+    let achieved = engine.headroom_achieved;
+    let headroom = engine.headroom_db;
+    if achieved >= 0.9 {
+        return (
+            "已达标",
+            format!(
+                "残差已进入噪声底附近（已达 {:.0}%，上限 {:.1} dB）：再调算法不会有收益，剩下的低电平底噪交给降噪",
+                achieved * 100.0,
+                headroom
+            ),
+        );
+    }
+    let upstream_ok = engine.far_clip_ratio < 0.001
+        && aec.reference_silent_ratio < 0.3
+        && engine.coherence >= 0.5
+        && (engine.delay_updates > 0 || engine.delay_confidence >= 0.5);
+    if achieved >= 0.7 {
+        (
+            "观察",
+            format!(
+                "已达 {:.0}%（上限 {:.1} dB），离噪声底还差 {:.1} dB；先把参考电平/削波/延迟置信度查一遍再复测",
+                achieved * 100.0,
+                headroom,
+                headroom * (1.0 - achieved)
+            ),
+        )
+    } else if upstream_ok {
+        (
+            "未达标（需回去改结构）",
+            format!(
+                "已达仅 {:.0}%（上限 {:.1} dB），而上游指标干净（削波 {:.3}%、参考静音 {:.0}%、\
+                 相干度 {:.2}、延迟采信 {} 次）：这是算法/结构的差距，按 ADR 0008 的路线改子带/漂移/非线性建模",
+                achieved * 100.0,
+                headroom,
+                engine.far_clip_ratio * 100.0,
+                aec.reference_silent_ratio * 100.0,
+                engine.coherence,
+                engine.delay_updates
+            ),
+        )
+    } else {
+        (
+            "未达标（先修采集条件）",
+            format!(
+                "已达 {:.0}%，但上游不干净（削波 {:.3}%、参考静音 {:.0}%、相干度 {:.2}、延迟采信 {} 次）：\
+                 按「建议重测条件」重测，别急着改算法",
+                achieved * 100.0,
+                engine.far_clip_ratio * 100.0,
+                aec.reference_silent_ratio * 100.0,
+                engine.coherence,
+                engine.delay_updates
+            ),
+        )
+    }
+}
+
 /// 把 ERLE 曲线压成一行（最多 12 个等距采样点）：报告里看趋势比看 240 个数字有用。
 fn erle_curve_summary(curve: &[f32]) -> Option<String> {
     let curve: Vec<f32> = curve.iter().copied().filter(|v| v.is_finite()).collect();
@@ -2884,7 +2957,7 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
                 aec.erle_samples
             ));
             out.push_str(&format!(
-                "- 判读：{}；{}\n",
+                "- 参考档位（固定 dB 档，仅供参考，不作验收）：{}；{}\n",
                 erle_band(mean),
                 if aec.erle_max_db.unwrap_or(mean) - aec.erle_min_db.unwrap_or(mean) > 12.0 {
                     "极差偏大，说明只在部分时段收敛（参考断续或延迟不匹配）"
@@ -2896,6 +2969,16 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
         _ => out.push_str("- 尚无 ERLE 样本：AEC 还没处理过任何一帧（见上一节「处理进度」）\n"),
     }
     if let Some(engine) = aec.engine.as_ref() {
+        let (verdict, reason) = aec_acceptance(aec, engine);
+        out.push_str(&format!(
+            "- **验收判读（主指标：已达/理论上限）**：{verdict} —— {reason}\n"
+        ));
+        out.push_str(
+            "- 验收判据（0.2.12 起，不再以固定 30 dB 为目标）：`已达` ≥ 90% = **达标**（残差已接近\
+             噪声底，后续的低电平底噪交给降噪）；70%～90% = **观察**（先排除参考电平/削波/延迟置信度）；\
+             < 70% 且上游干净（削波 < 0.1%、参考静音占比 < 30%、相干度 ≥ 0.5、延迟已采信）才算\
+             **没达标**——那才需要回去改结构（子带/漂移/非线性建模）\n",
+        );
         if engine.erle_filter_db > 0.0 {
             out.push_str(&format!(
                 "- 只算线性滤波器（不含残余抑制）：{:.1} dB；与上者之差就是残余抑制贡献的部分（专门对付非线性残留）\n",
@@ -2909,10 +2992,10 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
                 engine.headroom_achieved * 100.0
             ));
             out.push_str(
-                "- 上限怎么来的：远端有活动那几帧的麦克风功率均值 ÷ 最近约 6 s 里最安静一帧\
-                 （≈麦克风噪声底）。消到噪声底以下既听不出来、也无法再用「麦克风里还有回声」\
-                 来度量，所以这个数就是当前采集条件能给的最大消回量。「已达」接近 100% 时\
-                 继续调算法不会有收益，要提升只能改采集条件（见「建议重测条件」）\n",
+                "- 上限怎么来的：远端有活动那些帧的麦克风功率均值 ÷ 最近约 30 s 里最安静的 10%\
+                 帧的功率均值（≈麦克风噪声底）。消到噪声底以下既听不出来、也无法再用「麦克风里\
+                 还有回声」来度量，所以这个数就是当前采集条件能给的最大消回量。「已达」接近或\
+                 超过 100% 时继续调算法不会有收益，要提升只能改采集条件（见「建议重测条件」）\n",
             );
             if engine.headroom_achieved > 1.05 {
                 out.push_str(
@@ -3106,22 +3189,33 @@ pub struct AecAudioDump {
     pub sample_rate: u32,
     pub seconds: f64,
     pub bytes: u64,
+    /// 两条信号的样本数与「被环形缓冲覆盖掉的更早样本数」。
+    pub reference_samples: usize,
+    pub mic_samples: usize,
+    pub dropped_reference_samples: u64,
+    pub dropped_mic_samples: u64,
 }
 
-/// 原始采样小节：文件名 + 格式（采样率/位深/声道/时间范围）+ 体积。
-fn aec_audio_section(dumps: &[AecAudioDump], skipped: usize) -> String {
-    if dumps.is_empty() && skipped == 0 {
+/// 原始采样小节：来源、格式、截断说明。
+///
+/// 三条硬约束（用户要求）：**原始采样率**、**不做增益/重采样**、**不静默截断**。
+fn aec_audio_section(dumps: &[AecAudioDump], failed: usize) -> String {
+    if dumps.is_empty() && failed == 0 {
         return String::new();
     }
     let mut out = String::from(
         "\n## 原始采样（可离线复现）\n\n\
-         每个启用 AEC 的客户端各存两份原始 PCM：**参考**（该客户端上传的音频）与**近端**\n\
-         （本机麦克风，进 AEC 之前），两条信号严格按 hop 对齐，可直接拿去跑离线对齐/相关性分析。\n\n",
+         每个启用 AEC 的客户端各存两份**原始采样率**的 PCM（16 bit · 单声道 · WAV），\n\
+         **不重采样、不做增益**（只做 f32 → 16 bit 量化），波形与音量与链路里的真实样本一致：\n\n\
+         - **参考**（`-ref.wav`）= 对端上传并被外放的那一路，即喂给 AEC 的 far-end 参考；\n\
+         - **近端**（`-mic.wav`）= 采集端原始输入（本机麦克风，**进 AEC 之前**）。\n\n",
     );
+    let mut total_kb = 0.0f64;
     for dump in dumps {
+        total_kb += dump.bytes as f64 / 1024.0;
         out.push_str(&format!(
             "- 客户端 #{}：参考 `{}` · 近端 `{}`\n  格式：{} Hz · 16 bit · 单声道 PCM（WAV）· \
-             时间范围：最近 {:.1} s（环形缓冲，每条信号上限 {:.0} s / {:.0} KB）· 合计 {:.0} KB\n",
+             参考 {} 样本 / 近端 {} 样本（{:.3} s）· 合计 {:.0} KB\n",
             dump.client,
             dump.reference
                 .file_name()
@@ -3132,18 +3226,55 @@ fn aec_audio_section(dumps: &[AecAudioDump], skipped: usize) -> String {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default(),
             dump.sample_rate,
+            dump.reference_samples,
+            dump.mic_samples,
             dump.seconds,
-            micweave_aec::PCM_SECONDS,
-            micweave_aec::PCM_SECONDS * micweave_aec::PCM_RATE as f64 * 2.0 / 1024.0,
             dump.bytes as f64 / 1024.0
         ));
-    }
-    if skipped > 0 {
         out.push_str(&format!(
-            "- 另有 {skipped} 个客户端因体积上限（40 MB）未落盘\n"
+            "  截断说明：每条信号只保留**最近 {:.0} s**（环形缓冲上限 {:.0} s），{}；\
+             不按文件体积另做截断\n",
+            micweave_aec::PCM_SECONDS,
+            micweave_aec::PCM_SECONDS,
+            truncation_note(dump)
+        ));
+        let diff = dump.reference_samples as i64 - dump.mic_samples as i64;
+        let frame = (dump.sample_rate as i64 * micweave_core::FRAME_MS as i64) / 1000;
+        if diff.abs() > frame {
+            out.push_str(&format!(
+                "  对齐提示：参考比近端多 {:.0} ms 样本，说明其中一路在此期间没有逐帧成对写入；\
+                 导出时按各自**尾部**（都以「现在」结束）对齐，做互相关时请留出这个不确定度\n",
+                diff.abs() as f64 * 1000.0 / dump.sample_rate as f64
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "- 本次合计落盘 {} 个客户端 / {} 个文件 / {:.0} KB：**不设总量上限，不会静默跳过**\n",
+        dumps.len(),
+        dumps.len() * 2,
+        total_kb
+    ));
+    if failed > 0 {
+        out.push_str(&format!(
+            "- 有 {failed} 个客户端的 WAV 写盘失败（磁盘只读/空间不足等），文件已清理，详情见日志\n"
         ));
     }
     out
+}
+
+/// 一句话说明这份 WAV 里缺了哪一段（环形缓冲覆盖），或者「没有截断」。
+fn truncation_note(dump: &AecAudioDump) -> String {
+    let rate = dump.sample_rate.max(1) as f64;
+    let ref_missing = dump.dropped_reference_samples as f64 / rate;
+    let mic_missing = dump.dropped_mic_samples as f64 / rate;
+    match (ref_missing > 0.01, mic_missing > 0.01) {
+        (false, false) => "两条信号都没有被覆盖（本次采集不足 10 s）".to_string(),
+        (true, false) => format!("参考更早的 {ref_missing:.1} s 已被覆盖（不在文件里）"),
+        (false, true) => format!("近端更早的 {mic_missing:.1} s 已被覆盖（不在文件里）"),
+        (true, true) => format!(
+            "参考更早的 {ref_missing:.1} s、近端更早的 {mic_missing:.1} s 已被覆盖（不在文件里）"
+        ),
+    }
 }
 
 /// 把当前状态导出成一份完整的 Markdown 诊断报告（含原始 JSON），返回文件路径。
@@ -3153,8 +3284,9 @@ pub fn export_diagnostics(status: &StatusFile) -> Result<PathBuf> {
 
 /// 导出诊断报告，并把每个客户端 AEC 的参考/近端原始 PCM 写成 WAV 一起落盘。
 ///
-/// 每条信号只保留最近 [`micweave_aec::PCM_SECONDS`] 秒（16 kHz · 16 bit · 单声道），
-/// 总量上限 40 MB；报告里引用文件名并写清格式与时间范围，便于离线复现对齐问题。
+/// 写的是**原始采样率**的 16 bit 单声道 WAV（不重采样、不调增益），每条信号保留最近
+/// [`micweave_aec::PCM_SECONDS`] 秒；**不设总量上限**，也不静默截断——被环形缓冲覆盖掉的
+/// 时间跨度会写进报告。
 pub fn export_diagnostics_with_audio(
     status: &StatusFile,
     taps: &BTreeMap<ClientId, Arc<micweave_aec::AecPcmTap>>,
@@ -3177,40 +3309,32 @@ pub fn export_diagnostics_with_audio_to(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let mut dumps: Vec<AecAudioDump> = Vec::new();
-    let mut skipped = 0usize;
-    let mut total: u64 = 0;
-    const TOTAL_CAP: u64 = 40 * 1024 * 1024;
+    let mut failed = 0usize;
     for (client, tap) in taps {
         let snapshot = tap.snapshot();
         if snapshot.is_empty() {
             continue;
         }
-        let estimate = (snapshot.reference.len() + snapshot.mic.len()) as u64 * 2;
-        if total + estimate > TOTAL_CAP {
-            skipped += 1;
-            continue;
-        }
         let reference = dir.join(format!("micweave-aec-{stamp}-c{client}-ref.wav"));
         let mic = dir.join(format!("micweave-aec-{stamp}-c{client}-mic.wav"));
         let mut bytes = 0u64;
-        let mut failed = false;
+        let mut write_failed = false;
         for (path, samples) in [(&reference, &snapshot.reference), (&mic, &snapshot.mic)] {
             match micweave_aec::write_wav_i16(path, snapshot.sample_rate, samples) {
                 Ok(written) => bytes += written,
                 Err(e) => {
-                    failed = true;
+                    write_failed = true;
                     tracing::warn!(path = %path.display(), error = %e, "cannot write aec pcm dump");
                     break;
                 }
             }
         }
-        if failed {
+        if write_failed {
             let _ = std::fs::remove_file(&reference);
             let _ = std::fs::remove_file(&mic);
-            skipped += 1;
+            failed += 1;
             continue;
         }
-        total += bytes;
         dumps.push(AecAudioDump {
             client: *client,
             reference,
@@ -3218,9 +3342,13 @@ pub fn export_diagnostics_with_audio_to(
             sample_rate: snapshot.sample_rate,
             seconds: snapshot.seconds,
             bytes,
+            reference_samples: snapshot.reference.len(),
+            mic_samples: snapshot.mic.len(),
+            dropped_reference_samples: snapshot.dropped_reference_samples,
+            dropped_mic_samples: snapshot.dropped_mic_samples,
         });
     }
-    let audio = aec_audio_section(&dumps, skipped);
+    let audio = aec_audio_section(&dumps, failed);
     let path = dir.join(format!("micweave-pipeline-{stamp}.md"));
     std::fs::write(&path, diagnostics_markdown_with_audio(status, &audio))
         .map_err(|e| Error::Device(format!("写诊断报告失败 {}: {e}", path.display())))?;
@@ -4338,9 +4466,10 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let tap = Arc::new(micweave_aec::AecPcmTap::new(1.0));
-        // 0.1 s 的对齐样本：参考与近端各 1600 个。
-        tap.push(&vec![0.5f32; 1600], &vec![-0.5f32; 1600]);
+        // 会话是 48 kHz：导出的 WAV 必须是 48 kHz（不重采样），样本数与写入的一模一样。
+        let tap = Arc::new(micweave_aec::AecPcmTap::new(1.0, 48_000));
+        tap.push_mic(&vec![0.5f32; 4800]);
+        tap.push_reference(&vec![-0.5f32; 4800]);
         let mut taps = BTreeMap::new();
         taps.insert(1u16, tap);
         let path =
@@ -4350,9 +4479,13 @@ mod tests {
         assert!(text.contains("-ref.wav"), "reference file not cited");
         assert!(text.contains("-mic.wav"), "mic file not cited");
         assert!(
-            text.contains("16000 Hz · 16 bit · 单声道"),
+            text.contains("48000 Hz · 16 bit · 单声道"),
             "format missing"
         );
+        // 来源必须写清楚（用户要拿这对文件做离线分析）。
+        assert!(text.contains("对端上传并被外放的那一路"), "ref provenance");
+        assert!(text.contains("进 AEC 之前"), "mic provenance");
+        assert!(text.contains("不设总量上限"), "cap notice missing");
         let wavs: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -4361,11 +4494,11 @@ mod tests {
         assert_eq!(wavs.len(), 2, "expected two wav dumps");
         for wav in wavs {
             let bytes = std::fs::read(wav.path()).unwrap();
-            assert_eq!(bytes.len(), 44 + 1600 * 2, "unexpected wav size");
+            assert_eq!(bytes.len(), 44 + 4800 * 2, "unexpected wav size");
             assert_eq!(&bytes[0..4], b"RIFF");
             assert_eq!(
                 u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
-                16_000
+                48_000
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -4401,8 +4534,34 @@ mod tests {
             md.contains("削波样本占比：0.400%"),
             "clipping ratio missing"
         );
+        // 验收口径（0.2.12）：主指标是「已达/理论上限」，达标判定要出现在报告里。
+        assert!(md.contains("验收判读"), "acceptance verdict missing");
+        assert!(md.contains("已达标"), "acceptance verdict should be 达标");
+        assert!(md.contains("验收判据"), "acceptance criteria missing");
         // 报告是「一份」完整文件：正文 + 附录 JSON 都在里面。
         assert!(md.contains("\"pipeline\""));
+    }
+
+    #[test]
+    fn acceptance_follows_headroom_and_upstream_quality() {
+        let aec = sample_status().aec.clone();
+        let mut eng = aec.engine.clone().expect("sample engine diag");
+        // 残差进入噪声底 → 达标（不看绝对 dB）。
+        eng.headroom_achieved = 0.96;
+        assert_eq!(aec_acceptance(&aec, &eng).0, "已达标");
+        // 上限还没估出来 → 无法判读。
+        eng.headroom_db = 0.0;
+        assert!(aec_acceptance(&aec, &eng).0.contains("无法判读"));
+        // 差得多但上游干净 → 这才算「需回去改结构」。
+        eng.headroom_db = 24.0;
+        eng.headroom_achieved = 0.4;
+        eng.far_clip_ratio = 0.0;
+        eng.coherence = 0.9;
+        eng.delay_updates = 3;
+        assert!(aec_acceptance(&aec, &eng).0.contains("改结构"));
+        // 同样差得多，但上游有削波 → 先修采集条件，不要动算法。
+        eng.far_clip_ratio = 0.02;
+        assert!(aec_acceptance(&aec, &eng).0.contains("先修采集条件"));
     }
 
     #[test]

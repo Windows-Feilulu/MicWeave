@@ -319,7 +319,7 @@ impl AecStage {
         })
     }
 
-    /// 打开原始采样记录（参考 + 近端，16 kHz）。诊断导出时据此写 WAV。
+    /// 打开原始采样记录（参考 + 近端，**原始采样率**）。诊断导出时据此写 WAV。
     pub fn set_pcm_tap(&mut self, tap: Arc<crate::tap::AecPcmTap>) {
         self.tap = Some(tap);
     }
@@ -413,6 +413,10 @@ impl AecStage {
         }
         // 参考信号质量（电平 / 静音占比）是回声诊断的核心指标，逐帧记账。
         self.telemetry.record_reference(far_end);
+        // 原始采样率记录（进重采样与对齐之前的样本），供离线分析直接比对波形与电平。
+        if let Some(tap) = &self.tap {
+            tap.push_reference(far_end);
+        }
         if let Some(down) = &mut self.down {
             self.down_buf.clear();
             self.down_buf.resize(4096, 0.0);
@@ -442,11 +446,6 @@ impl AecStage {
             }
             ref_chunk.copy_from_slice(&self.ref16[..AEC_HOP]);
             self.ref16.drain(..AEC_HOP);
-
-            // 记录一对已对齐的原始采样（诊断报告可导出成 WAV 做离线复现）。
-            if let Some(tap) = &self.tap {
-                tap.push(&mic_chunk, &ref_chunk);
-            }
 
             self.engine
                 .process_into(&mic_chunk, &ref_chunk, &mut out16)?;
@@ -479,7 +478,16 @@ impl ProcessingStage for AecStage {
     }
 
     fn process(&mut self, buf: &mut [f32], _format: &AudioFormat) -> Result<()> {
-        if self.bypassed || !self.reference_seen {
+        if self.bypassed {
+            self.telemetry.set_processing(false);
+            return Ok(());
+        }
+        // 近端原始采样（**进 AEC 之前**、原始采样率）：即使当前只是透传也照记，
+        // 这样诊断导出的两条信号始终成对，离线分析不会一边为空。
+        if let Some(tap) = &self.tap {
+            tap.push_mic(buf);
+        }
+        if !self.reference_seen {
             // 没收到过远端参考（对方没说话 / 本端没在放音）时整条 AEC 无事可做：
             // 原样透传，省掉重采样与 NLMS 的 2–19 ms/帧 算力。
             self.telemetry.set_processing(false);

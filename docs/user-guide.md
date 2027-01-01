@@ -434,9 +434,12 @@ sink = { kind = "speaker" }
   p50 0.047 ms / p95 0.057 ms / p99 2.32 ms，实时倍数约 191×）。多客户端时按 N 倍估算
   （10 个客户端仍在 1 ms/帧以内），每客户端约 150 KB 常驻内存。
 - 想量化效果就导出「AEC 自检报告」：报告按客户端列出自动估计延迟与置信度、ERLE、参考
-  削波占比，并给出结论与建议动作；同时会把每个客户端的**参考/近端原始 PCM**（16 kHz ·
-  16 bit · 单声道 WAV，各保留最近 10 s，总量上限 40 MB）写在报告旁边，报告里引用文件名，
-  便于离线复现对齐问题。
+  削波占比，并给出结论与建议动作；**验收主指标是「已达/理论上限」**（`headroom_achieved`）：
+  ≥90% 即达标（残差已接近麦克风噪声底，剩下交给降噪），不再是固定 30 dB。
+- 导出时同时把每个客户端的**参考/近端原始 PCM** 写在报告旁边：**原始采样率**（48 kHz 会话
+  就是 48 kHz，不重采样、不调增益）· 16 bit · 单声道 WAV，各保留最近 10 s；其中
+  `-ref.wav` 是**对端上传并被外放的那一路**，`-mic.wav` 是**采集端原始输入（进 AEC 之前）**。
+  **不设总量上限**，覆盖掉的更早时间段会写进报告的「截断说明」，不会静默丢弃。
 
 ## 6. 状态文件字段
 
@@ -451,7 +454,7 @@ sink = { kind = "speaker" }
 | `tick_latency` | 单次调度耗时 p50/p95/p99 |
 | `network` | 本地/对端地址与出站丢弃数 |
 | `aec` | 是否启用/旁路、实际引擎（`pfda-cpu` / `nlms-cpu` / `localvqe-*`）、手填 `delay_ms`、算法延迟、实时 `erle_db` |
-| `aec.engine` | 引擎级诊断：`estimated_delay_ms` / `delay_confidence` / `delay_peak` / `delay_updates` / `delay_searches` / `erle_curve_db` / `erle_filter_db` / `double_talk_ratio` / `far_clip_ratio` / `coherence` / `headroom_db` / `headroom_achieved` / `partitions` / `tail_ms` / `frame_ms`（引擎不提供时为 `null`）；`headroom_db` 是麦克风噪声底法在线估计的**理论 ERLE 上限**，`headroom_achieved` 是已吃到的比例（≥1 = 到上限，再调算法无收益，见 [troubleshooting.md](troubleshooting.md)） |
+| `aec.engine` | 引擎级诊断：`estimated_delay_ms` / `delay_confidence` / `delay_peak` / `delay_updates` / `delay_searches` / `erle_curve_db` / `erle_filter_db` / `double_talk_ratio` / `far_clip_ratio` / `coherence` / `headroom_db` / `headroom_achieved` / `partitions` / `tail_ms` / `frame_ms`（引擎不提供时为 `null`）；`headroom_db` 是麦克风噪声底法在线估计的**理论 ERLE 上限**，`headroom_achieved` 是已吃到的比例——**验收主指标**（≥0.9 达标，见 [troubleshooting.md](troubleshooting.md)） |
 | `pipeline` | 管线诊断：`capture` / `send` / `receive` / `decode` / `playback` / `loop_stats` 六级指标 + `verdict` 中文结论（详见 [troubleshooting.md §3.1](troubleshooting.md)）；`decode.jitter_*` 是抖动缓冲明细（入队/重复/过期/溢出/裁剪/重对齐/队列深度），`jitter_depth_ms` 是真实的排队时长（`pending_packets × frame_ms`） |
 
 ## 7. 退出码

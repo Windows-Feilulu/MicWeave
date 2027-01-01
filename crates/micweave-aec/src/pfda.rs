@@ -60,8 +60,16 @@ const FFT_N: usize = 2 * BLOCK;
 const BINS: usize = FFT_N / 2 + 1;
 /// ERLE 曲线保留的点数（每点 16 ms → 约 4 s）。
 const ERLE_CURVE_LEN: usize = 240;
-/// 噪声底估计的滑动窗块数（16 ms × 375 ≈ 6 s）：取窗内最小块功率当噪声底。
-const HEADROOM_WINDOW_BLOCKS: usize = 375;
+/// 噪声底估计的滑动窗块数（16 ms × 1875 ≈ 30 s）。
+///
+/// 取 30 s 而不是几秒：**持续放音时最近几秒可能一次安静空隙都没有**，噪声底会被高估，
+/// 上限跟着虚低（0.2.11 在真实会话上就是这样：6 s 窗口给出 13.5 dB，而同一段 10 s 素材
+/// 离线算出来的理论上限是 21.8～28.1 dB）。
+const HEADROOM_WINDOW_BLOCKS: usize = 1875;
+/// 噪声底取窗口内最安静的这部分块的均值（分位数而非最小值，见 [`PfdaAec::update_headroom`]）。
+const HEADROOM_PERCENTILE: f32 = 0.10;
+/// 每多少个块重算一次噪声底（16 ms × 32 ≈ 0.5 s）。
+const HEADROOM_EVAL_EVERY: usize = 32;
 /// 至少要有这么多「远端在场」块（≈1 s）才给出上限估计，否则样本不足不出数。
 const HEADROOM_MIN_BLOCKS: u64 = 62;
 
@@ -303,6 +311,9 @@ pub struct PfdaAec {
     echo_power_blocks: u64,
     /// 噪声底法估计出的理论 ERLE 上限（dB，0 = 尚未估计出来）。
     headroom_db: f32,
+    /// 距上次重算噪声底的块数 / 复用的选择缓冲。
+    headroom_tick: usize,
+    headroom_scratch: Vec<f32>,
     bypassed: bool,
 }
 
@@ -385,6 +396,8 @@ impl PfdaAec {
             echo_power_sum: 0.0,
             echo_power_blocks: 0,
             headroom_db: 0.0,
+            headroom_tick: 0,
+            headroom_scratch: Vec::with_capacity(HEADROOM_WINDOW_BLOCKS),
             cfg,
             bypassed: false,
         })
@@ -592,13 +605,14 @@ impl PfdaAec {
     /// 用「回声电平 − 麦克风噪声底」在线估计理论 ERLE 上限。
     ///
     /// 为什么需要这个数：ERLE 本身没有绝对好坏，它的天花板由采集条件决定——消到麦克风
-    /// 噪声底以下既听不出来、也无法再用「麦克风里有回声」来衡量。所以
-    /// * 噪声底 = 最近 [`HEADROOM_WINDOW_BLOCKS`] 块（≈6 s）里**最安静一块**的功率；
-    /// * 回声电平 = **远端有活动**那些块的平均功率；
+    /// 噪声底以下既听不出来、也无法再用「麦克风里有回声」来衡量。于是
+    /// * 回声电平 = **远端有活动**那些块的平均麦克风功率（整段累计，不是最近几秒）；
+    /// * 噪声底 = 最近 [`HEADROOM_WINDOW_BLOCKS`]（≈30 s）块功率里最安静的
+    ///   [`HEADROOM_PERCENTILE`]（10%）的均值。
     ///
+    /// 用分位数而不是最小值：单块毛刺（设备瞬断、补零丢帧）会把最小值压到极低，上限跟着
+    /// 虚高，把「已达标」误判成「需要改结构」；分位数对这类毛刺不敏感。
     /// 两者之比（dB）就是这份素材/链路能给的消回上限，`headroom_achieved` 是已吃到的比例。
-    /// 离线素材上这套口径与「整段 RMS − 最安静 5% 块」量级一致（11 dB 量级），
-    /// 只在远端持续放音时偏乐观（回声电平用的是回声在场帧）。
     fn update_headroom(&mut self, mic_power: f64, far_active: bool) {
         self.mic_block_power.push_back(mic_power as f32);
         while self.mic_block_power.len() > HEADROOM_WINDOW_BLOCKS {
@@ -608,16 +622,31 @@ impl PfdaAec {
             self.echo_power_sum += mic_power;
             self.echo_power_blocks += 1;
         }
-        if self.echo_power_blocks < HEADROOM_MIN_BLOCKS {
+        if self.echo_power_blocks < HEADROOM_MIN_BLOCKS || self.mic_block_power.is_empty() {
             return;
         }
-        let noise = self
-            .mic_block_power
-            .iter()
-            .copied()
-            .fold(f32::INFINITY, f32::min) as f64;
+        self.headroom_tick += 1;
+        if self.headroom_tick < HEADROOM_EVAL_EVERY {
+            return;
+        }
+        self.headroom_tick = 0;
+        let len = self.mic_block_power.len();
+        let cut = ((len as f32 * HEADROOM_PERCENTILE) as usize).clamp(1, len);
+        // 只在复用缓冲上做一次「前 cut 个就是最小的」选择，再对它们取均值。
+        self.headroom_scratch.clear();
+        self.headroom_scratch
+            .extend(self.mic_block_power.iter().copied());
+        self.headroom_scratch
+            .select_nth_unstable_by(cut - 1, |a, b| {
+                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let mut quiet = 0.0f64;
+        for v in &self.headroom_scratch[..cut] {
+            quiet += *v as f64;
+        }
+        let noise = quiet / cut as f64;
         let echo = self.echo_power_sum / self.echo_power_blocks as f64;
-        self.headroom_db = if noise > 1e-12 && echo > noise {
+        self.headroom_db = if noise > 1e-14 && echo > noise {
             (10.0 * (echo / noise).log10()) as f32
         } else {
             0.0
@@ -991,6 +1020,7 @@ impl AecEngine for PfdaAec {
         self.echo_power_sum = 0.0;
         self.echo_power_blocks = 0;
         self.headroom_db = 0.0;
+        self.headroom_tick = 0;
         self.far_clip_count = 0;
         self.far_samples = 0;
         self.blocks_since_search = 0;
