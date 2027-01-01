@@ -1,7 +1,8 @@
 //! Windows system-audio loopback capture (WASAPI shared-mode `AUDCLNT_STREAMFLAGS_LOOPBACK`).
 //!
-//! Captures whatever the default render endpoint is playing, which is the far-end
-//! reference required for system-level AEC and for the "speaker → virtual microphone" route.
+//! Captures whatever a render endpoint is playing, which is the far-end reference required for
+//! system-level AEC and for the "speaker → virtual microphone" route. The endpoint can be the
+//! system default or any render device chosen by name (AEC reference selection).
 
 #![cfg(target_os = "windows")]
 
@@ -9,17 +10,20 @@ use micweave_core::{ring_buffer, AudioFormat, AudioSource, Error, Result, RingCo
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, BOOL, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Variant::VT_LPWSTR;
 
 const SUBTYPE_PCM: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
@@ -46,6 +50,8 @@ impl Drop for ComGuard {
 
 pub struct WasapiLoopbackSource {
     format: AudioFormat,
+    /// 实际打开的输出设备名（设备友好名；报告里如实写出「回环来自哪台设备」）。
+    device_name: String,
     consumer: RingConsumer<f32>,
     stop: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
@@ -53,28 +59,39 @@ pub struct WasapiLoopbackSource {
 }
 
 impl WasapiLoopbackSource {
-    /// Open a loopback capture stream on the default render endpoint.
+    /// 打开**系统默认**输出设备上的回环采集流。
     pub fn open_default() -> Result<Self> {
+        Self::open(None)
+    }
+
+    /// 打开**指定输出设备**（设备友好名，支持大小写不敏感的子串匹配）上的回环采集流。
+    pub fn open_by_name(name: &str) -> Result<Self> {
+        Self::open(Some(name))
+    }
+
+    fn open(selector: Option<&str>) -> Result<Self> {
         let (producer, consumer) = ring_buffer::<f32>(48_000 * 2 * 2);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<AudioFormat>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(AudioFormat, String)>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
         let thread_stop = stop.clone();
         let thread_dropped = dropped.clone();
+        let selector = selector.map(|s| s.to_string());
         let join = std::thread::Builder::new()
             .name("wasapi-loopback".into())
             .spawn(move || {
-                let init = run_capture(producer, thread_stop, thread_dropped, tx.clone());
+                let init = run_capture(producer, thread_stop, thread_dropped, tx.clone(), selector);
                 if let Err(e) = init {
                     let _ = tx.send(Err(e));
                 }
             })
             .map_err(|e| Error::Device(format!("spawn loopback thread: {e}")))?;
-        let format = rx
+        let (format, device_name) = rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| Error::Timeout)??;
         Ok(Self {
             format,
+            device_name,
             consumer,
             stop,
             dropped,
@@ -84,6 +101,11 @@ impl WasapiLoopbackSource {
 
     pub fn format(&self) -> AudioFormat {
         self.format
+    }
+
+    /// 回环取自哪台输出设备（设备友好名）。
+    pub fn device_name(&self) -> &str {
+        &self.device_name
     }
 
     /// Samples dropped because the consumer was not draining the ring buffer fast enough.
@@ -190,11 +212,68 @@ unsafe fn read_sample(data: *const u8, offset: usize, kind: SampleKind) -> f32 {
     }
 }
 
+/// 一台输出设备的友好名（`PKEY_Device_FriendlyName`，与 CPAL 枚举出来的名字一致）。
+unsafe fn friendly_name(device: &IMMDevice) -> Result<String> {
+    let store = device
+        .OpenPropertyStore(STGM_READ)
+        .map_err(|e| Error::Device(format!("OpenPropertyStore: {e}")))?;
+    let value = store
+        .GetValue(&PKEY_Device_FriendlyName)
+        .map_err(|e| Error::Device(format!("GetValue(PKEY_Device_FriendlyName): {e}")))?;
+    // `PROPVARIANT` 自己持有并在 drop 时释放字符串，所以这里只读、不手动释放。
+    let raw = value.as_raw();
+    let inner = raw.Anonymous.Anonymous;
+    if inner.vt != VT_LPWSTR.0 {
+        return Err(Error::Device(format!(
+            "device name property has unexpected type {}",
+            inner.vt
+        )));
+    }
+    let ptr = inner.Anonymous.pwszVal;
+    if ptr.is_null() {
+        return Err(Error::Device("device name property is null".into()));
+    }
+    windows::core::PWSTR(ptr)
+        .to_string()
+        .map_err(|e| Error::Device(format!("device name is not valid UTF-16: {e}")))
+}
+
+/// 按名字找一台**活动的输出设备**（先精确匹配，再退化为大小写不敏感的包含匹配）。
+///
+/// 名字来自界面里的设备下拉框（CPAL 枚举，用的也是友好名），所以两者能对上；这也让
+/// 「AEC 参考设备」在 Windows 上可以按名字挑，而不是只能用系统默认输出。
+unsafe fn find_render_endpoint(enumerator: &IMMDeviceEnumerator, query: &str) -> Result<IMMDevice> {
+    let collection = enumerator
+        .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+        .map_err(|e| Error::Device(format!("enumerate render endpoints: {e}")))?;
+    let count = collection
+        .GetCount()
+        .map_err(|e| Error::Device(format!("render endpoint count: {e}")))?;
+    let needle = query.to_lowercase();
+    let mut fallback: Option<IMMDevice> = None;
+    for index in 0..count {
+        let Ok(device) = collection.Item(index) else {
+            continue;
+        };
+        let Ok(name) = friendly_name(&device) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(query) {
+            return Ok(device);
+        }
+        if fallback.is_none() && name.to_lowercase().contains(&needle) {
+            fallback = Some(device);
+        }
+    }
+    fallback.ok_or_else(|| Error::Device(format!("render device '{query}' not found")))
+}
+
 fn run_capture(
     mut producer: micweave_core::RingProducer<f32>,
     stop: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
-    tx: std::sync::mpsc::SyncSender<Result<AudioFormat>>,
+    tx: std::sync::mpsc::SyncSender<Result<(AudioFormat, String)>>,
+    selector: Option<String>,
 ) -> Result<()> {
     unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -207,9 +286,13 @@ fn run_capture(
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| Error::Device(format!("create MMDeviceEnumerator: {e}")))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| Error::Device(format!("open default render endpoint: {e}")))?;
+            let device = match selector.as_deref() {
+                Some(query) => find_render_endpoint(&enumerator, query)?,
+                None => enumerator
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .map_err(|e| Error::Device(format!("open default render endpoint: {e}")))?,
+            };
+            let resolved = friendly_name(&device)?;
             let client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| Error::Device(format!("activate IAudioClient: {e}")))?;
@@ -239,7 +322,7 @@ fn run_capture(
             client
                 .Start()
                 .map_err(|e| Error::Device(format!("start loopback capture: {e}")))?;
-            let _ = tx.send(Ok(format));
+            let _ = tx.send(Ok((format, resolved)));
 
             let ch = format.channels as usize;
             let block_align = ch * sample_bytes(kind);
@@ -318,8 +401,24 @@ mod tests {
             Ok(src) => {
                 assert!(src.format().sample_rate >= 8_000);
                 assert!(src.format().channels >= 1);
+                assert!(
+                    !src.device_name().is_empty(),
+                    "回环必须说清楚取自哪台输出设备"
+                );
             }
             Err(e) => assert!(!e.to_string().is_empty()),
+        }
+    }
+
+    /// 按名字选设备：名字不存在时必须干净地报错（不能悄悄退回默认设备，否则参考会错位）。
+    #[test]
+    fn unknown_loopback_device_is_reported_not_silently_defaulted() {
+        match WasapiLoopbackSource::open_by_name("micweave-no-such-render-device") {
+            Ok(src) => panic!("unexpectedly opened {:?}", src.device_name()),
+            Err(e) => assert!(
+                e.to_string().contains("not found") || !e.to_string().is_empty(),
+                "unexpected error text: {e}"
+            ),
         }
     }
 

@@ -1,6 +1,75 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.3.3**。
+本项目遵循语义化版本；当前为 **0.4.0**。
+
+## [0.4.0] — 2027-01-02
+
+这一版按 `docs/requirements-alignment.md`（需求确认稿第二版）把产品主线钉死：**手机采集 → 电脑
+消回声 → 写进虚拟声卡成为系统麦克风**。四组改动分别对应文档的 §8.1–8.4（参考语义）、
+§8.5–8.6（输出三选一）、§8.7–8.8（音量与电平）、§8.9–8.10（不做检测、不设门槛）。
+
+### 参考 = 系统回环，每客户端各选一台（8.1–8.4）
+
+- 参考不再是「写进某个输出设备前的混音样本」（那个接法要求该客户端先有本机目的地，否则
+  没有参考），改为**该客户端选定的系统回环设备**（电脑实际放出来的声音），与该客户端的声音
+  落到哪里完全无关。新增 `ReferenceSource`：每客户端一路回环采流、按帧喂给 AEC、掉线按退避
+  重开、选「系统默认」时跟随默认播放设备的切换。
+- 配置与运行期都有这个选择：`aec.reference_device`（新客户端默认值）+
+  `SessionControl::set_client_aec_reference`；界面在 AEC 勾选框**旁边**加「参考设备」下拉
+  （候选 = 系统默认 + 全部输出设备）。运行中换设备**立即生效**（重开采流 + 重建该客户端
+  的 AEC），状态与界面提示「正在重新对齐」，约 5 s 后自动消失。
+- Windows 回环可**按设备名**打开（WASAPI 端点按 `PKEY_Device_FriendlyName` 匹配），并能
+  回报实际设备名；诊断报告按客户端列出「参考选择 / 实际打开的设备 / 已灌样本数」。
+
+### 处理后的声音：三选一，禁止组合（8.5–8.6）
+
+- 引擎把「一个客户端声音的去向」从多路结构收成互斥的 `Landing = Off | Sink | Client`：
+  只可能是**指定输入设备**（写进虚拟声卡 → 系统里的麦克风）/ **指定输出设备**（本机听）/
+  **转发给另一个客户端**，或**暂不输出**。`set_forward` 打开新目标会自动关掉该客户端其余边；
+  即使有旧配置或绕过界面的调用同时开了多条，`build_routing` 也只认一条、其余按关闭上报。
+- 配置层同步拒绝：多于一条 `network` 源路由（= 多个落地目标）直接是配置错误。
+- 本机采集仍可多选（一份采集推给多个客户端），这条没有被收窄。
+
+### 每客户端一个音量、电平只显示处理后那一路（8.7–8.8）
+
+- 新增 `SessionHandle::set_client_volume`：界面唯一一个音量滑块，作用点是**AEC 之后、
+  落地/转发之前**那一路信号（0–200%，默认 100%，运行中即时生效）。
+- 电平拆成两份：`level_db` = **原始上行**（采集端与诊断用）、新增
+  `processed_level_db` = **处理后**那一路；界面客户端行只显示后者。
+- 状态刷新 1 Hz → **10 Hz**（内存副本，界面/FFI 读它），状态**文件**仍 1 s（外部工具读它；
+  实测 10 Hz 落盘会让并发会话互相拖慢）；速率统计改按 ≥200 ms 窗口；界面重绘 500 ms →
+  50 ms 并对电平做指数平滑，电平表因此是连续变化的。
+
+### 不检测虚拟声卡、不设 dB 门槛（8.9–8.10）
+
+- 界面删掉虚拟声卡**识别与提示**（设备名标记、「未检测到虚拟声卡」、「带标记的就是麦克风」）：
+  只如实枚举设备，由用户按名字自己选。
+- 诊断报告删掉固定 ERLE 档位（「≥20 dB 很强 / 12–20 良好 / …」）与「已达标 / 未达标」结论，
+  改成**按听感判定（不设 dB 门槛）**：只记事实数字与下一步该查什么。理由写进报告正文——
+  为了把数字做大会去堆算力（听感不会更好），而颤音、破音、断续、卡顿在 ERLE 里看不出来。
+- 报告「尽可能多记录」：新增「接线与电平（每个客户端）」小节（去向、音量、原始/处理后电平、
+  帧数与收发速率）、「当前生效的转发边」，每个客户端新增「换过参考设备 N 次」
+  （`realign_count`，跨滤波重建累计）。
+
+### 测试
+
+- 新增/改写：`reference_source_feeds_loopback_samples_frame_by_frame`、
+  `switching_the_reference_device_rebuilds_aec_and_marks_realigning`、
+  `remote_landing_is_exclusive_in_the_routing_table`、
+  `enabling_a_destination_closes_the_others_for_the_same_client`、
+  `two_landing_targets_for_the_network_source_are_rejected`、
+  `volume_defaults_to_unity_and_is_clamped`、
+  `acceptance_reports_facts_and_next_step_without_thresholds`、
+  `report_records_wiring_volume_and_realign_count`，e2e
+  `aec_runs_per_client_with_system_loopback_reference`、
+  `aec_output_follows_the_client_destination_and_never_goes_back`、
+  `volume_scales_only_the_processed_path`。全量 274 用例通过。
+
+### 未验证（如实标注）
+
+- 真机 WASAPI 按名开回环、真设备热切换、真机听感与界面手感都**没有**在真实声卡上验证过
+  （开发环境没有可用声卡与同房间手机）；Android 端未加音量控件（手机侧仍只显示本机采集的
+  原始电平）。
 
 ## [0.3.3] — 2027-01-02
 

@@ -97,13 +97,17 @@ Graph {
     outs:    BTreeMap<String, RemoteOut>,      // 每个源一条下行 Opus 流
     routes:  Vec<RouteView>,                   // 状态文件里的路由视图
 }
-Routing { local: HashMap<String,Dests>, remote: HashMap<ClientId,Dests>, labels, edges }
+Routing { local: HashMap<String,Dests>, remote: HashMap<ClientId,Landing>, labels, edges }
 ```
 
 - 会话线程每 tick 检查 `SessionControl::version`（以及客户端集合），只有变化时才重建
   `Routing`，音频路径上没有锁；界面开关即时生效。
-- `Dests { sinks: Vec<usize>, clients: BTreeSet<ClientId> }`：一个源可以去多个本机目的地
-  和多个客户端。
+- `Dests { sinks: Vec<usize>, clients: BTreeSet<ClientId> }` 只用于**本机采集**：一份采集可以
+  同时去多个本机目的地和多个客户端。
+- 客户端声音反过来是**互斥**的：`Landing = Off | Sink(usize) | Client(id)`，三选一
+  （指定输入设备 / 指定输出设备 / 转发给另一个客户端）+ 暂不输出。`set_forward` 打开一条
+  新目标时会关掉该客户端其余的边，`build_routing` 遇到多条（旧配置、绕过界面的调用）也只
+  取一条，其余按关闭上报，因此引擎层构造不出「组合输出」。
 - 状态：`StatusFile.forwards` 列出全部边（含关闭的），`network.clients[]` 给出
   `capturing / level_db / rx_frames / rx_kbps / tx_kbps / destination`。
 
@@ -115,9 +119,9 @@ GUI（`micweave-gui`）：
 - 「输出设备」与「虚拟麦克风」合并成**一份设备列表 + 一个用途勾选框**。
 - 「本机采集」面板：采集源（麦克风 / 系统输出）+ 目的地多选（每个客户端一个勾选框）。
 - 「客户端」面板：每客户一行（`#id 名字 (地址)`、电平条、↑/↓ kbit/s），
-  「去向」**单选下拉**：不转发 / 本机输出（界面所选设备）/ 逐个输出设备
-  （`sink:speaker|<设备>`）/ 逐个虚拟麦克风（`sink:virtual_mic|<设备>`）/
-  转发给另一个客户端（`remote:N`）——这就是「服务端为每个客户端单独选播放设备」；
+  「去向」是**三选一 + 暂不输出**的单选下拉：指定输入设备（`sink:virtual_mic|<设备>`，
+  写进虚拟声卡 → 系统里出现一个麦克风）/ 指定输出设备（`sink:speaker|<设备>`，本机听）/
+  转发给另一个客户端（`remote:N`）/ 暂不输出。三者互斥，选中即自动关掉该客户端的其他边；
   「回声测试客户端」下拉可把回声测量限定到某个客户端。
 
 目的地 `sink:<kind>|<device>` 是**按需打开**的临时设备：第一次被某条边引用时引擎才打开它

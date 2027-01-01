@@ -3,7 +3,7 @@
 //!
 //! 两条信号的定义（0.3.3 起，与界面/报告/文件名保持一致）：
 //!
-//! * **参考**（`-ref.wav`）= 本机**混音之后、写进输出设备**的设备级样本（电脑实际放出来的声音）；
+//! * **参考**（`-ref.wav`）= 该客户端选定的**系统回环**采样（电脑实际放出来的声音）；
 //! * **近端**（`-mic.wav`）= 该客户端上传并解码后的音频（进 AEC 之前）。
 //!
 //! 两者都不是「本机麦克风」——服务端电脑通常没有麦克风。
@@ -29,7 +29,7 @@ pub const PCM_SECONDS: f64 = 10.0;
 #[derive(Debug, Clone)]
 pub struct PcmSnapshot {
     pub sample_rate: u32,
-    /// 远端参考（本机写进输出设备的设备级样本）。
+    /// 远端参考（该客户端系统回环采到的样本）。
     pub reference: Vec<i16>,
     /// 近端（该客户端上传并解码后的音频，进 AEC 之前）。
     pub mic: Vec<i16>,
@@ -87,7 +87,7 @@ impl AecPcmTap {
         }
     }
 
-    /// 写入一段远端参考（本机写进输出设备的设备级样本，原始采样率）。
+    /// 写入一段远端参考（系统回环样本，原始采样率）。
     pub fn push_reference(&self, reference: &[f32]) {
         let Ok(mut inner) = self.inner.lock() else {
             return;

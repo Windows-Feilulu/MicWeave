@@ -119,16 +119,15 @@ fn level_meter(ui: &mut egui::Ui, db: f32) {
     );
 }
 
-/// 一个客户端声音的去向（每个客户端单选）。
+/// 一个客户端声音的去向：**三选一** +「暂不输出」，引擎层同样只允许一个目标。
 #[derive(Clone, PartialEq, Eq)]
 enum DestChoice {
-    /// 不转发（丢弃）。
+    /// 暂不输出（先连上，暂时不落地）。
     None,
-    /// 界面里选的本机输出设备（`playback` 路由）。
-    Playback,
-    /// 指定输出设备：`sink:speaker|<device>`。写入虚拟声卡时，其他应用就能从对应的
-    /// 录音设备读到声音——所以设备只列一次，不再区分「输出设备 / 虚拟麦克风」。
-    Speaker(String),
+    /// 指定输入设备：写进虚拟声卡的播放端点，从而在系统里成为一个**录音设备（麦克风）**。
+    VirtualMic(String),
+    /// 指定输出设备：扬声器 / 耳机，本机听。`None` = 走 `playback` 路由（跟随「本机输出」）。
+    Speaker(Option<String>),
     /// 转发给另一个客户端：`remote:<id>`。
     Client(ClientId),
 }
@@ -137,31 +136,21 @@ impl DestChoice {
     fn target(&self) -> Option<String> {
         match self {
             DestChoice::None => None,
-            DestChoice::Playback => Some(PLAYBACK_ROUTE.to_string()),
-            DestChoice::Speaker(device) => Some(format!("sink:speaker|{device}")),
+            DestChoice::VirtualMic(device) => Some(format!("sink:virtual_mic|{device}")),
+            DestChoice::Speaker(Some(device)) => Some(format!("sink:speaker|{device}")),
+            DestChoice::Speaker(None) => Some(PLAYBACK_ROUTE.to_string()),
             DestChoice::Client(id) => Some(format!("remote:{id}")),
         }
     }
 }
 
-/// 设备名看起来是不是虚拟声卡（VB-CABLE / BlackHole / VoiceMeeter / PipeWire monitor…）。
+/// 「去向」下拉框里的一行：分组标题或可选项。
 ///
-/// 只是给界面加个「虚拟声卡」标记：写入这类设备时，其他应用能从对应的录音设备读到声音，
-/// 也就是「把声音当麦克风用」。不靠它做任何路由判断。
-fn is_virtual_device(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    [
-        "cable",
-        "virtual",
-        "blackhole",
-        "voicemeeter",
-        "vb-audio",
-        "monitor",
-        "soundflower",
-        "loopback",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+/// 三种落地方式在设备这一层是同一份列表（程序不检测虚拟声卡，只如实枚举设备），所以用
+/// 分组标题把「写进虚拟声卡（成为麦克风）」与「播放到扬声器」分开，用户自己按名字选。
+enum DestRow {
+    Header(String),
+    Choice(DestChoice, String),
 }
 
 /// 一个可采集设备：界面里的一行，直接对应一个采集端点。
@@ -182,9 +171,6 @@ struct App {
     capture_sel: usize,
     /// 本机输出设备（扬声器 / 虚拟麦克风共用一份列表）。
     output_sel: usize,
-    /// 当前平台是否检测到虚拟声卡（只用于提示：没有该设备时写入麦克风的效果无从谈起）。
-    virtual_mic_available: bool,
-    virtual_mic_detail: String,
     peer: String,
     /// `true` = 客户端（连接 `peer`），`false` = 服务端（监听）。只决定网络角色。
     client_mode: bool,
@@ -200,8 +186,14 @@ struct App {
     calibration_note: Option<String>,
     /// 每个客户端测到的回声延迟（毫秒），客户端面板里显示。
     echo_results: HashMap<ClientId, f64>,
-    /// 每个客户端做回声测试时使用的输出设备（输出设备下标）。
-    echo_device: HashMap<ClientId, usize>,
+    /// 每个客户端选定的 **AEC 参考设备（系统回环）**：`None` = 系统默认播放设备。
+    ///
+    /// 与「去向」无关：参考是电脑实际放出来的声音，取自这台设备的回环。
+    reference_device: HashMap<ClientId, Option<String>>,
+    /// 每个客户端的音量（线性增益，1.0 = 原样）。界面上只有一个滑块。
+    volumes: HashMap<ClientId, f32>,
+    /// 界面上显示的电平（处理后那一路），按帧做指数平滑，避免 10 Hz 的状态看着一格一格跳。
+    display_levels: HashMap<ClientId, f32>,
 }
 
 impl App {
@@ -212,8 +204,6 @@ impl App {
             capture_devices: Vec::new(),
             capture_sel: 0,
             output_sel: 0,
-            virtual_mic_available: false,
-            virtual_mic_detail: String::new(),
             peer: String::new(),
             client_mode: false,
             lang: Lang::detect(),
@@ -225,10 +215,11 @@ impl App {
             calibration: None,
             calibration_note: None,
             echo_results: HashMap::new(),
-            echo_device: HashMap::new(),
+            reference_device: HashMap::new(),
+            volumes: HashMap::new(),
+            display_levels: HashMap::new(),
         };
         app.refresh_devices();
-        app.refresh_platform();
         app
     }
 
@@ -311,13 +302,6 @@ impl App {
             .get(self.capture_sel)
             .map(|c| c.endpoint.clone())
             .unwrap_or(EndpointConfig::Mic { device: None })
-    }
-
-    /// 探测虚拟声卡：只用于提示（设备列表里带标记的就是它），不再改变路由方式。
-    fn refresh_platform(&mut self) {
-        let report = micweave_platform::report();
-        self.virtual_mic_available = report.virtual_mic_available;
-        self.virtual_mic_detail = report.virtual_mic_detail;
     }
 
     fn selected_output(&self) -> Option<String> {
@@ -520,7 +504,9 @@ impl App {
                 self.calibration_note = None;
                 // 每个客户端的编号在重连后会变，旧的测量结果不再对应任何客户端。
                 self.echo_results.clear();
-                self.echo_device.clear();
+                self.reference_device.clear();
+                self.volumes.clear();
+                self.display_levels.clear();
                 self.message = Some(self.s("session_started"));
                 self.session = Some(Arc::new(handle));
             }
@@ -591,22 +577,27 @@ impl App {
         }
     }
 
-    /// 某个源当前生效的去向。
+    /// 某个源当前生效的去向（引擎保证客户端声音最多一个目标）。
     fn current_destination(&self, edges: &[ForwardEdge], from: &str) -> DestChoice {
         let enabled: Vec<&ForwardEdge> = edges
             .iter()
             .filter(|e| e.from == from && e.enabled)
             .collect();
         if enabled.iter().any(|e| e.to == PLAYBACK_ROUTE) {
-            return DestChoice::Playback;
+            return DestChoice::Speaker(None);
         }
-        // 设备只枚举一次：`sink:speaker|<device>` 与（旧配置里的）`sink:virtual_mic|<device>`
-        // 都映射成同一个「输出设备」选项，界面上不会出现两条同名设备。
         if let Some(edge) = enabled.iter().find(|e| e.to.starts_with("sink:")) {
-            if let Some((_, device)) = edge.to.split_once('|') {
-                if !device.is_empty() {
-                    return DestChoice::Speaker(device.to_string());
+            if let Some((kind, device)) = edge.to.split_once('|') {
+                if device.is_empty() {
+                    return DestChoice::None;
                 }
+                // `sink:virtual_mic|…` = 「指定输入设备」（写进虚拟声卡 → 系统麦克风），
+                // `sink:speaker|…` = 「指定输出设备」（扬声器 / 耳机）。
+                return if kind == "sink:virtual_mic" {
+                    DestChoice::VirtualMic(device.to_string())
+                } else {
+                    DestChoice::Speaker(Some(device.to_string()))
+                };
             }
         }
         if let Some(edge) = enabled.iter().find(|e| e.to.starts_with("remote:")) {
@@ -633,45 +624,56 @@ impl App {
     fn dest_label(&self, choice: &DestChoice) -> String {
         match choice {
             DestChoice::None => self.s("dest_none"),
-            DestChoice::Playback => {
+            DestChoice::VirtualMic(device) => {
+                format!("{} · {device}", self.s("dest_input_device"))
+            }
+            DestChoice::Speaker(None) => {
                 format!("{} ({})", self.s("dest_local_output"), self.output_label())
             }
-            DestChoice::Speaker(device) => device.clone(),
+            DestChoice::Speaker(Some(device)) => {
+                format!("{} · {device}", self.s("dest_output_device"))
+            }
             DestChoice::Client(id) => format!("{} #{}", self.s("dest_forward_to"), id),
         }
     }
 
-    /// 客户端「去向」的全部候选：设备**只列一次**（虚拟声卡带标记），再加「转发给其他客户端」。
-    fn dest_choices(&self, clients: &[ClientStatus], owner: ClientId) -> Vec<(DestChoice, String)> {
-        let mut choices = vec![
-            (DestChoice::None, self.s("dest_none")),
-            (
-                DestChoice::Playback,
-                format!("{} ({})", self.s("dest_local_output"), self.output_label()),
-            ),
-        ];
+    /// 客户端「去向」的全部候选：三选一（+ 暂不输出），按落地方式分组。
+    fn dest_choices(&self, clients: &[ClientStatus], owner: ClientId) -> Vec<DestRow> {
+        let mut rows = vec![DestRow::Choice(DestChoice::None, self.s("dest_none"))];
+        // 指定输入设备：写入虚拟声卡的播放端点后，系统里对应的录音端点就成了麦克风。
+        // 程序不检测哪一台是虚拟声卡，只把全部输出端点如实列出来让用户自己选。
+        rows.push(DestRow::Header(self.s("dest_group_input_device")));
         for device in &self.outputs {
-            // 设备只列一次，条目就是设备名本身；虚拟声卡加个标记说明「写到它 = 麦克风」。
-            let tag = if is_virtual_device(&device.name) {
-                format!(" · {}", self.s("virtual_tag"))
-            } else {
-                String::new()
-            };
-            choices.push((
-                DestChoice::Speaker(device.name.clone()),
-                format!("{}{}", device.name, tag),
+            rows.push(DestRow::Choice(
+                DestChoice::VirtualMic(device.name.clone()),
+                device.name.clone(),
             ));
+        }
+        // 指定输出设备：本机听。
+        rows.push(DestRow::Header(self.s("dest_group_output_device")));
+        rows.push(DestRow::Choice(
+            DestChoice::Speaker(None),
+            format!("{} ({})", self.s("dest_local_output"), self.output_label()),
+        ));
+        for device in &self.outputs {
+            rows.push(DestRow::Choice(
+                DestChoice::Speaker(Some(device.name.clone())),
+                device.name.clone(),
+            ));
+        }
+        if clients.iter().any(|other| other.id != owner) {
+            rows.push(DestRow::Header(self.s("dest_group_forward")));
         }
         for other in clients {
             if other.id == owner {
                 continue;
             }
-            choices.push((
+            rows.push(DestRow::Choice(
                 DestChoice::Client(other.id),
-                format!("{} {}", self.s("dest_forward_to"), client_label(other)),
+                client_label(other),
             ));
         }
-        choices
+        rows
     }
 
     /// 对**指定客户端**做回声测试：本机用该客户端选定的输出设备外放，
@@ -694,12 +696,12 @@ impl App {
             self.last_error = Some(self.s("measure_locked_peer"));
             return;
         }
-        // 该客户端这次测试用的输出设备（默认跟随左侧选的本机输出）。
+        // 该客户端这次测试用的输出设备：跟随它选的参考设备（系统默认 = 本机选的输出）。
         let device = self
-            .echo_device
+            .reference_device
             .get(&client)
-            .and_then(|idx| self.outputs.get(*idx))
-            .map(|d| d.name.clone())
+            .cloned()
+            .flatten()
             .or_else(|| self.selected_output());
         self.message = None;
         self.last_error = None;
@@ -809,25 +811,9 @@ impl App {
         ui.add(
             egui::Label::new(egui::RichText::new(self.s("output_endpoint_hint")).small()).wrap(),
         );
-        ui.add(egui::Label::new(egui::RichText::new(self.s("virtual_device_hint")).small()).wrap());
-        if !self.virtual_mic_available {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!(
-                        "{}{}",
-                        self.s("virtual_mic_unavailable"),
-                        self.virtual_mic_detail
-                    ))
-                    .small()
-                    .color(COLOR_HINT),
-                )
-                .wrap(),
-            );
-        }
 
         if ui.button(self.s("refresh_devices")).clicked() {
             self.refresh_devices();
-            self.refresh_platform();
         }
         if let Some(err) = &self.device_error {
             ui.colored_label(COLOR_ERROR, err);
@@ -995,14 +981,18 @@ impl App {
             return;
         }
         let mut pending: Vec<(String, DestChoice)> = Vec::new();
+        // 电平的平滑用真实帧间隔（界面 20 Hz 重绘），不靠状态刷新频率。
+        let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.2);
         for client in clients {
             let from = format!("remote:{}", client.id);
+            // 只显示**处理之后**那一路的电平（AEC + 音量之后），原始上行不在这里显示。
+            let shown_level = self.smooth_level(client.id, client.processed_level_db, dt);
             egui::Grid::new(format!("client-{from}"))
                 .num_columns(3)
                 .striped(true)
                 .show(ui, |ui| {
                     ui.label(client_label(client));
-                    level_meter(ui, client.level_db);
+                    level_meter(ui, shown_level);
                     ui.label(format!(
                         "{}↓ {:.1} kbit/s  {}↑ {:.1} kbit/s",
                         self.s("rate_rx"),
@@ -1012,7 +1002,33 @@ impl App {
                     ));
                     ui.end_row();
                 });
-            // 每个客户端单独选去向：本机某个输出设备 / 虚拟麦克风 / 转发给另一个客户端。
+            // 音量：整个界面只有这一个滑块，作用 = 该客户端处理后那一路的增益。
+            let mut percent = self
+                .volumes
+                .get(&client.id)
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.0, 2.0)
+                * 100.0;
+            ui.horizontal(|ui| {
+                ui.label(self.s("volume"));
+                let changed = ui
+                    .add(
+                        egui::Slider::new(&mut percent, 0.0..=200.0)
+                            .suffix("%")
+                            .fixed_decimals(0),
+                    )
+                    .changed();
+                if changed {
+                    let gain = percent / 100.0;
+                    self.volumes.insert(client.id, gain);
+                    if let Some(handle) = self.session.as_ref() {
+                        handle.set_client_volume(client.id, gain);
+                    }
+                }
+            });
+            // 每个客户端单选去向：指定输入设备（写进虚拟声卡 → 系统麦克风）/ 指定输出设备 /
+            // 转发给另一个客户端，外加「暂不输出」；引擎层同样只保留一个目标。
             let current = self.current_destination(edges, &from);
             let mut chosen = current.clone();
             let choices = self.dest_choices(clients, client.id);
@@ -1021,17 +1037,30 @@ impl App {
                 egui::ComboBox::from_id_salt(format!("dest-{from}"))
                     .selected_text(self.dest_label(&current))
                     .show_ui(ui, |ui| {
-                        for (choice, label) in &choices {
-                            ui.selectable_value(&mut chosen, choice.clone(), label);
+                        for row in &choices {
+                            match row {
+                                DestRow::Header(text) => {
+                                    ui.add_space(2.0);
+                                    ui.label(egui::RichText::new(text).small().color(COLOR_HINT));
+                                }
+                                DestRow::Choice(choice, label) => {
+                                    ui.selectable_value(&mut chosen, choice.clone(), label);
+                                }
+                            }
                         }
                     });
             });
             if chosen != current {
                 pending.push((from.clone(), chosen));
             }
-            // ---- 按客户端 AEC：开关 + 本机设备 + 自动估计延迟 + ERLE ----
+            // ---- 按客户端 AEC：开关 + 参考设备（系统回环） + 自动估计延迟 + ERLE ----
             let aec_status = aec.clients.iter().find(|c| c.id == client.id);
             let mut aec_on = aec_status.map(|c| c.enabled).unwrap_or(false);
+            // 当前参考设备：用户显式选过的优先，否则取状态里回显的选择（`None` = 系统默认）。
+            let current_ref: Option<String> = match self.reference_device.get(&client.id) {
+                Some(device) => device.clone(),
+                None => aec_status.and_then(|c| c.reference_selected.clone()),
+            };
             ui.horizontal_wrapped(|ui| {
                 let toggled = ui
                     .checkbox(&mut aec_on, self.s("client_aec_toggle"))
@@ -1041,30 +1070,36 @@ impl App {
                         handle.set_client_aec(client.id, aec_on);
                     }
                 }
-                // 本机设备：该客户端的音频在这里外放（也是 AEC 形成回声路径的地方）。
-                let current_idx = self
-                    .echo_device
-                    .get(&client.id)
-                    .copied()
-                    .unwrap_or(self.output_sel);
-                let device_text = self
-                    .outputs
-                    .get(current_idx)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| self.s("no_output_device"));
-                let mut idx = current_idx;
-                egui::ComboBox::from_id_salt(format!("echo-dev-{}", client.id))
-                    .selected_text(device_text)
+                // 参考设备：**系统回环**（电脑实际放出来的声音），候选 = 系统默认 + 全部输出设备。
+                // 与「去向」无关：换它不会改动这个客户端的声音落到哪。
+                ui.label(self.s("reference_device"));
+                let selected_text = current_ref
+                    .clone()
+                    .unwrap_or_else(|| self.s("reference_system_default"));
+                let mut chosen: Option<Option<String>> = None;
+                egui::ComboBox::from_id_salt(format!("ref-dev-{}", client.id))
+                    .selected_text(selected_text)
                     .show_ui(ui, |ui| {
-                        for (i, device) in self.outputs.iter().enumerate() {
-                            ui.selectable_value(&mut idx, i, &device.name);
+                        if ui
+                            .selectable_label(
+                                current_ref.is_none(),
+                                self.s("reference_system_default"),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(None);
+                        }
+                        for device in &self.outputs {
+                            let picked = current_ref.as_deref() == Some(device.name.as_str());
+                            if ui.selectable_label(picked, &device.name).clicked() {
+                                chosen = Some(Some(device.name.clone()));
+                            }
                         }
                     });
-                if idx != current_idx {
-                    self.echo_device.insert(client.id, idx);
-                    // 选完设备就把这路声音定向到它：AEC 的参考信号必须真的外放才成立。
-                    if let Some(device) = self.outputs.get(idx).map(|d| d.name.clone()) {
-                        pending.push((from.clone(), DestChoice::Speaker(device)));
+                if let Some(device) = chosen {
+                    self.reference_device.insert(client.id, device.clone());
+                    if let Some(handle) = self.session.as_ref() {
+                        handle.set_client_aec_reference(client.id, device);
                     }
                 }
             });
@@ -1092,8 +1127,8 @@ impl App {
                             ),
                         );
                     }
-                    if st.self_echo_risk {
-                        ui.colored_label(COLOR_PENDING, self.s("client_aec_self_echo"));
+                    if st.realigning {
+                        ui.colored_label(COLOR_PENDING, self.s("client_aec_realigning"));
                     }
                     if let Some(measured) = st.measured_delay_ms {
                         ui.colored_label(
@@ -1141,7 +1176,23 @@ impl App {
         for (from, choice) in pending {
             self.apply_destination(edges, &from, &choice);
         }
+        // 已经离开的客户端不再占用电平/音量表。
+        self.display_levels
+            .retain(|id, _| clients.iter().any(|c| c.id == *id));
+        self.volumes
+            .retain(|id, _| clients.iter().any(|c| c.id == *id));
         ui.add(egui::Label::new(egui::RichText::new(self.s("client_dest_hint")).small()).wrap());
+    }
+
+    /// 电平的显示值：向目标做指数逼近（时间常数约 120 ms）。
+    ///
+    /// 状态 10 Hz 刷新，直接画会在两次刷新之间「不动 → 跳一格」；这里按界面的真实帧间隔
+    /// 平滑，看上去才是连续的电平表。第一次出现直接取目标值，不做从 -∞ 爬上来的假动作。
+    fn smooth_level(&mut self, id: ClientId, target: f32, dt: f32) -> f32 {
+        let entry = self.display_levels.entry(id).or_insert(target);
+        let k = 1.0 - (-dt / 0.12).exp();
+        *entry += (target - *entry) * k;
+        *entry
     }
 
     /// 通讯数据测试面板：本端可以发起（发包），对端的逐包记录写在它的运行目录里。
@@ -1308,7 +1359,7 @@ impl App {
                 .map(|v| format!("{v:.1} dB"))
                 .unwrap_or_else(|| "n/a".into())
         ));
-        // 每个客户端一套 AEC（参考 = 本机写进它那个目的地的设备级样本）：谁没跑、为什么没跑一目了然。
+        // 每个客户端一套 AEC（参考 = 该客户端选定的系统回环）：谁没跑、为什么没跑一目了然。
         for client in &aec.clients {
             let state = if client.enabled {
                 self.s("aec_on")
@@ -1343,8 +1394,8 @@ impl App {
                 .map(|d| format!("{d}（{} 样本）", client.reference_frames))
                 .unwrap_or_else(|| self.s("client_aec_waiting_reference"));
             ui.colored_label(COLOR_HINT, source);
-            if client.self_echo_risk {
-                ui.colored_label(COLOR_PENDING, self.s("client_aec_self_echo"));
+            if client.realigning {
+                ui.colored_label(COLOR_PENDING, self.s("client_aec_realigning"));
             }
         }
         match aec.engine.as_ref() {
@@ -1632,7 +1683,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_calibration();
         if self.is_running() || self.calibration.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            // 电平/音量要跟手：状态 10 Hz 刷新，界面按 20 Hz 重绘（再靠 `smooth_level` 平滑）。
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         let (banner_text, banner_color) = self.banner();
         egui::Panel::top("title").show(ui, |ui| {

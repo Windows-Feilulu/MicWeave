@@ -350,6 +350,7 @@ mod tests {
             model_path: Some("C:/nonexistent/localvqe".into()),
             bypass: false,
             delay_ms: 0.0,
+            reference_device: None,
         };
         let engine = create_engine(&cfg).unwrap();
         assert_eq!(engine.backend(), Backend::Nlms);

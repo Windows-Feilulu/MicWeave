@@ -695,15 +695,15 @@ fn listener_reports_its_address_before_any_client_connects() {
 }
 
 /// **问题 2/3 的回归测试（AEC 按客户端）**：服务端启用 AEC，客户端持续发音频，
-/// 断言服务端为「这个客户端」建了 AEC 实例、**参考来自本机写进它那个目的地的设备级样本**、
+/// 断言服务端为「这个客户端」建了 AEC 实例、**参考来自该客户端选定的系统回环**、
 /// 近端来自它自己的上行，并且真的跑起来了。
 ///
 /// 旧实现把 AEC 挂在采集路由上、参考取系统回环：状态里只有一个会话级实例，
 /// 对端音频这条真正会形成回声的信号根本没进 AEC，于是永远是「尚未估计」。
-/// 0.3.3 起参考不再是「客户端自己的上行」，而是**电脑写进输出设备**的样本——所以这个测试
-/// 先把该客户端的声音送到本机目的地（`playback`），参考才会存在。
+/// 0.4.0 起参考 = **该客户端选定的系统回环设备**，与「它的声音落到哪个本机目的地」无关：
+/// 本测试刻意**不**给这个客户端接任何本机目的地，参考仍然必须存在并且在增长。
 #[test]
-fn aec_runs_per_client_with_device_level_reference() {
+fn aec_runs_per_client_with_system_loopback_reference() {
     let port = free_udp_port();
     let mut cfg = duplex_server_config(port, "aec-per-client");
     cfg.aec.enabled = true;
@@ -713,12 +713,8 @@ fn aec_runs_per_client_with_device_level_reference() {
     std::thread::sleep(Duration::from_millis(300));
     let client =
         SessionHandle::spawn(synthetic_options(sender_config(port, None, "aec-client"))).unwrap();
-    std::thread::sleep(Duration::from_millis(1_300));
-    // 把该客户端的声音落到本机目的地 `playback`：参考从此有信号可对齐。
-    let id = client_id_of(&server, &client);
-    server.set_forward(&format!("remote:{id}"), "playback", true);
     // 参考要跑满 1 s 以上，引擎才有机会搜索延迟。
-    std::thread::sleep(Duration::from_millis(2_400));
+    std::thread::sleep(Duration::from_millis(3_700));
 
     let live = server.status().expect("server status");
     let aec = &live.aec;
@@ -732,19 +728,15 @@ fn aec_runs_per_client_with_device_level_reference() {
     assert!(per_client.enabled);
     assert!(
         per_client.reference_frames > 0,
-        "no device-level reference was captured: {per_client:?}"
+        "no loopback reference was captured: {per_client:?}"
     );
     assert!(
-        per_client
-            .reference_device
-            .as_deref()
-            .unwrap_or("")
-            .contains("playback"),
+        per_client.reference_device.is_some(),
         "reference device not reported: {per_client:?}"
     );
     assert!(
         per_client.reference_seen,
-        "device reference never reached the AEC: {per_client:?}"
+        "loopback reference never reached the AEC: {per_client:?}"
     );
     assert!(
         per_client.hops > 0,
@@ -754,15 +746,29 @@ fn aec_runs_per_client_with_device_level_reference() {
         per_client.erle_db.is_some(),
         "no ERLE produced: {per_client:?}"
     );
-    // `playback` 上只有这一个客户端这一路上游：参考就是它自己的声音，必须报同源风险。
-    assert!(
-        per_client.self_echo_risk,
-        "single-upstream destination must be flagged as self-echo risk: {per_client:?}"
-    );
 
     // 「测试回声」的实测值必须作为该客户端 AEC 的**初始延迟**真的下发给引擎
     // （不是只显示一下）：`applied_delay_ms` 读的是引擎里实际生效的延迟。
     let id = per_client.id;
+    // 运行中换参考设备：立即生效（不用重连），并提示「正在重新对齐」。
+    server.set_client_aec_reference(id, Some("Line 1".into()));
+    std::thread::sleep(Duration::from_millis(1_300));
+    let switched = server.status().expect("server status").aec;
+    let entry = switched
+        .clients
+        .iter()
+        .find(|c| c.id == id)
+        .expect("client entry");
+    assert_eq!(
+        entry.reference_selected.as_deref(),
+        Some("Line 1"),
+        "参考设备的选择没有生效：{entry:?}"
+    );
+    assert!(
+        entry.realigning,
+        "换参考设备后必须提示「正在重新对齐」：{entry:?}"
+    );
+    server.set_client_aec_reference(id, None);
     server.set_client_aec_delay(id, 120.0);
     std::thread::sleep(Duration::from_millis(1_300));
     let with_delay = server.status().expect("server status").aec;
@@ -866,15 +872,29 @@ fn aec_output_follows_the_client_destination_and_never_goes_back() {
     std::thread::sleep(Duration::from_millis(1_300));
     let (id_a, id_b) = (client_id_of(&server, &a), client_id_of(&server, &b));
 
-    // 去向：本机 playback（参考来自这里）+ 转发给 B。「开始采集」保持关闭，
-    // 用来证明出站与推送开关无关。
+    // 去向：先落本机 playback，再改成「转发给 B」。三选一互斥——打开转发时 playback
+    // 必须被自动关掉，引擎里不存在「又落地又转发」。「开始采集」保持关闭，用来证明
+    // 出站与推送开关无关。
     server.set_capture(false);
-    server.set_forward(&format!("remote:{id_a}"), "playback", true);
-    server.set_forward(&format!("remote:{id_a}"), &format!("remote:{id_b}"), true);
+    let lane = format!("remote:{id_a}");
+    server.set_forward(&lane, "playback", true);
+    server.set_forward(&lane, &format!("remote:{id_b}"), true);
     std::thread::sleep(Duration::from_millis(2_400));
 
     let live = server.status().expect("server status");
     let net = live.network.clone().expect("server bridge");
+    let enabled: Vec<String> = live
+        .forwards
+        .iter()
+        .filter(|e| e.from == lane && e.enabled)
+        .map(|e| e.to.clone())
+        .collect();
+    assert_eq!(
+        enabled,
+        vec![format!("remote:{id_b}")],
+        "the landing target must be exclusive: {:?}",
+        live.forwards
+    );
     let entry = live
         .aec
         .clients
@@ -883,7 +903,7 @@ fn aec_output_follows_the_client_destination_and_never_goes_back() {
         .expect("client A AEC entry");
     assert!(
         entry.enabled && entry.hops > 0 && entry.reference_frames > 0,
-        "AEC never ran with a device-level reference: {entry:?}"
+        "AEC never ran with a loopback reference: {entry:?}"
     );
 
     // 出站构成：A 的上行转发流（kind = forward），收件人只有 B，而且真的在发。
@@ -927,6 +947,67 @@ fn aec_output_follows_the_client_destination_and_never_goes_back() {
 
     a.shutdown().unwrap();
     b.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
+
+/// 音量滑块的作用点：只改「处理之后」那一路的增益，原始上行电平不受影响。
+///
+/// 界面上客户端行显示的是处理后的电平，所以把音量拉到 0 时，**显示的电平必须归零**，
+/// 而 `level_db`（原始上行）仍然有数值——这两条同时成立才能说明滑块不是在骗人。
+#[test]
+fn volume_scales_only_the_processed_path() {
+    let port = free_udp_port();
+    let server =
+        SessionHandle::spawn(synthetic_options(duplex_server_config(port, "volume"))).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let client = SessionHandle::spawn(synthetic_options(sender_config(
+        port,
+        None,
+        "volume-client",
+    )))
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let id = client_id_of(&server, &client);
+
+    // 音量 0：这一路出去的是静音，但客户端仍在正常上传。
+    server.set_client_volume(id, 0.0);
+    std::thread::sleep(Duration::from_millis(600));
+    let live = server.status().expect("server status");
+    let row = live
+        .network
+        .as_ref()
+        .expect("server bridge")
+        .clients
+        .iter()
+        .find(|c| c.id == id)
+        .expect("client row");
+    assert!(
+        row.level_db > -60.0,
+        "raw uplink must keep its own level: {row:?}"
+    );
+    assert!(
+        row.processed_level_db < -90.0,
+        "volume 0 must silence the processed path: {row:?}"
+    );
+
+    // 还原成 1.0：处理后与原始是同一个信号，两边的电平必须对得上。
+    server.set_client_volume(id, 1.0);
+    std::thread::sleep(Duration::from_millis(600));
+    let live = server.status().expect("server status");
+    let row = live
+        .network
+        .as_ref()
+        .expect("server bridge")
+        .clients
+        .iter()
+        .find(|c| c.id == id)
+        .expect("client row");
+    assert!(
+        (row.processed_level_db - row.level_db).abs() < 6.0,
+        "with unity gain the processed level must match the uplink: {row:?}"
+    );
+
+    client.shutdown().unwrap();
     server.shutdown().unwrap();
 }
 
@@ -987,15 +1068,15 @@ fn idle_server_probe(tag: &str, aec_enabled: bool) -> (u64, f64, u64) {
 /// **空闲会话出站为 0，AEC 也不再「为了跑而打开麦克风」**。
 ///
 /// 实测报告的故障是「电脑作服务端、没开采集，手机仍收到 ~30 KB/s」：旧实现里只要
-/// 某个客户端勾了 AEC，就会把消完回声的近端编码后回传给该客户端。0.3.3 又把参考改成
-/// 「本机写进输出设备的样本」，于是多了一条必须说清的事实：
+/// 某个客户端勾了 AEC，就会把消完回声的近端编码后回传给该客户端。0.4.0 起参考 = 该客户端
+/// 选定的系统回环，与「有没有本机目的地」无关，因此：
 ///
-/// - (a) 只勾了 AEC、没点开始采集、也没有本机目的地：**没有参考 → 不处理**（`hops = 0`、
-///   `reference_frames = 0`），出站必须为 0——绝不假装已经消了；
-/// - (b) 既没勾 AEC 也没点开始采集：同样出站 0、`hops = 0`。
+/// - (a) 只勾了 AEC、没点开始采集：AEC **确实在跑**（`hops > 0`、`reference_frames > 0`，
+///   参考来自系统回环），但出站必须为 0——处理结果不会偷偷回传给这个客户端；
+/// - (b) 既没勾 AEC 也没点开始采集：出站 0、`hops = 0`（没有 AEC 实例）。
 ///
-/// 「有本机目的地时 AEC 真的跑起来」由
-/// [`aec_runs_per_client_with_device_level_reference`] 覆盖。
+/// 「参考来自系统回环、与该客户端声音落到哪里无关」由
+/// [`aec_runs_per_client_with_system_loopback_reference`] 覆盖。
 #[test]
 fn idle_session_sends_no_audio_at_all() {
     let (bytes_aec, kbps_aec, hops_aec) = idle_server_probe("idle-aec", true);
@@ -1004,9 +1085,9 @@ fn idle_session_sends_no_audio_at_all() {
         "AEC-only idle server sent {bytes_aec} payload bytes"
     );
     assert_eq!(kbps_aec, 0.0, "AEC-only idle server reports a tx rate");
-    assert_eq!(
-        hops_aec, 0,
-        "no destination ⇒ no reference ⇒ nothing to cancel (hops = {hops_aec})"
+    assert!(
+        hops_aec > 0,
+        "AEC must run on the client uplink regardless of destinations (hops = {hops_aec})"
     );
 
     let (bytes_plain, kbps_plain, hops_plain) = idle_server_probe("idle-plain", false);

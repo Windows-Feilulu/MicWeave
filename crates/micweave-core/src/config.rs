@@ -110,6 +110,11 @@ pub struct AecConfig {
     /// 正常应为 0：外放 → 麦克风的时间差由引擎（PFDAF）用 GCC-PHAT 自动估计并跟踪。
     /// 只有当自动估计在特定环境里持续失效时才需要手工指定。
     pub delay_ms: f64,
+    /// AEC 参考（**系统回环**）的设备名，`None` = 系统默认播放设备（随系统默认实时跟随）。
+    ///
+    /// 参考是「电脑实际放出来的声音」，只能从某个输出设备的回环采集；它与该客户端的声音
+    /// 落到哪里**无关**。这里只是新客户端的默认值，界面上每个客户端可以各选一个。
+    pub reference_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -209,6 +214,7 @@ impl Default for AecConfig {
             model_path: None,
             bypass: false,
             delay_ms: 0.0,
+            reference_device: None,
         }
     }
 }
@@ -316,6 +322,7 @@ impl Config {
 
         let mut seen = HashSet::new();
         let mut needs_peer = false;
+        let mut network_sources = 0;
         for route in &self.routes {
             if route.name.trim().is_empty() {
                 return Err(Error::InvalidConfig("route.name must not be empty".into()));
@@ -325,6 +332,9 @@ impl Config {
                     "duplicate route name '{}'",
                     route.name
                 )));
+            }
+            if matches!(route.source, EndpointConfig::Network) {
+                network_sources += 1;
             }
             for (side, ep) in [("source", &route.source), ("sink", &route.sink)] {
                 match ep {
@@ -357,6 +367,14 @@ impl Config {
                     | EndpointConfig::TestTone { .. } => {}
                 }
             }
+        }
+        // 处理后的客户端声音只允许**一个**落地目标（指定输入设备 / 指定输出设备 /
+        // 转发给另一个客户端，三选一）。配置里每多一条 `network → *` 路由就等于多一个
+        // 落地目标，也就是需求明确禁止的「组合输出」。
+        if network_sources > 1 {
+            return Err(Error::InvalidConfig(format!(
+                "found {network_sources} routes with a 'network' source; processed audio may have exactly one landing target (virtual microphone, output device or another client)"
+            )));
         }
         // `listen` 角色下对端地址在握手时学习，因此不需要 transport.peer。
         if needs_peer
@@ -573,6 +591,44 @@ sink = { kind = "null" }
 "#;
         let cfg = Config::from_toml_str(text).unwrap();
         assert!(cfg.validate_with(&caps()).is_err());
+    }
+
+    #[test]
+    fn two_landing_targets_for_the_network_source_are_rejected() {
+        // 处理后的客户端声音只能有一个落地目标（三选一）。两条 `network → *` 路由 =
+        // 「同时写虚拟声卡 + 再播放」这种被明确禁止的组合。
+        let text = r#"
+[[routes]]
+name = "net-to-mic"
+source = { kind = "network" }
+sink = { kind = "virtual_mic" }
+
+[[routes]]
+name = "net-to-speaker"
+source = { kind = "network" }
+sink = { kind = "speaker" }
+"#;
+        let cfg = Config::from_toml_str(text).unwrap();
+        let err = cfg.validate_with(&caps()).unwrap_err().to_string();
+        assert!(err.contains("one landing target"), "{err}");
+    }
+
+    #[test]
+    fn one_network_route_plus_local_capture_is_allowed() {
+        // 反例：只有一条 `network → *`（落地目标一个），本机采集另有自己的去处，合法。
+        let text = r#"
+[[routes]]
+name = "net-to-vmic"
+source = { kind = "network" }
+sink = { kind = "virtual_mic" }
+
+[[routes]]
+name = "mic-to-net"
+source = { kind = "mic" }
+sink = { kind = "network" }
+"#;
+        let cfg = Config::from_toml_str(text).unwrap();
+        cfg.validate_with(&caps()).unwrap();
     }
 
     #[test]

@@ -77,16 +77,32 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("no_clients", "当前没有客户端连接。", "No client connected yet."),
     ("client_label", "客户端", "client"),
     ("client_destination", "去向：", "destination:"),
+    ("volume", "音量", "volume"),
     ("dest_local_output", "本机输出", "local output"),
     ("dest_forward_to", "转发给", "forward to"),
-    ("dest_none", "不转发", "not forwarded"),
-    ("virtual_tag", "虚拟声卡", "virtual audio"),
+    ("dest_none", "暂不输出", "no output"),
+    ("dest_input_device", "指定输入设备", "input device"),
+    ("dest_output_device", "指定输出设备", "output device"),
+    (
+        "dest_group_input_device",
+        "指定输入设备：写进虚拟声卡 → 系统里出现一个麦克风",
+        "Input device: write into a virtual audio device → it shows up as a microphone",
+    ),
+    (
+        "dest_group_output_device",
+        "指定输出设备：扬声器 / 耳机（本机听）",
+        "Output device: speakers / headphones (listen locally)",
+    ),
+    ("dest_group_forward", "转发给另一个客户端", "Forward to another client"),
     (
         "client_dest_hint",
-        "每个客户端可单独选择声音去哪：本机某个输出设备、写入虚拟麦克风，或转发给另一个客户端。",
-        "Each client picks its own destination: an output device, a virtual microphone, or another client.",
+        "每个客户端三选一：指定输入设备（写进虚拟声卡，成为系统麦克风）、指定输出设备（扬声器/耳机），\
+         或转发给另一个客户端；也可以先「暂不输出」。三者互斥，换一个就自动关掉原来那个。",
+        "Each client picks exactly one: an input device (write into a virtual audio device so it becomes a \
+         system microphone), an output device (speakers/headphones), or forwarding to another client. \
+         \"No output\" is also available. They are mutually exclusive: picking one closes the previous.",
     ),
-    ("output_device", "输出设备（扬声器 / 虚拟声卡）", "Output device (speakers / virtual audio)"),
+    ("output_device", "输出设备", "Output device"),
     ("no_input_device", "<无输入设备>", "<no input device>"),
     ("no_output_device", "<无输出设备>", "<no output device>"),
     ("refresh_devices", "刷新设备", "Refresh devices"),
@@ -95,16 +111,6 @@ const STRINGS: &[(&str, &str, &str)] = &[
         "output_endpoint_hint",
         "用途：对端的声音放给谁。选扬声器/耳机＝自己听；选虚拟声卡＝把对端声音当成麦克风喂给别的应用（例如会议软件）。",
         "What plays the peer's audio: speakers/headphones for listening yourself, or a virtual audio device to feed the peer's audio into other apps (e.g. a meeting client) as a microphone.",
-    ),
-    (
-        "virtual_mic_unavailable",
-        "未检测到虚拟声卡：若要把声音当作麦克风给其他应用，请先安装虚拟声卡（如 VB-CABLE），再在上面的设备列表里选它：",
-        "No virtual audio device detected. To expose audio as a microphone, install one (e.g. VB-CABLE) and pick it in the device list above:",
-    ),
-    (
-        "virtual_device_hint",
-        "列表里带「虚拟声卡」标记的设备就是麦克风：写入它，其他应用就能从对应的录音设备读到声音。",
-        "Devices tagged as virtual audio are microphones: writing to them lets other apps read the audio from the matching recording device.",
     ),
     ("echo_test", "测试回声", "Test echo"),
     ("echo_device", "测试输出", "Test output"),
@@ -166,8 +172,8 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "client_aec_waiting_reference",
-        "未处理：没有参考（本机还没往这个客户端的去向写过声音）",
-        "not processed: no reference (nothing has been written to this client's destination yet)",
+        "未处理：没有参考（参考设备＝系统回环，没打开或没采到样本）",
+        "not processed: no reference (the system-loopback reference device is not open or silent)",
     ),
     (
         "client_aec_waiting_mic",
@@ -175,9 +181,19 @@ const STRINGS: &[(&str, &str, &str)] = &[
         "waiting: the client has not sent audio yet (the near end is its uplink)",
     ),
     (
-        "client_aec_self_echo",
-        "同源风险：参考就是它自己的声音，消回会连人声一起消",
-        "self-echo risk: the reference is its own voice, cancelling it removes the talker too",
+        "reference_device",
+        "参考设备：",
+        "reference device:",
+    ),
+    (
+        "reference_system_default",
+        "系统默认（跟随默认播放设备）",
+        "system default (follows the default playback device)",
+    ),
+    (
+        "client_aec_realigning",
+        "正在重新对齐（换过参考设备，滤波器重新收敛中）",
+        "realigning (reference device changed, the filter is reconverging)",
     ),
     (
         "aec_initial_delay_applied",
@@ -212,8 +228,8 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("aec_export", "导出 AEC 自检报告", "Export AEC self-check report"),
     (
         "aec_selfcheck_hint",
-        "自检报告包含：参考（本机写进输出设备的设备级样本）与近端（客户端上行）的电平、自动估计的延迟与置信度、ERLE 曲线、双讲占比、削波与相干度、结论与建议动作。让音频真正外放十几秒后导出最准确。",
-        "The self-check report covers the reference (device-level samples written to the output device) and near-end (client uplink) levels, the auto-estimated delay and its confidence, the ERLE curve, double-talk share, clipping and coherence, plus a verdict and suggested actions. Let audio play out loud for ~10 s first for the most accurate numbers.",
+        "自检报告包含：参考（该客户端选定的系统回环，即电脑实际放出来的声音）与近端（客户端上行）的电平、自动估计的延迟与置信度、ERLE 曲线、双讲占比、削波与相干度、结论与建议动作。让音频真正外放十几秒后导出最准确。",
+        "The self-check report covers the reference (the client's system-loopback capture, i.e. what the machine actually plays) and near-end (client uplink) levels, the auto-estimated delay and its confidence, the ERLE curve, double-talk share, clipping and coherence, plus a verdict and suggested actions. Let audio play out loud for ~10 s first for the most accurate numbers.",
     ),
     (
         "measure_locked",
