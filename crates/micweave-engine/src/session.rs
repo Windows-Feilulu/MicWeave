@@ -1775,11 +1775,16 @@ impl ReferenceFeed {
     }
 }
 
-/// 参考缓冲最多保留多少帧（20 ms 帧 → 2 s）。
+/// 参考缓冲最多保留多少帧（20 ms 帧 → 240 ms）。
 ///
-/// 这是「没在消费时还能记住多久」的上限：客户端停止上行后参考会攒满，再来的新样本把
-/// 最旧的顶掉，于是缓冲里始终是**最近 2 s 的设备声音**——恢复上行时对齐的仍是「现在」。
-const REF_FEED_FRAMES: usize = 100;
+/// 稳态下「写设备」与「消费参考」都是 1 倍实时，队列长度只在 0～几帧之间摆动；这个上限只在
+/// **客户端停止上行一段时间**时起作用：那时参考没人消费，队列会攒满，新样本把最旧的顶掉，
+/// 于是缓冲里始终是「最近 240 ms 的设备声音」。
+///
+/// 不能留成秒级：参考相对近端的时间偏移会永久变成队列长度，而引擎的对齐搜索上限是 1000 ms，
+/// 攒到 2 s 就再也对不上了（恢复上行后会一直错位）。留 240 ms 相当于把「设备缓冲 + 系统混音」
+/// 这一段交给队列、把「网络抖动 + 真实回声路径」交给引擎。
+const REF_FEED_FRAMES: usize = 12;
 
 /// 一个本机目的地这一 tick 的播放指标（多个目的地由 [`Graph::tick`] 汇总）。
 #[derive(Debug, Clone, Copy, Default)]
@@ -5592,7 +5597,10 @@ mod tests {
             text.contains("本机**混音之后、写进输出设备**的设备级样本"),
             "ref provenance"
         );
-        assert!(text.contains("该客户端上传并解码后的音频"), "mic provenance");
+        assert!(
+            text.contains("该客户端上传并解码后的音频"),
+            "mic provenance"
+        );
         assert!(text.contains("进 AEC 之前"), "mic provenance");
         assert!(text.contains("不设总量上限"), "cap notice missing");
         let wavs: Vec<_> = std::fs::read_dir(&dir)
