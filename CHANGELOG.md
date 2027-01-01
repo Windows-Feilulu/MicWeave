@@ -1,6 +1,49 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.2.3**。
+本项目遵循语义化版本；当前为 **0.2.4**。
+
+## [0.2.4] — 2027-01-01
+
+Linux AppImage 卡片进度：FUSE 问题解决后卡在图标与分类上。
+
+### AppImage：补上真实图标
+
+`appimagetool` 在 AppDir 根目录找不到 desktop 里 `Icon=` 指向的图标时会直接失败：
+
+```
+audio-input-microphone{.png,.svg,.xpm} defined in desktop file but not found
+```
+
+原来的 desktop 用了图标主题名 `audio-input-microphone`（宿主机主题里有，AppDir 里没有），
+而仓库里没有任何图标文件。修复：
+
+- 新增 `packaging/linux/icons/micweave.png`（256×256，深色圆角底 + 白色麦克风），入库存放；
+- `micweave-gui.desktop` 的 `Icon` 改为 `micweave`，与文件名一致；
+- `build-appimage.sh` 把图标装到 AppDir **根目录**（appimagetool 只认这里）、
+  `usr/share/icons/hicolor/256x256/apps/`，并建立 `.DirIcon`；
+- 脚本在组装前就解析 desktop 的 `Icon=` 并检查 `packaging/linux/icons/<name>.{png,svg,xpm}`
+  是否存在，缺失立刻失败并说明「appimagetool 会拒绝打包」；组装后再断言 AppDir 里确有该文件。
+
+### AppImage/桌面项：Categories 只留一个主分类
+
+`Categories=AudioVideo;Audio;Network;` 含多个主分类，部分桌面环境会把同一个应用在菜单里
+列多次。改为 `Categories=AudioVideo;`，`Audio`/`Network` 的语义移到 `Keywords`
+（`keywords=audio;microphone;virtual;opus;aec;loopback;network;`）。
+
+### 本地验证
+
+本机没有 Linux 环境，appimagetool 无法直接跑；用「桩程序替代 appimagetool」的方式实跑了
+`packaging/linux/build-appimage.sh 0.2.4`（Git Bash + GNU install）：
+
+- AppDir 结构正确：`micweave.png`、`.DirIcon`、`micweave.desktop`、`AppRun`、
+  `usr/bin/micweave-gui`、`usr/share/icons/hicolor/256x256/apps/micweave.png`；
+- desktop 字段正确：`Icon=micweave`、`Categories=AudioVideo;`、`Exec=micweave-gui`；
+- 脚本输出 `built dist/MicWeave-0.2.4-x86_64.AppImage` 且退出码 0；
+- 临时移走图标后脚本立刻失败，提示
+  `error: missing icon for Icon=micweave: expected packaging/linux/icons/micweave.png`。
+
+真机（Linux 桌面 + AppImage 实际打包运行）**未验证**；CI 结果等外置脚本推送后观察。
+Windows GUI 与 Android APK 本轮无相关代码改动，仅随版本号重建。
 
 ## [0.2.3] — 2027-01-01
 

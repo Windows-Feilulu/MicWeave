@@ -4,8 +4,13 @@ Name=MicWeave
 GenericName=Shared audio microphone
 Comment=Cross-platform shared audio microphone (Opus/UDP + AEC)
 Exec=micweave-gui
-Icon=audio-input-microphone
+# Icon 必须是 AppDir 里真实存在的图标文件名（不含扩展名）：appimagetool 会在 AppDir
+# 根目录找 <Icon>.png/.svg/.xpm，找不到就直接失败（"defined in desktop file but not found"）。
+# 图标源文件在 packaging/linux/icons/micweave.png（256x256），由 build-appimage.sh 拷进 AppDir。
+Icon=micweave
 Terminal=false
-Categories=AudioVideo;Audio;Network;
-Keywords=audio;microphone;virtual;opus;aec;loopback;
+# 只保留一个主分类：同时列出 AudioVideo;Audio;Network; 会让部分桌面环境在菜单里
+# 重复出现同一个应用。Audio; / Network; 这类附加分类改用下面的 Keywords 表达。
+Categories=AudioVideo;
+Keywords=audio;microphone;virtual;opus;aec;loopback;network;
 StartupNotify=true
