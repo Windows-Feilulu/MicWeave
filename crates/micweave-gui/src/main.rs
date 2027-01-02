@@ -1107,9 +1107,16 @@ impl App {
             ui.horizontal_wrapped(|ui| match aec_status {
                 Some(st) if st.enabled => {
                     if st.reference_frames == 0 {
-                        // 参考 = 本机写进它那个目的地的设备级样本；一个字节都没写过就是「没参考」，
-                        // 这时 AEC 整条透传，必须直说「未处理」。
-                        ui.colored_label(COLOR_HINT, self.s("client_aec_waiting_reference"));
+                        // 参考 = 该客户端选定的系统回环设备。一个样本都没采到就是「没参考」，
+                        // 这时 AEC 整条透传：必须直说没处理，并区分「打不开」与「打开了但没声音」。
+                        if let Some(err) = st.reference_error.clone() {
+                            let text = self.sf("client_aec_reference_error", &[("reason", &err)]);
+                            ui.colored_label(COLOR_HINT, text);
+                        } else if st.reference_device.is_some() {
+                            ui.colored_label(COLOR_HINT, self.s("client_aec_reference_silent"));
+                        } else {
+                            ui.colored_label(COLOR_HINT, self.s("client_aec_waiting_reference"));
+                        }
                     } else if st.hops == 0 {
                         ui.colored_label(COLOR_HINT, self.s("client_aec_waiting_mic"));
                     } else {

@@ -176,6 +176,16 @@ const STRINGS: &[(&str, &str, &str)] = &[
         "not processed: no reference (the system-loopback reference device is not open or silent)",
     ),
     (
+        "client_aec_reference_error",
+        "未处理：参考回环打不开（{reason}）",
+        "not processed: the reference loopback cannot open ({reason})",
+    ),
+    (
+        "client_aec_reference_silent",
+        "未处理：参考设备已打开，但还没采到样本（那台设备上暂时没有声音在放）",
+        "not processed: the reference device is open but has not delivered samples yet (nothing is playing on it)",
+    ),
+    (
         "client_aec_waiting_mic",
         "等待中：客户端还没上传音频（近端 = 它的上行）",
         "waiting: the client has not sent audio yet (the near end is its uplink)",

@@ -1,6 +1,55 @@
 # 变更日志
 
-本项目遵循语义化版本；当前为 **0.4.0**。
+本项目遵循语义化版本；当前为 **0.4.1**。
+
+## [0.4.1] — 2027-01-02
+
+修 0.4.0 的 Windows 回环采集：**勾了 AEC、在参考设备下拉框里选了一台设备，界面却一直提示
+「未处理：没有参考」**（`reference_frames = 0`，AEC 整条透传）。原因与修法如下。
+
+### 根因：回环采集线程上的 COM 被立刻反初始化
+
+`crates/micweave-audio/src/loopback.rs` 的 `run_capture` 把 COM 守卫放在一个**内层 `unsafe {}` 块**
+里（`let _com = ComGuard;`），块一结束守卫就被 drop，`CoUninitialize()` 在
+`CoCreateInstance(MMDeviceEnumerator)` 之前执行。于是每次打开回环都失败：
+
+```
+audio device error: create MMDeviceEnumerator: 尚未调用 CoInitialize。 (0x800401F0)
+```
+
+失败发生在打开设备这一步，`ReferenceSource` 只会按退避重试，`total` 永远是 0，所以**不论选
+哪台参考设备（包括「系统默认」）都是「没有参考」**。
+
+- 守卫改为覆盖**整条采流的生命周期**（`run_capture` 顶层的 `let _com = ComGuard::init();`），
+  并且只在真正把本线程 COM 引用计数 +1 时才配对 `CoUninitialize`
+  （`S_OK` / `S_FALSE` 是 +1；`RPC_E_CHANGED_MODE` 说明本线程已被别处以另一种套间模型初始化，
+  绝不能在这里 -1，否则会把别人的 COM 反初始化掉）。
+- 选什么设备就采什么：`WasapiLoopbackSource::open_by_name` 仍按 `PKEY_Device_FriendlyName`
+  精确匹配、再退化为大小写不敏感包含匹配；打不开就报错，**不会悄悄退回默认设备**。
+- 真机验证（本机）：`CABLE Input (VB-Audio Virtual Cable)` 按名打开成功，1 s 采到 96000 样本
+  （48 kHz × 2ch）；默认设备同样正常。`CABLE In 16ch` 被别的进程独占（`0x8889000A`），
+  仍如实报错——这类环境问题现在会**说出来**，而不是只留一个 0。
+
+### 「没有参考」不再是黑盒：把打不开的原因写出来
+
+- 新增 `ClientAecStatus.reference_error`（`Option<String>`，serde 默认，旧状态文件兼容）：
+  参考回环最近一次打开失败的原因；打开成功即清空。
+- 界面客户端那一行按三种情况给文案：**打不开**（带 WASAPI 错误码，如 `0x8889000A` 设备被独占）、
+  **已打开但还没采到样本**（那台设备上暂时没有声音在放）、**还没打开**（正在按退避重试）。
+- 诊断报告同步：每个客户端那一行写「参考设备 / 打不开的原因」，结论与建议动作里带出具体错误，
+  「无参考」小节把它分成「设备不存在/被独占/被禁用」与「设备存在但没出声」两种可执行情况。
+
+### 测试
+
+- `micweave-audio`：`loopback_open_reports_device_or_clean_error` 现在会真读 500 ms 并断言
+  **确实采到样本**（没有声卡的环境仍允许打不开，但不允许报 `CoInitialize` 错误）；
+  新增 `opening_by_name_targets_the_requested_device`（按名打开的设备名必须与下拉框所选一致，
+  且真的采到样本）。
+- `micweave-engine`：新增 `status_reports_why_the_reference_could_not_open`；
+  `report_states_untouched_when_reference_is_missing` 追加「报告必须写出打不开的具体原因」。
+- 全量：`cargo fmt --all` / `cargo clippy --workspace --all-targets -- -D warnings` /
+  `cargo test --workspace` 全绿（276 用例）。未验证：真机听感与该设备被独占时的界面文案未在
+  真机逐字确认；APK 未在真机安装；macOS/Linux 回环未测。
 
 ## [0.4.0] — 2027-01-02
 
@@ -1659,3 +1708,5 @@ Gradle 8.7 已在淘汰边缘，且 AGP 8.x 无法在 Gradle 9 上运行，因�
 `Cargo.toml` 中 `[workspace.package].version = "0.1.0"`，CLI 通过 `clap` 的 `version`
 输出该值，`micweave_ffi::micweave_version()` 输出 `micweave <ver> (<os>)`。
 发布前需同步更新本文件与 `Cargo.lock`。
+
+> AI生成

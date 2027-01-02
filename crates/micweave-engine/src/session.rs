@@ -323,6 +323,12 @@ pub struct ClientAecStatus {
     /// 从参考回环采到的样本数（0 = 还没采到任何东西 → 无参考，AEC 未处理）。
     #[serde(default)]
     pub reference_frames: u64,
+    /// 参考回环**打不开**的原因（设备不存在、被别的进程独占……）。
+    ///
+    /// 与 [`Self::reference_device`] 互补：打开成功时是 `None`；打不开时这里写出具体原因，
+    /// 界面与报告才能把「未处理：没有参考」解释成「哪台设备、为什么打不开」，而不是只留一个 0。
+    #[serde(default)]
+    pub reference_error: Option<String>,
     /// 刚刚换过参考设备、滤波器正在**重新对齐**（界面据此提示，约 5 s 后自动消失）。
     #[serde(default)]
     pub realigning: bool,
@@ -428,6 +434,7 @@ impl ClientAecNode {
             reference_device: None,
             reference_selected: self.settings.reference_device.clone(),
             reference_frames: 0,
+            reference_error: None,
             realigning: self.realigning(),
             realign_count: self.realign_count,
             output: self.stage.output_stats(),
@@ -1930,6 +1937,8 @@ struct ReferenceSource {
     cap: usize,
     /// 累计采到的样本数（0 = 从来没采到东西 → 无参考，AEC 未处理）。
     total: u64,
+    /// 上一次打开失败的原因（打开成功后清空；状态与报告据此说明「为什么没有参考」）。
+    last_error: Option<String>,
     read_buf: Vec<f32>,
     /// 设备打开失败后的重试时间。
     next_open_attempt: Instant,
@@ -1959,6 +1968,7 @@ impl ReferenceSource {
             samples: VecDeque::new(),
             cap: frame_samples * Self::QUEUE_FRAMES,
             total: 0,
+            last_error: None,
             read_buf: vec![0.0; 2048.max(frame_samples)],
             next_open_attempt: Instant::now(),
             last_device_probe: Instant::now(),
@@ -1989,9 +1999,11 @@ impl ReferenceSource {
                     });
                     self.source = Some(opened.source);
                     self.state = DeviceState::Ok;
+                    self.last_error = None;
                 }
                 Err(e) => {
                     self.next_open_attempt = Instant::now() + OPEN_RETRY_BACKOFF;
+                    self.last_error = Some(e.to_string());
                     if self.state != DeviceState::Degraded {
                         self.state = DeviceState::Degraded;
                         self.rebinds += 1;
@@ -3473,9 +3485,21 @@ fn echo_verdict(aec: &AecStatus) -> String {
             .filter(|c| c.enabled && c.reference_frames == 0)
             .map(|c| format!("#{}", c.id))
             .collect();
+        // 能拿到「为什么打不开」就直接写出来：只说「没打开」等于让用户去猜。
+        let reasons: Vec<String> = aec
+            .clients
+            .iter()
+            .filter(|c| c.enabled && c.reference_frames == 0)
+            .filter_map(|c| c.reference_error.clone())
+            .collect();
+        let why = if reasons.is_empty() {
+            "（它的参考设备=系统回环没打开，或一直没采到样本）".to_string()
+        } else {
+            format!("（参考回环打不开：{}）", reasons.join("；"))
+        };
         return format!(
-            "客户端 {} 没有参考（它的参考设备=系统回环没打开，或一直没采到样本）：这些 AEC 整条在\
-             透传，本次**没有**消掉任何回声——在那一行的参考设备下拉框里换一台正在出声的输出设备",
+            "客户端 {} 没有参考{why}：这些 AEC 整条在透传，本次**没有**消掉任何回声——\
+             在那一行的参考设备下拉框里换一台可用的输出设备",
             ids.join(" / ")
         );
     }
@@ -3538,9 +3562,21 @@ fn echo_actions(aec: &AecStatus, diag: &PipelineDiagnostics) -> Vec<String> {
         .map(|c| format!("#{}", c.id))
         .collect();
     if !no_reference.is_empty() {
+        let reasons: Vec<String> = aec
+            .clients
+            .iter()
+            .filter(|c| c.enabled && c.reference_frames == 0)
+            .filter_map(|c| c.reference_error.clone())
+            .collect();
+        let why = if reasons.is_empty() {
+            "打不开或一直没采到样本".to_string()
+        } else {
+            format!("打不开：{}", reasons.join("；"))
+        };
         actions.push(format!(
-            "客户端 {} 还没有参考：它选的那台参考设备（系统回环）打不开或一直没采到样本。\
-             在那一行的参考设备下拉框里换一台正在出声的输出设备——没有参考时 AEC 不处理，整条透传",
+            "客户端 {} 还没有参考：它选的那台参考设备（系统回环）{why}。\
+             在那一行的参考设备下拉框里换一台可用的输出设备（或先关掉占用它的程序）——\
+             没有参考时 AEC 不处理，整条透传",
             no_reference.join(" / ")
         ));
     }
@@ -3742,7 +3778,10 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
                     .reference_device
                     .as_deref()
                     .map(|d| format!("`{d}`"))
-                    .unwrap_or_else(|| "**无**（回环没打开）".into()),
+                    .unwrap_or_else(|| match client.reference_error.as_deref() {
+                        Some(err) => format!("**无**（回环打不开：`{err}`）"),
+                        None => "**无**（回环没打开）".into(),
+                    }),
                 client.reference_frames,
                 client
                     .measured_delay_ms
@@ -3791,10 +3830,22 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
                     .unwrap_or_else(|| "系统默认".into()),
             ));
             if client.enabled && client.reference_frames == 0 {
-                out.push_str(
-                    "  - 它的参考（系统回环）没打开或一直没采到样本：**没有参考就不处理，整条透传**。\
-                     在参考设备下拉框里换一台正在出声的输出设备，参考样本数才会增长\n",
-                );
+                match (client.reference_error.as_deref(), client.reference_device.as_deref()) {
+                    (Some(err), _) => out.push_str(&format!(
+                        "  - 它的参考（系统回环）**打不开**：`{err}`。设备不存在、被别的程序独占、\
+                         或系统把它禁用了都会这样；**没有参考就不处理，整条透传**。\
+                         在参考设备下拉框里换一台可用的输出设备，或先把占用它的程序关掉\n"
+                    )),
+                    (None, Some(device)) => out.push_str(&format!(
+                        "  - 它的参考（系统回环）已打开（`{device}`）但一直没采到样本：那台设备上现在\
+                         没有声音在放。**没有参考就不处理，整条透传**；让那台设备出声（客户端在放音、\
+                         音量不为 0）后参考样本数才会增长\n"
+                    )),
+                    (None, None) => out.push_str(
+                        "  - 它的参考（系统回环）还没打开：**没有参考就不处理，整条透传**，\
+                         稍后会按退避自动重试\n",
+                    ),
+                }
             }
         }
     }
@@ -3899,8 +3950,9 @@ fn diagnostics_markdown_with_audio(status: &StatusFile, audio: &str) -> String {
                 .join(" / ")
         ));
         out.push_str(
-            "- 两种真实情况：① 选的那台输出设备不存在/被禁用——换一台正在出声的设备；② 设备存在\
-             但一直没出声（静音、音量 0、程序没往它放东西）——先让它真的放音，再看参考样本数是否增长\n",
+            "- 两种真实情况：① 选的那台输出设备不存在/被禁用/被别的程序独占——报告顶上按客户端\
+             写出的打开错误就是原因，换一台可用的设备即可；② 设备存在但一直没出声（静音、音量 0、\
+             程序没往它放东西）——先让它真的放音，再看参考样本数是否增长\n",
         );
         out.push_str(
             "- 为什么参考必须是系统回环：它就是「电脑实际放出去的声音」，对端麦克风收回去的回声\
@@ -4583,6 +4635,7 @@ fn build_aec_status(cfg: &Config, graph: &Graph) -> AecStatus {
             if let Some(reference) = graph.refs.get(id) {
                 st.reference_frames = reference.total;
                 st.reference_device = reference.resolved.clone();
+                st.reference_error = reference.last_error.clone();
             }
             st
         })
@@ -5645,6 +5698,51 @@ mod tests {
         assert!(md.contains("无参考"), "无参考小节缺失");
         assert!(md.contains("未处理"), "必须明说没有处理，不能假装消了");
         assert!(md.contains("系统回环"), "报告必须写明参考的来源是系统回环");
+
+        // 打不开时必须写出原因：只留一个 0 等于让用户去猜。
+        status.aec.clients[0].reference_error = Some("AUDCLNT_E_DEVICE_IN_USE (0x8889000A)".into());
+        let md = diagnostics_markdown(&status);
+        assert!(
+            md.contains("0x8889000A"),
+            "报告必须写出参考回环打不开的具体原因"
+        );
+    }
+
+    /// 参考采流打不开时，状态必须写出原因（界面据此把「未处理」解释成「为什么」）。
+    #[test]
+    fn status_reports_why_the_reference_could_not_open() {
+        let cfg = Config::default();
+        let mut graph = Graph {
+            sources: Vec::new(),
+            sinks: Vec::new(),
+            remotes: BTreeMap::new(),
+            outs: BTreeMap::new(),
+            aec: BTreeMap::new(),
+            refs: BTreeMap::new(),
+            volumes: HashMap::new(),
+            ref_frame: vec![0.0; 960],
+            routes: Vec::new(),
+            link_tx_bytes: 0,
+        };
+        let mut settings = BTreeMap::new();
+        settings.insert(1, ClientAecSettings::new(true));
+        graph.sync_client_aec(&cfg, &settings).unwrap();
+        graph.sync_reference_sources(&settings);
+        let failure = "render device 'Nope' not found".to_string();
+        graph.refs.get_mut(&1).unwrap().last_error = Some(failure.clone());
+
+        let status = build_aec_status(&cfg, &graph);
+        let client = status
+            .clients
+            .iter()
+            .find(|c| c.id == 1)
+            .expect("client #1");
+        assert_eq!(client.reference_frames, 0);
+        assert_eq!(client.reference_error.as_deref(), Some(failure.as_str()));
+        assert!(
+            client.reference_device.is_none(),
+            "打不开时不能假装参考已经接上"
+        );
     }
 
     /// 模拟真实设备节奏的采集源：每 `period` 才供一帧，其余时刻读到 0。
@@ -5861,6 +5959,7 @@ mod tests {
                     reference_device: Some("Speakers (Realtek)".into()),
                     reference_selected: None,
                     reference_frames: 12_288_000,
+                    reference_error: None,
                     realigning: false,
                     realign_count: 1,
                     output: micweave_aec::AecOutputStats {

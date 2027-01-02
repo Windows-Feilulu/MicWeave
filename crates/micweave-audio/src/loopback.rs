@@ -40,11 +40,34 @@ enum SampleKind {
     I32,
 }
 
-struct ComGuard;
+/// 本线程的 COM 套间生命周期守卫。
+///
+/// 必须在**整个采集线程的生命周期内**存活：`IMMDeviceEnumerator` / `IAudioClient` 都是
+/// COM 对象，COM 一旦被反初始化（或者根本没初始化成功）再去 `CoCreateInstance` 就会直接
+/// 失败（`0x800401F0 尚未调用 CoInitialize`）。曾经把它放进一个内层 `unsafe {}` 块里，
+/// 块一结束就 `CoUninitialize`，于是回环永远打不开、AEC 永远「没有参考」。
+struct ComGuard {
+    /// 这次调用是否真的把本线程的 COM 引用计数 +1。
+    ///
+    /// `S_OK`（首次初始化）与 `S_FALSE`（本线程已初始化，引用计数仍 +1）都要在 Drop 时配对
+    /// `CoUninitialize`；`RPC_E_CHANGED_MODE`（本线程已被别处以另一种套间模型初始化）没有 +1，
+    /// 此时绝不能 -1，否则会把别人的 COM 反初始化掉。
+    owned: bool,
+}
+
+impl ComGuard {
+    fn init() -> Self {
+        // SAFETY: 调用发生在创建 enumerator 的同一个线程上（采集线程），只影响本线程。
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self { owned: hr.is_ok() }
+    }
+}
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() };
+        if self.owned {
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -275,12 +298,8 @@ fn run_capture(
     tx: std::sync::mpsc::SyncSender<Result<(AudioFormat, String)>>,
     selector: Option<String>,
 ) -> Result<()> {
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
-        // S_FALSE means already initialized on this thread, which is fine.
-        let _ = init;
-        let _com = ComGuard;
-    }
+    // 守卫必须活到本函数返回（即采集流的整个生命周期），不能放进内层块里。
+    let _com = ComGuard::init();
     let mut inner = || -> Result<()> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -395,18 +414,74 @@ fn sample_bytes(kind: SampleKind) -> usize {
 mod tests {
     use super::*;
 
+    /// 从已打开的回环里尽量读一点样本（最多等 `window`；设备空闲时 WASAPI 仍按帧送静音包）。
+    fn read_for_ms(src: &mut WasapiLoopbackSource, window: Duration) -> usize {
+        let mut buf = vec![0.0f32; 1024];
+        let mut total = 0usize;
+        let deadline = std::time::Instant::now() + window;
+        while std::time::Instant::now() < deadline {
+            total += src.read(&mut buf).unwrap_or(0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        total
+    }
+
     #[test]
     fn loopback_open_reports_device_or_clean_error() {
         match WasapiLoopbackSource::open_default() {
-            Ok(src) => {
+            Ok(mut src) => {
                 assert!(src.format().sample_rate >= 8_000);
                 assert!(src.format().channels >= 1);
                 assert!(
                     !src.device_name().is_empty(),
                     "回环必须说清楚取自哪台输出设备"
                 );
+                // 回归：采集线程上的 COM 必须活到整条采流结束。
+                //
+                // 旧实现把 COM 守卫放进内层 `unsafe {}` 块，块一结束就 `CoUninitialize`，
+                // 于是 `CoCreateInstance(MMDeviceEnumerator)` 直接失败（0x800401F0「尚未调用
+                // CoInitialize」），回环永远打不开——客户端勾了 AEC、选了参考设备，界面却一直
+                // 显示「未处理：没有参考」，AEC 整条透传。
+                assert!(
+                    read_for_ms(&mut src, Duration::from_millis(500)) > 0,
+                    "回环打开后必须真的采到样本（否则 AEC 拿不到参考）"
+                );
             }
-            Err(e) => assert!(!e.to_string().is_empty()),
+            Err(e) => {
+                // 没有输出设备的环境里打不开是合法的；但绝不能是 COM 没初始化。
+                let msg = e.to_string();
+                assert!(
+                    !msg.contains("CoInitialize") && !msg.contains("0x800401F0"),
+                    "COM 必须在采集线程上保持初始化：{msg}"
+                );
+            }
+        }
+    }
+
+    /// 按名字打开：必须落在**下拉框里选的那台设备**上，并且真的能采到样本。
+    #[test]
+    fn opening_by_name_targets_the_requested_device() {
+        let outputs = match crate::devices::list_output_devices() {
+            Ok(devices) => devices,
+            Err(_) => return,
+        };
+        // 有的虚拟端点会被别的进程独占（AUDCLNT_E_DEVICE_IN_USE），打不开是环境事实；
+        // 只要有一台能打开，就必须是「名字一致 + 有样本」。
+        for device in outputs.iter().take(8) {
+            let Ok(mut src) = WasapiLoopbackSource::open_by_name(&device.name) else {
+                continue;
+            };
+            assert_eq!(
+                src.device_name(),
+                device.name,
+                "按名字打开必须落在同一台设备上（参考不能悄悄漂到别的设备）"
+            );
+            assert!(
+                read_for_ms(&mut src, Duration::from_millis(300)) > 0,
+                "按名字打开的回环也必须真的采到样本（{}）",
+                device.name
+            );
+            return;
         }
     }
 
